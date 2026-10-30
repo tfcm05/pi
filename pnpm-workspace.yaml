@@ -1,0 +1,12 @@
+packages:
+  - packages/*
+
+shamefullyHoist: true
+
+allowBuilds:
+  "@silvia-odwyer/photon-node": true
+  esbuild: true
+  protobufjs: true
+
+overrides:
+  protobufjs: 7.6.6

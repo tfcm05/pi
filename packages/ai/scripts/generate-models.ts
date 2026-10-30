@@ -4,15 +4,42 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { getEffortThinkingLevelMap, type ModelsDevReasoningOption } from "./models-dev-reasoning-options.ts";
-import { type AiGatewayPricing, getAiGatewayCost } from "./ai-gateway-pricing.ts";
-import { buildOpenRouterCatalog, type OpenRouterCatalog, type OpenRouterModelListItem } from "./openrouter-catalog.ts";
-import {
-	CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
-	CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL,
-	CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL,
-	CLOUDFLARE_WORKERS_AI_BASE_URL,
-	CLOUDFLARE_WORKERS_AI_REST_BASE_URL,
-} from "../src/api/cloudflare.ts";
+
+/** Providers this fork ships; every other source provider is dropped during generation. */
+const KEPT_PROVIDERS = new Set([
+	"anthropic",
+	"deepseek",
+	"github-copilot",
+	"kimi-coding",
+	"openai",
+	"qwen-token-plan",
+	"qwen-token-plan-cn",
+	"qwen-token-plan-individual",
+	"xiaomi-token-plan-ams",
+	"xiaomi-token-plan-cn",
+	"xiaomi-token-plan-sgp",
+	"zai",
+	"zai-coding-cn",
+]);
+/** Workers AI direct endpoint. */
+const CLOUDFLARE_WORKERS_AI_BASE_URL =
+	"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1";
+
+/** Workers AI REST endpoint root; model runs are posted to `run`. */
+const CLOUDFLARE_WORKERS_AI_REST_BASE_URL =
+	"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai";
+
+/** AI Gateway Unified API. */
+const CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL =
+	"https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/compat";
+
+/** AI Gateway → OpenAI passthrough. */
+const CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL =
+	"https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/openai";
+
+/** AI Gateway → Anthropic passthrough. */
+const CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL =
+	"https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/anthropic";
 import type {
 	AnthropicMessagesCompat,
 	AnyModel,
@@ -38,11 +65,6 @@ import {
 	validateGeneratedModelData,
 	validateModelDataDirectory,
 } from "./model-data.ts";
-import {
-	DEFAULT_RADIUS_GATEWAY,
-	getRadiusModelsFromConfig,
-	loadRadiusGatewayConfig,
-} from "../src/providers/radius-config.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -148,16 +170,6 @@ type ModelsDevCatalog = Record<string, ModelsDevProvider>;
 
 interface NvidiaNimModelListItem {
 	id: string;
-}
-
-interface AiGatewayModel {
-	id: string;
-	name?: string;
-	type?: string;
-	context_window?: number;
-	max_tokens?: number;
-	tags?: string[];
-	pricing?: AiGatewayPricing;
 }
 
 const COPILOT_STATIC_HEADERS = {
@@ -1332,129 +1344,6 @@ async function fetchNvidiaNimModelIds(): Promise<Map<string, string>> {
 	}
 }
 
-async function fetchOpenRouterList(query: string): Promise<OpenRouterModelListItem[]> {
-	const response = await fetch(`https://openrouter.ai/api/v1/models${query}`);
-	if (!response.ok) throw new Error(`OpenRouter API returned ${response.status}`);
-	const data = (await response.json()) as { data?: OpenRouterModelListItem[] };
-	return data.data ?? [];
-}
-
-async function fetchOpenRouterModels(): Promise<OpenRouterCatalog> {
-	try {
-		console.log("Fetching models from OpenRouter API...");
-		const [listed, imageListed, decisionListed] = await Promise.all([
-			fetchOpenRouterList(""),
-			fetchOpenRouterList("?output_modalities=image"),
-			fetchOpenRouterList("?output_modalities=decisions"),
-		]);
-		const catalog = buildOpenRouterCatalog(listed, imageListed, decisionListed);
-		console.log(
-			`Fetched ${catalog.chat.length} tool-capable, ${catalog.images.length} image, and ${catalog.classifiers.length} classifier models from OpenRouter`,
-		);
-		if (generatorOptions.strict && catalog.images.length === 0) {
-			throw new Error("OpenRouter API returned no usable image models");
-		}
-		return catalog;
-	} catch (error) {
-		console.error("Failed to fetch OpenRouter models:", error);
-		if (generatorOptions.strict) throw error;
-		return { chat: [], images: [], classifiers: [] };
-	}
-}
-
-async function fetchRadiusModels(): Promise<Model<"pi-messages">[]> {
-	try {
-		console.log("Fetching models from Radius API...");
-		const config = await loadRadiusGatewayConfig(DEFAULT_RADIUS_GATEWAY);
-		const models = getRadiusModelsFromConfig("radius", config);
-		if (models.length === 0) throw new Error("Radius API returned no models");
-		console.log(`Fetched ${models.length} models from Radius`);
-		return models;
-	} catch (error) {
-		console.error("Failed to fetch Radius models:", error);
-		if (generatorOptions.strict) throw error;
-		return [];
-	}
-}
-
-async function fetchAiGatewayModels(): Promise<{
-	chat: Model<any>[];
-	classifiers: ClassifierModel<"typesafe-system-one">[];
-}> {
-	try {
-		console.log("Fetching models from Vercel AI Gateway API...");
-		const response = await fetch(`${AI_GATEWAY_MODELS_URL}/models`);
-		if (!response.ok) throw new Error(`Vercel AI Gateway API returned ${response.status}`);
-		const data = await response.json();
-		const models: Model<any>[] = [];
-		const classifiers: ClassifierModel<"typesafe-system-one">[] = [];
-
-		const toNumber = (value: string | number | undefined): number => {
-			if (typeof value === "number") {
-				return Number.isFinite(value) ? value : 0;
-			}
-			const parsed = parseFloat(value ?? "0");
-			return Number.isFinite(parsed) ? parsed : 0;
-		};
-
-		const items = Array.isArray(data.data) ? (data.data as AiGatewayModel[]) : [];
-		for (const model of items) {
-			// Evaluation models such as TypeSafe's Jev are served through the
-			// TypeSafe-compatible System One endpoint.
-			if (model.type === "evaluation") {
-				classifiers.push({
-					type: "classifier",
-					id: model.id,
-					name: model.name || model.id,
-					api: "typesafe-system-one",
-					provider: "vercel-ai-gateway",
-					baseUrl: AI_GATEWAY_TYPESAFE_BASE_URL,
-					input: ["text"],
-					cost: {
-						input: roundCost(toNumber(model.pricing?.input) * 1_000_000),
-						output: roundCost(toNumber(model.pricing?.output) * 1_000_000),
-						cacheRead: 0,
-						cacheWrite: 0,
-					},
-					contextWindow: model.context_window || 4096,
-				});
-				continue;
-			}
-			const tags = Array.isArray(model.tags) ? model.tags : [];
-			// Only include models that support tools
-			if (!tags.includes("tool-use")) continue;
-
-			const input: ("text" | "image")[] = ["text"];
-			if (tags.includes("vision")) {
-				input.push("image");
-			}
-
-			models.push({
-				id: model.id,
-				name: model.name || model.id,
-				api: "anthropic-messages",
-				baseUrl: AI_GATEWAY_BASE_URL,
-				provider: "vercel-ai-gateway",
-				reasoning: tags.includes("reasoning"),
-				input,
-				compat: { allowEmptySignature: true },
-				cost: getAiGatewayCost(model.pricing),
-				contextWindow: model.context_window || 4096,
-				maxTokens: model.max_tokens || 4096,
-			});
-		}
-
-		console.log(
-			`Fetched ${models.length} tool-capable and ${classifiers.length} classifier models from Vercel AI Gateway`,
-		);
-		return { chat: models, classifiers };
-	} catch (error) {
-		console.error("Failed to fetch Vercel AI Gateway models:", error);
-		if (generatorOptions.strict) throw error;
-		return { chat: [], classifiers: [] };
-	}
-}
-
 function processZaiModels(data: ModelsDevCatalog): Model<Api>[] {
 	const variants = [
 		{
@@ -1507,307 +1396,6 @@ function processZaiModels(data: ModelsDevCatalog): Model<Api>[] {
 		}
 	}
 
-	return models;
-}
-
-function processBasetenModels(provider: ModelsDevProvider | undefined): Model<Api>[] {
-	if (!provider?.models) return [];
-
-	const baseUrl = "https://inference.baseten.co/v1";
-	const baseCompat: OpenAICompletionsCompat = {
-		supportsStore: false,
-		supportsDeveloperRole: false,
-		supportsReasoningEffort: false,
-		supportsUsageInStreaming: true,
-		maxTokensField: "max_tokens",
-		supportsStrictMode: true,
-		// Baseten automatic prompt caching needs session affinity so related
-		// requests land on the same replica. See:
-		// https://docs.baseten.co/inference/model-apis/pricing-and-limits
-		sendSessionAffinityHeaders: true,
-		supportsLongCacheRetention: false,
-	};
-	const reasoningEffortCompat: OpenAICompletionsCompat = {
-		...baseCompat,
-		supportsReasoningEffort: true,
-		thinkingFormat: "openai",
-	};
-	const toggleReasoningCompat: OpenAICompletionsCompat = {
-		...baseCompat,
-		thinkingFormat: "baseten",
-		chatTemplateArgs: { enable_thinking: { $var: "thinking.enabled" } },
-	};
-	const toggleReasoningEffortCompat: OpenAICompletionsCompat = {
-		...reasoningEffortCompat,
-		thinkingFormat: "baseten",
-		chatTemplateArgs: { enable_thinking: { $var: "thinking.enabled" } },
-	};
-	const toggleThinkingLevelMap = {
-		off: "off",
-		minimal: null,
-		low: null,
-		medium: null,
-		high: "high",
-		xhigh: null,
-		max: null,
-	} as const;
-	const glm52ThinkingLevelMap = {
-		off: "none",
-		minimal: null,
-		low: null,
-		medium: null,
-		high: "high",
-		xhigh: null,
-		max: "max",
-	} as const;
-	const models: Model<Api>[] = [];
-
-	for (const [modelId, model] of Object.entries(provider.models)) {
-		if (model.status === "deprecated") continue;
-
-		const reasoning = model.reasoning === true;
-		const reasoningOptions = model.reasoning_options ?? [];
-		const isGlm52 = modelId === "zai-org/GLM-5.2" || modelId === "zai-org/GLM-5.2-Fast";
-		const supportsToggle = reasoningOptions.some((option) => option.type === "toggle") || isGlm52;
-		const supportsEffort = reasoningOptions.some((option) => option.type === "effort") || isGlm52;
-		const compat =
-			supportsToggle && supportsEffort
-				? toggleReasoningEffortCompat
-				: supportsToggle
-					? toggleReasoningCompat
-					: supportsEffort
-						? reasoningEffortCompat
-						: baseCompat;
-		const thinkingLevelMap = isGlm52
-			? glm52ThinkingLevelMap
-			: supportsToggle
-				? toggleThinkingLevelMap
-				: getEffortThinkingLevelMap(reasoningOptions);
-		// Baseten's GLM-5.2 endpoints are text-only despite models.dev reporting image input.
-		const supportsImageInput = !isGlm52 && model.modalities?.input?.includes("image");
-
-		models.push({
-			id: modelId,
-			name: model.name || modelId,
-			api: "openai-completions",
-			provider: "baseten",
-			baseUrl,
-			reasoning,
-			...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-			input: supportsImageInput ? ["text", "image"] : ["text"],
-			cost: getModelsDevCost(model.cost),
-			compat,
-			contextWindow: model.limit?.context || 4096,
-			maxTokens: model.limit?.output || 4096,
-		});
-	}
-
-	return models;
-}
-
-function processGoogleModels(data: ModelsDevCatalog): Model<Api>[] {
-	const models: Model<Api>[] = [];
-	const googleModels = data.google?.models;
-	if (googleModels) {
-		for (const [modelId, model] of Object.entries(googleModels)) {
-			if (model.tool_call !== true) continue;
-			const source =
-				modelId === "gemini-flash-latest"
-					? (googleModels["gemini-3.5-flash"] ?? model)
-					: modelId === "gemini-flash-lite-latest"
-						? (googleModels["gemini-3.1-flash-lite"] ?? model)
-						: model;
-			const thinkingLevelMap = getGoogleThinkingLevelMap(modelId, source.reasoning_options ?? []);
-
-			models.push({
-				id: modelId,
-				name: model.name || modelId,
-				api: "google-generative-ai",
-				provider: "google",
-				baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-				reasoning: source.reasoning === true,
-				...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-				input: source.modalities?.input?.includes("image") ? ["text", "image"] : ["text"],
-				cost: getModelsDevCost(source.cost),
-				contextWindow: source.limit?.context || 4096,
-				maxTokens: source.limit?.output || 4096,
-			});
-		}
-	}
-
-	// The google-vertex models.dev catalog also includes Claude, OpenAI, and other
-	// MaaS models that do not use the @google/genai Gemini streaming path.
-	const vertexModels = data["google-vertex"]?.models;
-	if (vertexModels) {
-		for (const [modelId, model] of Object.entries(vertexModels)) {
-			if (model.tool_call !== true || !modelId.startsWith("gemini-")) continue;
-			if (modelId === "gemini-3.1-flash-lite-preview") continue;
-			const source =
-				modelId === "gemini-flash-latest"
-					? (vertexModels["gemini-3.5-flash"] ?? model)
-					: modelId === "gemini-flash-lite-latest"
-						? (vertexModels["gemini-3.1-flash-lite"] ?? model)
-						: model;
-			const thinkingLevelMap = getGoogleThinkingLevelMap(modelId, source.reasoning_options ?? []);
-			// models.dev reports Vertex cache_read/cache_write values for Gemini 2.5 Flash that
-			// do not match the official Gemini API standard pricing table. pi only accounts
-			// cachedContentTokenCount as cacheRead.
-			const cacheRead = modelId === "gemini-2.5-flash" ? 0.03 : source.cost?.cache_read || 0;
-
-			models.push({
-				id: modelId,
-				name: model.name || modelId,
-				api: "google-vertex",
-				provider: "google-vertex",
-				baseUrl: VERTEX_BASE_URL,
-				reasoning: source.reasoning === true,
-				...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-				input: source.modalities?.input?.includes("image") ? ["text", "image"] : ["text"],
-				cost: {
-					input: source.cost?.input || 0,
-					output: source.cost?.output || 0,
-					cacheRead,
-					cacheWrite: 0,
-				},
-				contextWindow: source.limit?.context || 4096,
-				maxTokens: source.limit?.output || 4096,
-			});
-		}
-	}
-
-	return models;
-}
-
-function processFireworksModels(provider: ModelsDevProvider | undefined): Model<Api>[] {
-	if (!provider?.models) return [];
-
-	const anthropicCompat: AnthropicMessagesCompat = {
-		allowEmptySignature: true,
-		sendSessionAffinityHeaders: true,
-		supportsEagerToolInputStreaming: false,
-		supportsCacheControlOnTools: false,
-		supportsLongCacheRetention: false,
-	};
-	const openAICompat: OpenAICompletionsCompat = {
-		supportsStore: false,
-		supportsDeveloperRole: false,
-		sendSessionAffinityHeaders: true,
-		supportsLongCacheRetention: false,
-	};
-	const kimiK3Compat: OpenAICompletionsCompat = {
-		...openAICompat,
-		requiresReasoningContentOnAssistantMessages: true,
-		thinkingFormat: "openai",
-	};
-	const models: Model<Api>[] = [];
-
-	for (const [modelId, model] of Object.entries(provider.models)) {
-		if (model.tool_call !== true) continue;
-
-		const input: ("text" | "image")[] = model.modalities?.input?.includes("image")
-			? ["text", "image"]
-			: ["text"];
-		const common = {
-			id: modelId,
-			name: model.name || modelId,
-			provider: "fireworks",
-			reasoning: model.reasoning === true,
-			input,
-			cost: getModelsDevCost(model.cost),
-			contextWindow: model.limit?.context || 4096,
-			maxTokens: model.limit?.output || 4096,
-		};
-
-		if (modelId.includes("glm-")) {
-			models.push({
-				...common,
-				api: "openai-completions",
-				baseUrl: "https://api.fireworks.ai/inference/v1",
-				compat: openAICompat,
-			});
-		} else if (modelId.includes("kimi-k3")) {
-			models.push({
-				...common,
-				api: "openai-completions",
-				baseUrl: "https://api.fireworks.ai/inference/v1",
-				compat: kimiK3Compat,
-			});
-		} else {
-			models.push({
-				...common,
-				api: "anthropic-messages",
-				// Fireworks Anthropic-compatible API - SDK appends /v1/messages.
-				baseUrl: "https://api.fireworks.ai/inference",
-				// Fireworks prompt caching uses automatic prefix matching + session affinity.
-				// x-session-affinity routes requests to the same replica for cache hits.
-				// cache_control on tools and eager_input_streaming are not supported.
-				// See: https://docs.fireworks.ai/tools-sdks/anthropic-compatibility
-				// Use adaptive thinking for cataloged effort controls, with verified
-				// fallbacks where models.dev is incomplete. New models need no allowlist entry.
-				compat: {
-					...anthropicCompat,
-					...(model.reasoning_options?.some((option) => option.type === "effort") ||
-					FIREWORKS_ADAPTIVE_THINKING_FALLBACK_MODELS.has(modelId)
-						? { forceAdaptiveThinking: true }
-						: {}),
-				},
-			});
-		}
-		recordModelsDevReasoningOptions("fireworks", modelId, model);
-	}
-
-	return models;
-}
-
-// Kimi Coding is subscription-backed, so models.dev reports zero cost. Use the
-// equivalent Moonshot API rates to estimate the value of subscription usage.
-const KIMI_CODING_IMPLIED_COSTS: Record<string, Model<Api>["cost"]> = {
-	k3: KIMI_K3_COST,
-	"kimi-for-coding": { input: 0.95, output: 4, cacheRead: 0.19, cacheWrite: 0 },
-	"kimi-for-coding-highspeed": { input: 1.9, output: 8, cacheRead: 0.38, cacheWrite: 0 },
-};
-// Models whose https://api.kimi.com/coding/v1/models entry reports effort levels and
-// dynamic tool loading (tools declared in later system messages). Highspeed reports
-// neither and rejects tool-bearing system messages with a 400.
-const KIMI_CODING_K3_STYLE_MODEL_IDS = new Set(["k3", "k3-256k", "kimi-for-coding"]);
-
-// Kimi Coding uses Chat Completions, the same protocol as the official Kimi Code client.
-function createKimiCodingModels(kimiModels: Record<string, ModelsDevModel>): Model<"openai-completions">[] {
-	const models: Model<"openai-completions">[] = [];
-	for (const [modelId, m] of Object.entries(kimiModels)) {
-		if (m.tool_call !== true) continue;
-
-		const isK3Style = KIMI_CODING_K3_STYLE_MODEL_IDS.has(modelId);
-		const impliedCost = KIMI_CODING_IMPLIED_COSTS[modelId];
-		// K3-style models send reasoning_effort, so expose the effort values models.dev lists.
-		const effortLevels = isK3Style && m.reasoning_options ? getEffortThinkingLevelMap(m.reasoning_options) : undefined;
-
-		models.push({
-			id: modelId,
-			name: m.name || modelId,
-			api: "openai-completions",
-			provider: "kimi-coding",
-			baseUrl: "https://api.kimi.com/coding/v1",
-			compat: {
-				...(isK3Style ? KIMI_K3_OPENAI_COMPAT : KIMI_OPENAI_COMPAT),
-				// All models accept system text after the conversation starts.
-				supportsMidConvoSystemMessages: true,
-				...(isK3Style ? { supportsMidConvoToolAdditions: true } : {}),
-			},
-			reasoning: m.reasoning === true,
-			input: m.modalities?.input?.includes("image") ? ["text", "image"] : ["text"],
-			cost: {
-				input: m.cost?.input || impliedCost?.input || 0,
-				output: m.cost?.output || impliedCost?.output || 0,
-				cacheRead: m.cost?.cache_read || impliedCost?.cacheRead || 0,
-				cacheWrite: m.cost?.cache_write || impliedCost?.cacheWrite || 0,
-			},
-			contextWindow: m.limit?.context || 4096,
-			maxTokens: m.limit?.output || 4096,
-			// Kimi Code reports every model as always-thinking.
-			thinkingLevelMap: { ...effortLevels, off: null },
-		});
-	}
 	return models;
 }
 
@@ -1879,8 +1467,6 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 				recordModelsDevReasoningOptions("anthropic", modelId, m);
 			}
 		}
-
-		models.push(...processGoogleModels(data));
 
 		// Process OpenAI models
 		if (data.openai?.models) {
@@ -2163,8 +1749,6 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 			}
 		}
 
-		models.push(...processFireworksModels(data["fireworks-ai"]));
-
 		// Process NVIDIA NIM models
 		if (data.nvidia?.models) {
 			for (const [modelId, model] of Object.entries(data.nvidia.models)) {
@@ -2222,8 +1806,6 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 				recordModelsDevReasoningOptions("together", modelId, m);
 			}
 		}
-
-		models.push(...processBasetenModels(data.baseten));
 
 		// Process OpenCode models (Zen and Go)
 		// API mapping based on provider.npm field:
@@ -2652,111 +2234,6 @@ async function loadModelsDevClassifierModels(): Promise<ClassifierModel<"typesaf
 // OpenCode Zen serves Jev through its TypeSafe-compatible System One endpoint.
 // Neither its /inference/v1/models listing nor models.dev carries metadata for it.
 // https://opencode.ai/docs/zen
-const OPENCODE_CLASSIFIER_MODELS: ClassifierModel<"typesafe-system-one">[] = [
-	{
-		type: "classifier",
-		id: "jev-1.13",
-		name: "Jev 1.13",
-		api: "typesafe-system-one",
-		provider: "opencode",
-		baseUrl: "https://opencode.ai/inference/v1",
-		input: ["text"],
-		cost: { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 32000,
-	},
-	{
-		type: "classifier",
-		id: "jev-1.13-free",
-		name: "Jev 1.13 Free",
-		api: "typesafe-system-one",
-		provider: "opencode",
-		baseUrl: "https://opencode.ai/inference/v1",
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 32000,
-	},
-];
-
-// Workers AI has no unauthenticated catalog, so its System One models are listed here from
-// Cloudflare's model pages.
-const CLOUDFLARE_WORKERS_AI_CLASSIFIER_MODELS: ClassifierModel<"cloudflare-workers-ai-system-one">[] = [
-	// Cloudflare-hosted Clef decision models. They take up to four PNG, JPEG, or WebP images as data URLs.
-	// Clef Omni also takes audio and video, which classifier contexts do not carry.
-	// Pricing and context: https://developers.cloudflare.com/workers-ai/models/clef/,
-	// https://developers.cloudflare.com/workers-ai/models/clef-flash/,
-	// and https://developers.cloudflare.com/workers-ai/models/clef-omni/
-	{
-		type: "classifier",
-		id: "@cf/cloudflare/clef",
-		name: "Clef",
-		api: "cloudflare-workers-ai-system-one",
-		provider: "cloudflare-workers-ai",
-		baseUrl: CLOUDFLARE_WORKERS_AI_REST_BASE_URL,
-		input: ["text", "image"],
-		cost: { input: 0.24, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 65536,
-		compat: { imageInput: "images" },
-	},
-	{
-		type: "classifier",
-		id: "@cf/cloudflare/clef-flash",
-		name: "Clef Flash",
-		api: "cloudflare-workers-ai-system-one",
-		provider: "cloudflare-workers-ai",
-		baseUrl: CLOUDFLARE_WORKERS_AI_REST_BASE_URL,
-		input: ["text", "image"],
-		cost: { input: 0.038, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 24576,
-		compat: { imageInput: "images" },
-	},
-	{
-		type: "classifier",
-		id: "@cf/cloudflare/clef-omni",
-		name: "Clef Omni",
-		api: "cloudflare-workers-ai-system-one",
-		provider: "cloudflare-workers-ai",
-		baseUrl: CLOUDFLARE_WORKERS_AI_REST_BASE_URL,
-		input: ["text", "image"],
-		cost: { input: 0.15, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 64000,
-		compat: { imageInput: "images" },
-	},
-	// TypeSafe's Jev models take PNG and JPEG images as System One assets.
-	// https://developers.cloudflare.com/ai/models/typesafe/jev/ (jev-latest)
-	// and https://developers.cloudflare.com/ai/models/typesafe/jev-1.14.0/
-	{
-		type: "classifier",
-		id: "typesafe/jev",
-		name: "Jev",
-		api: "cloudflare-workers-ai-system-one",
-		provider: "cloudflare-workers-ai",
-		baseUrl: CLOUDFLARE_WORKERS_AI_REST_BASE_URL,
-		input: ["text", "image"],
-		cost: { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 32000,
-		compat: { imageInput: "assets" },
-	},
-	{
-		type: "classifier",
-		id: "typesafe/jev-1.14.0",
-		name: "Jev 1.14",
-		api: "cloudflare-workers-ai-system-one",
-		provider: "cloudflare-workers-ai",
-		baseUrl: CLOUDFLARE_WORKERS_AI_REST_BASE_URL,
-		input: ["text", "image"],
-		cost: { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 32000,
-		compat: { imageInput: "assets" },
-	},
-];
-
-// OpenAI Decisions API (public beta): gpt-6-luna is its only model. It bills input tokens only,
-// with the same long-context multiplier as chat requests. Only API keys work: Sign in with ChatGPT
-// tokens are rejected on /v1/decisions, and the Codex backend has no Decisions route.
-// The endpoint rejects inputs above 922K tokens (the model's documented maximum input), but
-// requests running longer than about five seconds, currently above roughly 600K input tokens,
-// fail with a gateway timeout.
-// https://developers.openai.com/api/docs/guides/decisions
 const OPENAI_CLASSIFIER_MODELS: ClassifierModel<"openai-decisions">[] = [
 	{
 		type: "classifier",
@@ -2779,13 +2256,12 @@ async function generateModels() {
 	// Radius: its unauthenticated public catalog; authenticated clients overlay it at runtime
 	const modelsDevModels = await loadModelsDevData();
 	const modelsDevClassifierModels = await loadModelsDevClassifierModels();
-	const openRouterCatalog = await fetchOpenRouterModels();
-	const aiGatewayCatalog = await fetchAiGatewayModels();
-	const radiusModels = await fetchRadiusModels();
 
-	// Combine chat models (models.dev has priority where sources overlap).
-	const allModels = [...modelsDevModels, ...openRouterCatalog.chat, ...aiGatewayCatalog.chat, ...radiusModels].filter(
+	// Providers this fork ships. Anything else is dropped at generation time so its
+	// model shard and data/*.json shard are never emitted.
+	const allModels = modelsDevModels.filter(
 		(model) =>
+			KEPT_PROVIDERS.has(model.provider) &&
 			!(model.provider === "xai" && XAI_BUILTIN_EXCLUDED_MODEL_IDS.has(model.id)) &&
 			!((model.provider === "opencode" || model.provider === "opencode-go") && model.id === "gpt-5.3-codex-spark"),
 	);
@@ -3406,20 +2882,12 @@ async function generateModels() {
 		// Only add if not already present (models.dev takes priority over OpenRouter).
 		providers[model.provider].chat[model.id] ??= { ...model, type: "chat" };
 	}
-	for (const model of openRouterCatalog.images) {
-		applyImageInputMetadata(model);
-		providers[model.provider] ??= { chat: {}, image: {}, classifier: {} };
-		providers[model.provider].image[model.id] ??= model;
-	}
 	const classifierModels: ClassifierModel<ClassifierApi>[] = [
 		...modelsDevClassifierModels,
-		...openRouterCatalog.classifiers,
-		...aiGatewayCatalog.classifiers,
-		...OPENCODE_CLASSIFIER_MODELS,
-		...CLOUDFLARE_WORKERS_AI_CLASSIFIER_MODELS,
 		...OPENAI_CLASSIFIER_MODELS,
 	];
 	for (const model of classifierModels) {
+		if (!KEPT_PROVIDERS.has(model.provider)) continue;
 		providers[model.provider] ??= { chat: {}, image: {}, classifier: {} };
 		providers[model.provider].classifier[model.id] ??= model;
 	}
@@ -3509,7 +2977,7 @@ async function generateModels() {
 				};
 
 				const generatedHeader = `// This file is auto-generated by scripts/generate-models.ts
-// Do not edit manually - run 'npm run generate-models' to update
+// Do not edit manually - run 'pnpm generate:models' to update
 
 `;
 				const catalogConstName = (providerId: string) =>

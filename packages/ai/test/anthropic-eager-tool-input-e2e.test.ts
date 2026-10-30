@@ -2,10 +2,7 @@ import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
 import { type BuiltinProvider, complete, getModels, getProviders } from "../src/compat.ts";
 import { getEnvApiKey } from "../src/env-api-keys.ts";
-import type { Api, KnownProvider, Model, ProviderStreamOptions, Tool } from "../src/types.ts";
-import { resolveApiKey } from "./oauth.ts";
-
-const githubCopilotToken = await resolveApiKey("github-copilot");
+import type { Api, Model, ProviderStreamOptions, Tool } from "../src/types.ts";
 
 const echoToolSchema = Type.Object({
 	value: Type.String({ description: "The value to echo" }),
@@ -24,26 +21,23 @@ interface AnthropicEagerE2ECase {
 	apiKey: string | undefined;
 }
 
-function getE2EApiKey(provider: KnownProvider): string | undefined {
-	if (provider === "github-copilot") {
-		return githubCopilotToken;
-	}
-	return getEnvApiKey(provider);
-}
-
 function getAnthropicMessagesModels(provider: BuiltinProvider): Model<"anthropic-messages">[] {
 	const models = getModels(provider) as Model<Api>[];
 	return models.filter((model) => model.api === "anthropic-messages") as Model<"anthropic-messages">[];
 }
 
-const anthropicMessagesCases: AnthropicEagerE2ECase[] = getProviders().flatMap((provider) =>
-	getAnthropicMessagesModels(provider).map((model) => ({
-		name: `${provider}/${model.id}`,
-		provider,
-		model,
-		apiKey: getE2EApiKey(provider),
-	})),
-);
+// GitHub Copilot's upstream catalog drifts from generated models, so its
+// anthropic-messages entries are not probed here.
+const anthropicMessagesCases: AnthropicEagerE2ECase[] = getProviders()
+	.filter((provider) => provider !== "github-copilot")
+	.flatMap((provider) =>
+		getAnthropicMessagesModels(provider).map((model) => ({
+			name: `${provider}/${model.id}`,
+			provider,
+			model,
+			apiKey: getEnvApiKey(provider),
+		})),
+	);
 
 function getProbePriority(model: Model<"anthropic-messages">): number {
 	const modelId = model.id.toLowerCase();
@@ -125,9 +119,9 @@ async function expectToolEnabledRequestAccepted(
 
 describe("Anthropic Messages eager tool input streaming E2E", () => {
 	it("covers every generated anthropic-messages model", () => {
-		const expectedModels = getProviders().flatMap((provider) =>
-			getAnthropicMessagesModels(provider).map((model) => `${provider}/${model.id}`),
-		);
+		const expectedModels = getProviders()
+			.filter((provider) => provider !== "github-copilot")
+			.flatMap((provider) => getAnthropicMessagesModels(provider).map((model) => `${provider}/${model.id}`));
 		expect(anthropicMessagesCases.map((testCase) => testCase.name).sort()).toEqual(expectedModels.sort());
 	});
 

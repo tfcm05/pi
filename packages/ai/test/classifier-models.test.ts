@@ -1,12 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryCredentialStore } from "../src/auth/credential-store.ts";
 import { createModels, createProvider, getModelType } from "../src/models.ts";
-import {
-	builtinModels,
-	getAllBuiltinModels,
-	getBuiltinClassifierModel,
-	getBuiltinClassifierModels,
-} from "../src/providers/all.ts";
+import { builtinModels } from "../src/providers/all.ts";
 import type { Api, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierResult, Model } from "../src/types.ts";
 import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
 
@@ -112,57 +107,6 @@ describe("Models with classifier models", () => {
 		expect(result.errorMessage).toContain("is not a classifier model");
 	});
 
-	it("exposes Jev only through classifier catalog accessors", () => {
-		const jev = getBuiltinClassifierModel("typesafe", "jev-latest");
-		expect(jev).toMatchObject({
-			type: "classifier",
-			api: "typesafe-system-one",
-			provider: "typesafe",
-			contextWindow: 64000,
-		});
-		expect(getBuiltinClassifierModels("typesafe")).toEqual([jev]);
-		expect(getAllBuiltinModels("typesafe")).toEqual([jev]);
-
-		const models = builtinModels();
-		expect(models.getModel("typesafe", "jev-latest")).toBeUndefined();
-		expect(models.getModelOfType("classifier", "typesafe", "jev-latest")).toEqual(jev);
-	});
-
-	it.each([
-		["vercel-ai-gateway", "typesafe-ai/jev", "https://ai-gateway.vercel.sh/typesafe/v1/systemone"],
-		["opencode", "jev-1.13", "https://opencode.ai/inference/v1/systemone"],
-		["opencode", "jev-1.13-free", "https://opencode.ai/inference/v1/systemone"],
-	])("routes %s Jev (%s) to its TypeSafe-compatible endpoint", async (provider, id, url) => {
-		const models = builtinModels();
-		const jev = models.getModelOfType("classifier", provider, id);
-		if (!jev) throw new Error(`missing ${provider} Jev model`);
-		expect(jev).toMatchObject({ api: "typesafe-system-one", contextWindow: 32000 });
-		expect(models.getModel(provider, id)).toBeUndefined();
-
-		const requests: Array<{ url: string; body: Record<string, unknown>; authorization: string | null }> = [];
-		const result = await models.classify(jev, context, {
-			apiKey: "secret",
-			fetch: async (input, init) => {
-				requests.push({
-					url: String(input),
-					body: JSON.parse(String(init?.body)) as Record<string, unknown>,
-					authorization: new Headers(init?.headers).get("authorization"),
-				});
-				return Response.json({ model: id, answers: { approved: { type: "noul", noul: 0.8 } } });
-			},
-		});
-
-		expect(requests).toEqual([
-			{
-				url,
-				body: expect.objectContaining({ model: id, state: context.state }),
-				authorization: "Bearer secret",
-			},
-		]);
-		expect(result.stopReason).toBe("stop");
-		expect(result.answers.approved).toEqual({ type: "bool", probability: 0.8 });
-	});
-
 	it("rejects images for classifier models without image input before calling the provider", async () => {
 		const classifier = classifierModel("test", "text-only");
 		const classify = vi.fn(
@@ -243,19 +187,5 @@ describe("Models with classifier models", () => {
 		expect(await withOAuth.getAvailableOfType("classifier", "openai")).toEqual([]);
 		// Chat models stay available with ChatGPT OAuth.
 		expect((await withOAuth.getAvailable("openai")).some((model) => model.id === "gpt-6-luna")).toBe(true);
-	});
-
-	it("routes OpenRouter classifier models through the System One API", () => {
-		const models = builtinModels();
-		for (const model of getBuiltinClassifierModels("openrouter")) {
-			expect(model).toMatchObject({
-				api: "typesafe-system-one",
-				baseUrl: "https://openrouter.ai/api/v1",
-				// Explicit, so images keep OpenRouter's form when the baseUrl is overridden.
-				compat: { imageInput: "state-image-urls", sendImageOptInHeader: false },
-			});
-			expect(models.getModel("openrouter", model.id)).toBeUndefined();
-			expect(models.getModelOfType("classifier", "openrouter", model.id)).toEqual(model);
-		}
 	});
 });

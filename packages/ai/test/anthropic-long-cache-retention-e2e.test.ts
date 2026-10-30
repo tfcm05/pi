@@ -1,10 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { type BuiltinProvider, complete, getModels, getProviders } from "../src/compat.ts";
 import { getEnvApiKey } from "../src/env-api-keys.ts";
-import type { Api, KnownProvider, Model, ProviderStreamOptions } from "../src/types.ts";
-import { resolveApiKey } from "./oauth.ts";
-
-const githubCopilotToken = await resolveApiKey("github-copilot");
+import type { Api, Model, ProviderStreamOptions } from "../src/types.ts";
 
 interface AnthropicLongCacheRetentionE2ECase {
 	name: string;
@@ -13,26 +10,23 @@ interface AnthropicLongCacheRetentionE2ECase {
 	apiKey: string | undefined;
 }
 
-function getE2EApiKey(provider: KnownProvider): string | undefined {
-	if (provider === "github-copilot") {
-		return githubCopilotToken;
-	}
-	return getEnvApiKey(provider);
-}
-
 function getAnthropicMessagesModels(provider: BuiltinProvider): Model<"anthropic-messages">[] {
 	const models = getModels(provider) as Model<Api>[];
 	return models.filter((model) => model.api === "anthropic-messages") as Model<"anthropic-messages">[];
 }
 
-const anthropicMessagesCases: AnthropicLongCacheRetentionE2ECase[] = getProviders().flatMap((provider) =>
-	getAnthropicMessagesModels(provider).map((model) => ({
-		name: `${provider}/${model.id}`,
-		provider,
-		model,
-		apiKey: getE2EApiKey(provider),
-	})),
-);
+// GitHub Copilot's upstream catalog drifts from generated models, so its
+// anthropic-messages entries are not probed here.
+const anthropicMessagesCases: AnthropicLongCacheRetentionE2ECase[] = getProviders()
+	.filter((provider) => provider !== "github-copilot")
+	.flatMap((provider) =>
+		getAnthropicMessagesModels(provider).map((model) => ({
+			name: `${provider}/${model.id}`,
+			provider,
+			model,
+			apiKey: getEnvApiKey(provider),
+		})),
+	);
 
 function getProbePriority(model: Model<"anthropic-messages">): number {
 	const modelId = model.id.toLowerCase();
@@ -109,9 +103,9 @@ async function expectLongCacheRetentionAccepted(
 
 describe("Anthropic Messages long cache retention E2E", () => {
 	it("covers every generated anthropic-messages model", () => {
-		const expectedModels = getProviders().flatMap((provider) =>
-			getAnthropicMessagesModels(provider).map((model) => `${provider}/${model.id}`),
-		);
+		const expectedModels = getProviders()
+			.filter((provider) => provider !== "github-copilot")
+			.flatMap((provider) => getAnthropicMessagesModels(provider).map((model) => `${provider}/${model.id}`));
 		expect(anthropicMessagesCases.map((testCase) => testCase.name).sort()).toEqual(expectedModels.sort());
 	});
 
