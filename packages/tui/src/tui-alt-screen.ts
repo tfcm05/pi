@@ -4,6 +4,7 @@ import {
 	type AltScreenSearchMatch,
 	getAltScreenSearchMatchKey,
 } from "./alt-screen-search.ts";
+import { linkComponentParent } from "./component-tree.ts";
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import { ScrollView } from "./components/scroll-view.ts";
 import { getKeybindings } from "./keybindings.ts";
@@ -11,9 +12,12 @@ import { isKeyRelease } from "./keys.ts";
 import {
 	getLayoutBoxesAt,
 	getScrollbarGeometry,
+	getScrollContentLine,
 	getScrollViewBox,
 	getScrollViewsAt,
 	type LayoutFrame,
+	type LayoutTree,
+	realignScrollViewContent,
 	renderLayoutFrame,
 	type ScrollbarGeometry,
 } from "./layout.ts";
@@ -28,8 +32,6 @@ import {
 	getKittyImagePlacementRows,
 	type ImageProtocol,
 	isImageLine,
-	setCapabilities,
-	type TerminalCapabilities,
 } from "./terminal-image.ts";
 import {
 	type Component,
@@ -186,8 +188,6 @@ export interface TuiAltScreenOptions {
 	scrollToEndIndicator?: () => string;
 	/** Open an OSC 8 hyperlink activated with a primary-button click. */
 	openUrl?: (url: string) => void;
-	/** Handle an unmodified secondary-button press for clipboard paste. Currently enabled on Windows only. */
-	onRightClickPaste?: () => void;
 	/** Automatically copy selected text to the clipboard on mouse release (default: true). */
 	copyOnSelect?: boolean;
 	/**
@@ -213,7 +213,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private readonly flashes: AltScreenFlashContainer;
 	private altScreenActive = false;
 	private imageProtocol: ImageProtocol = null;
-	private savedCapabilities?: TerminalCapabilities;
 	private readonly uploadedKittyImages = new Map<number, CachedKittyImage>();
 	private selectionAnchor?: SelectionPoint;
 	private selectionFocus?: SelectionPoint;
@@ -248,7 +247,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private readonly searchNavigationButtonStyle: (text: string, hovered: boolean) => string;
 	private readonly scrollToEndIndicator?: () => string;
 	private readonly openUrl?: (url: string) => void;
-	private readonly onRightClickPaste?: () => void;
 	private copyOnSelect: boolean;
 	private readonly copySelection?: (text: string) => Promise<boolean | string>;
 
@@ -267,6 +265,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			},
 		};
 		this.implicitScrollView = new ScrollView(this.implicitDocument, { follow: "end", primary: true });
+		// The render tree is implicitScrollView -> implicitDocument -> children. Record those
+		// links so markDirty bubbles past the TUI itself to the scroll/document caches.
+		linkComponentParent(this.implicitDocument, this.implicitScrollView);
 		this.flashes = new AltScreenFlashContainer(() => this.requestRender());
 		this.wheelScroll = new WheelScrollAccelerator(options.wheelScrollLines ?? 1);
 		this.mouseEnabled = options.mouse ?? true;
@@ -275,7 +276,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.searchNavigationButtonStyle = options.searchNavigationButtonStyle ?? ((text) => text);
 		this.scrollToEndIndicator = options.scrollToEndIndicator;
 		this.openUrl = options.openUrl;
-		this.onRightClickPaste = options.onRightClickPaste;
 		this.copyOnSelect = options.copyOnSelect ?? true;
 		this.copySelection = options.copySelection;
 		this.addInputListener((data) => this.handleViewportInput(data));
@@ -339,6 +339,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return this.layoutRoot ? [this.layoutRoot] : this.children;
 	}
 
+	/** Mounted roots render under implicitDocument, which itself hangs off implicitScrollView. */
+	protected override get renderTreeParent(): Component | undefined {
+		return this.layoutRoot ? undefined : this.implicitDocument;
+	}
+
 	private getPrimaryScrollView(): ScrollView {
 		return this.currentLayout?.primaryScrollView ?? this.implicitScrollView;
 	}
@@ -353,11 +358,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const capabilities = getCapabilities();
 		this.imageProtocol = capabilities.images;
 		this.uploadedKittyImages.clear();
-		if (capabilities.images === "iterm2") {
-			this.savedCapabilities = capabilities;
-			setCapabilities({ ...capabilities, images: null });
-			this.invalidate();
-		}
 		this.lastDocument = [];
 		this.selectionAnchor = undefined;
 		this.selectionFocus = undefined;
@@ -420,10 +420,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			}
 			buffer += `\x1b[0m${ENABLE_AUTOWRAP}\r\n\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`;
 			this.terminal.write(buffer);
-		}
-		if (this.savedCapabilities) {
-			setCapabilities(this.savedCapabilities);
-			this.savedCapabilities = undefined;
 		}
 	}
 
@@ -517,11 +513,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private scrollToPrompt(direction: -1 | 1): void {
 		if (!this.currentLayout) return;
 		const scrollView = this.getPrimaryScrollView();
-		const lines = getScrollViewBox(this.currentLayout, scrollView)?.scrollContentLines;
-		if (!lines) return;
+		const box = getScrollViewBox(this.currentLayout, scrollView);
+		if (!box) return;
 
-		for (let row = scrollView.scrollTop + direction; row >= 0 && row < lines.length; row += direction) {
-			if (!OSC133_PROMPT_START.test(lines[row] ?? "")) continue;
+		// Flow scroll boxes carry an empty scrollContentLines (rows are read lazily),
+		// so the bound is the laid-out content height, not the array length.
+		const contentHeight = box.children[0]?.rect.height ?? box.scrollContentLines?.length ?? 0;
+
+		for (let row = scrollView.scrollTop + direction; row >= 0 && row < contentHeight; row += direction) {
+			if (!OSC133_PROMPT_START.test(getScrollContentLine(box, row))) continue;
 			scrollView.scrollTo(row);
 			this.requestRender();
 			return;
@@ -603,9 +603,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return true;
 	}
 
-	private refreshSearch(layout: LayoutFrame): boolean {
+	private refreshSearch(layout: LayoutTree): void {
 		const search = this.activeSearch;
-		if (!search) return false;
+		if (!search) return;
 		const scrollView = layout.primaryScrollView ?? this.implicitScrollView;
 		const box = getScrollViewBox(layout, scrollView);
 		const lines = box?.scrollContentLines;
@@ -615,14 +615,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			search.selectedKey = undefined;
 			search.selectionMode = "retain";
 			search.component.setResult(-1, 0);
-			return false;
+			return;
 		}
 
 		const shouldRevealSelection = search.selectionMode !== "retain";
 		const result = search.index.search(lines, search.query);
 		const matches = result.matches;
 		search.matches = matches;
-		if (!result.changed && search.selectionMode === "retain") return false;
+		if (!result.changed && search.selectionMode === "retain") return;
 
 		const exactIndex = result.changed
 			? search.selectedKey
@@ -656,12 +656,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		search.selectedKey = selectedIndex >= 0 ? getAltScreenSearchMatchKey(matches[selectedIndex]!) : undefined;
 		search.selectionMode = "retain";
 		search.component.setResult(selectedIndex, matches.length);
-		if (!shouldRevealSelection) return false;
+		if (!shouldRevealSelection) return;
 
 		const selected = matches[selectedIndex];
 		const firstSegment = selected?.segments[0];
 		const lastSegment = selected?.segments[selected.segments.length - 1];
-		if (!box || !firstSegment || !lastSegment || scrollView.viewportHeight <= 0) return false;
+		if (!box || !firstSegment || !lastSegment || scrollView.viewportHeight <= 0) return;
 		const before = scrollView.scrollTop;
 		const visibleBottom = before + scrollView.viewportHeight - 1;
 		let target = before;
@@ -669,7 +669,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			target = firstSegment.row - Math.floor(scrollView.viewportHeight / 3);
 		}
 		scrollView.scrollTo(target, { disableFollow: true });
-		return scrollView.scrollTop !== before;
+		if (scrollView.scrollTop !== before) {
+			realignScrollViewContent(layout, scrollView, before);
+		}
 	}
 
 	/** Show a transient message in the alternate-screen flash stack. */
@@ -866,14 +868,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const focusChanged = result.focus === true && this.getFocusedComponent() !== focusTarget;
 		if (result.focus) this.setFocus(focusTarget);
 		if (result.capture) this.mouseCapture = result.target;
-		return (
+		const shouldRender =
 			result.render ??
 			(focusChanged ||
 				event.type === "press" ||
 				event.type === "click" ||
 				event.type === "drag" ||
-				event.type === "wheel")
-		);
+				event.type === "wheel");
+		if (shouldRender) result.target.component.invalidate();
+		return shouldRender;
 	}
 
 	private dispatchMouseToTarget(
@@ -968,7 +971,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			return;
 		}
 
-		if (this.handleRightClickPaste(raw)) return;
 		this.handleSelectionMouseEvent(raw);
 	}
 
@@ -1024,24 +1026,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			y: Number.parseInt(match[3], 10) - 1,
 			release: match[4] === "m",
 		};
-	}
-
-	private handleRightClickPaste(event: SgrMouseEvent): boolean {
-		if (
-			!this.onRightClickPaste ||
-			process.platform !== "win32" ||
-			process.env.TERM_PROGRAM?.toLowerCase() === "vscode" ||
-			event.release ||
-			event.button !== 2
-		) {
-			return false;
-		}
-		try {
-			this.onRightClickPaste();
-		} catch {
-			// Clipboard paste is best-effort.
-		}
-		return true;
 	}
 
 	private handleScrollToEndIndicatorMouseEvent(event: SgrMouseEvent): boolean {
@@ -1157,7 +1141,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		);
 		if (visibleBottom < visibleTop) return undefined;
 		const pointerRow = Math.max(visibleTop, Math.min(visibleBottom, y));
-		const maxContentRow = Math.max(0, (box.scrollContentLines?.length ?? 1) - 1);
+		const maxContentRow = Math.max(0, (box.children[0]?.rect.height ?? box.scrollContentLines?.length ?? 1) - 1);
 		return {
 			row: Math.max(0, Math.min(maxContentRow, scrollView.scrollTop + pointerRow - box.rect.y)),
 			col: Math.max(0, Math.min(box.rect.width - 1, x - box.rect.x)),
@@ -1178,8 +1162,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	private getSelectionSourceLine(point: SelectionPoint): string {
 		if (point.scrollView && this.currentLayout) {
-			const lines = getScrollViewBox(this.currentLayout, point.scrollView)?.scrollContentLines;
-			if (lines) return lines[point.row] ?? "";
+			const box = getScrollViewBox(this.currentLayout, point.scrollView);
+			if (box) return getScrollContentLine(box, point.row);
 		}
 		return this.previousScreen[point.row] ?? "";
 	}
@@ -1450,16 +1434,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private getActiveSelectionText(): string | undefined {
 		const selection = this.getSelectionBounds();
 		if (!selection) return undefined;
-		let sourceLines: readonly string[] = this.previousScreen;
+		let sourceLineAt = (row: number) => this.previousScreen[row] ?? "";
 		if (selection.start.scrollView) {
 			if (!this.currentLayout) return undefined;
 			const box = getScrollViewBox(this.currentLayout, selection.start.scrollView);
-			if (!box?.scrollContentLines) return undefined;
-			sourceLines = box.scrollContentLines;
+			if (!box) return undefined;
+			sourceLineAt = (row) => getScrollContentLine(box, row);
 		}
 		const lines: string[] = [];
 		for (let row = selection.start.row; row <= selection.end.row; row++) {
-			const line = sourceLines[row] ?? "";
+			const line = sourceLineAt(row);
 			const columns = this.getSelectionColumns(line, row, selection);
 			lines.push(
 				stripTerminalSequences(
@@ -1692,10 +1676,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const width = Math.max(1, this.terminal.columns);
 		const height = Math.max(1, this.terminal.rows);
 		const root = this.layoutRoot ?? this.implicitScrollView;
-		let nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
-		if (this.refreshSearch(nextLayout)) {
-			nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
-		}
+		const nextLayout = renderLayoutFrame(root, width, height, () => this.requestImmediateRender(), {
+			fullScrollContent: Boolean(this.activeSearch),
+			retained: this.renderContext,
+			afterLayout: (tree) => this.refreshSearch(tree),
+		});
 		// Resolve fake cursors before highlighting and compositing, which only track SGR codes
 		let screen = this.resolveFakeCursors(nextLayout.lines.map((line) => line.replace(OSC133_ZONE_PREFIX, "")));
 		screen = this.applySearchHighlights(screen, nextLayout);
@@ -1747,9 +1732,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					? deleteAllKittyPlacements()
 					: this.deleteKittyImages();
 			buffer += `${clearImages}\x1b[2J`;
-		} else if (imagesNeedRedraw) {
-			if (this.imageProtocol === "iterm2") buffer += "\x1b[2J";
-			else if (this.imageProtocol === "kitty") buffer += deleteAllKittyPlacements();
+		} else if (imagesNeedRedraw && this.imageProtocol === "kitty") {
+			buffer += deleteAllKittyPlacements();
 		}
 		buffer += preparedKittyScreen.evictedImageDeletion;
 

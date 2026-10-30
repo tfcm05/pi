@@ -58,7 +58,6 @@ import {
 	resolveJsonSchemaStrictSampling,
 	type UnsupportedStrictSchemaKeywordCheck,
 } from "./constrained-sampling.ts";
-import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { adjustMaxTokensForThinking, buildBaseOptions, clampMaxTokensToContext } from "./simple-options.ts";
 import { splitErrorToolResultImages, transformMessages } from "./transform-messages.ts";
 
@@ -610,15 +609,6 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				const federation = getAnthropicFederation(model, apiKey, options?.headers, options?.env);
 				if (!federation) assertRequestAuth(model.provider, apiKey, options?.headers);
 
-				let copilotDynamicHeaders: Record<string, string> | undefined;
-				if (model.provider === "github-copilot") {
-					const hasImages = hasCopilotVisionInput(normalizedContext.messages);
-					copilotDynamicHeaders = buildCopilotDynamicHeaders({
-						messages: normalizedContext.messages,
-						hasImages,
-					});
-				}
-
 				const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
 				const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
 
@@ -627,7 +617,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					apiKey,
 					options?.headers,
 					options?.fetch,
-					copilotDynamicHeaders,
+					undefined,
 					cacheSessionId,
 					federation,
 					options?.identity,

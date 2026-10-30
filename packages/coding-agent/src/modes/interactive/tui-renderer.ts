@@ -1,5 +1,5 @@
-import type { Terminal, WheelScrollLines } from "@earendil-works/pi-tui";
-import { ProcessTerminal, type TUI, TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
+import type { Terminal, WheelScrollLines } from "pi-tui";
+import { ProcessTerminal, type TUI, TuiAltScreen, TuiMainScreen } from "pi-tui";
 import { copyToClipboard } from "../../utils/clipboard.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { keyDisplayText } from "./components/keybinding-hints.ts";
@@ -10,7 +10,6 @@ export interface InteractiveTuiOptions {
 	readonly showHardwareCursor: boolean;
 	readonly logDirectory: string;
 	readonly terminal?: Terminal;
-	readonly onRightClickPaste?: () => void;
 	readonly fullscreenCopyOnSelect?: boolean;
 	readonly fullscreenWheelScrollLines?: WheelScrollLines;
 }
@@ -33,7 +32,6 @@ export function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScr
 				return theme.bg("selectedBg", theme.fg("text", label));
 			},
 			openUrl: openBrowser,
-			onRightClickPaste: options.onRightClickPaste,
 			copyOnSelect: options.fullscreenCopyOnSelect,
 			wheelScrollLines: options.fullscreenWheelScrollLines ?? "auto",
 			copySelection: async (text) => {

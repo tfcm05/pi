@@ -1,5 +1,5 @@
 {
-	"name": "@earendil-works/pi-ai",
+	"name": "pi-ai",
 	"version": "1.4.0",
 	"description": "Unified LLM API with automatic model discovery and provider configuration",
 	"type": "module",
@@ -39,10 +39,6 @@
 			"types": "./dist/oauth.d.ts",
 			"import": "./dist/oauth.js"
 		},
-		"./bedrock-provider": {
-			"types": "./dist/bedrock-provider.d.ts",
-			"import": "./dist/bedrock-provider.js"
-		},
 		"./bun-oauth": {
 			"types": "./dist/bun-oauth.d.ts",
 			"import": "./dist/bun-oauth.js"
@@ -63,15 +59,11 @@
 		"check:model-data": "node scripts/check-model-data.ts",
 		"build": "pnpm run generate-models && pnpm run build:offline",
 		"build:offline": "pnpm run check:model-data && tsc -p tsconfig.build.json && shx rm -rf dist/providers/data && shx cp -r src/providers/data dist/providers/data",
-		"test": "vitest --run",
 		"prepublishOnly": "pnpm run clean && pnpm run build"
 	},
 	"dependencies": {
 		"@anthropic-ai/sdk": "0.129.0",
-		"@aws-sdk/client-bedrock-runtime": "3.1127.0",
-		"@earendil-works/pi-telemetry": "workspace:*",
-		"@smithy/node-http-handler": "4.12.1",
-		"@smithy/types": "4.19.0",
+		"pi-telemetry": "workspace:*",
 		"http-proxy-agent": "9.1.0",
 		"https-proxy-agent": "9.1.0",
 		"openai": "7.19.0",
@@ -84,7 +76,6 @@
 		"openai",
 		"anthropic",
 		"gemini",
-		"bedrock",
 		"unified",
 		"api"
 	],
@@ -99,8 +90,6 @@
 		"node": ">=22.19.0"
 	},
 	"devDependencies": {
-		"@types/node": "22.19.19",
-		"canvas": "3.2.3",
-		"vitest": "4.1.11"
+		"@types/node": "22.19.19"
 	}
 }

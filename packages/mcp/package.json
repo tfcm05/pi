@@ -1,5 +1,5 @@
 {
-	"name": "@earendil-works/pi-mcp",
+	"name": "pi-mcp",
 	"version": "1.4.0",
 	"description": "Standalone Model Context Protocol client for pi and other applications",
 	"type": "module",
@@ -26,14 +26,12 @@
 	"files": [
 		"dist",
 		"README.md",
-		"CHANGELOG.md",
 		"LICENSES"
 	],
 	"scripts": {
 		"clean": "shx rm -rf dist",
 		"build": "tsc -p tsconfig.build.json",
-		"test": "vitest --run",
-		"prepublishOnly": "npm run clean && npm run build"
+		"prepublishOnly": "pnpm run clean && pnpm run build"
 	},
 	"keywords": [
 		"mcp",
@@ -50,12 +48,7 @@
 	"engines": {
 		"node": ">=22.19.0"
 	},
-	"dependencies": {
-		"cross-spawn": "7.0.6"
-	},
 	"devDependencies": {
-		"@types/cross-spawn": "6.0.6",
-		"shx": "0.3.4",
-		"vitest": "4.1.11"
+		"shx": "0.3.4"
 	}
 }

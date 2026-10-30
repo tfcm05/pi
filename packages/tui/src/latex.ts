@@ -826,7 +826,7 @@ function renderLayout(source: string, nodes: readonly LayoutNode[]): Layout {
 		if (renderedLines.length === 0) {
 			firstBaseline = lineLayout.baseline;
 		}
-		renderedLines.push(...lineLayout.lines);
+		for (const line of lineLayout.lines) renderedLines.push(line);
 	}
 	return {
 		lines: renderedLines,

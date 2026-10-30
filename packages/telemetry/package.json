@@ -1,5 +1,5 @@
 {
-	"name": "@earendil-works/pi-telemetry",
+	"name": "pi-telemetry",
 	"version": "1.4.0",
 	"description": "Vendor-neutral telemetry contracts and typed schema utilities for pi",
 	"type": "module",
@@ -27,8 +27,7 @@
 	"scripts": {
 		"clean": "shx rm -rf dist",
 		"build": "tsc -p tsconfig.build.json",
-		"test": "vitest --run",
-		"prepublishOnly": "npm run clean && npm run build"
+		"prepublishOnly": "pnpm run clean && pnpm run build"
 	},
 	"keywords": [
 		"telemetry",
@@ -46,7 +45,6 @@
 		"node": ">=22.19.0"
 	},
 	"devDependencies": {
-		"@types/node": "22.19.19",
-		"vitest": "4.1.11"
+		"@types/node": "22.19.19"
 	}
 }

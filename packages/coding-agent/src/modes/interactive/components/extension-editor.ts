@@ -12,7 +12,7 @@ import {
 	Spacer,
 	Text,
 	type TUI,
-} from "@earendil-works/pi-tui";
+} from "pi-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { editInExternalEditor } from "../external-editor.ts";
 import { getEditorTheme, theme } from "../theme/theme.ts";
@@ -54,11 +54,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 		this.tui = tui;
 		this.keybindings = keybindings;
-		this.externalEditorCommand =
-			externalEditorCommand ||
-			process.env.VISUAL ||
-			process.env.EDITOR ||
-			(process.platform === "win32" ? "notepad" : "nano");
+		this.externalEditorCommand = externalEditorCommand || process.env.VISUAL || process.env.EDITOR || "nano";
 		this.onSubmitCallback = onSubmit;
 		this.onCancelCallback = onCancel;
 		const { description, ...editorOptions } = options ?? {};

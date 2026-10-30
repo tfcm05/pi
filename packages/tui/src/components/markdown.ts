@@ -1,6 +1,7 @@
 import { Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens } from "marked";
 import markedCjkFriendly from "marked-cjk-friendly";
-import { renderLatex } from "../latex.ts";
+import { ensureLatexLoaded, getRenderLatex } from "../latex.lazy.ts";
+import { markComponentDirty } from "../render-context.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
@@ -264,13 +265,8 @@ export class Markdown implements Component {
 	private options: MarkdownOptions;
 	private defaultStylePrefix?: string;
 
-	// Cache for rendered output
-	private cachedText?: string;
-	private cachedWidth?: number;
-	private cachedLines?: string[];
-	// Parsed tokens depend only on the source, so they survive theme and width invalidation. Held weakly: a token tree is
-	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
-	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
+	// Line cache lives in RenderContext. Tokens depend only on source, so they survive theme/width invalidation.
+	// Held weakly: a token tree is about ten times the source size, and every transcript message keeps a Markdown.
 	private cachedTokens?: WeakRef<{ source: string; tokens: Token[] }>;
 
 	constructor(
@@ -287,6 +283,9 @@ export class Markdown implements Component {
 		this.theme = theme;
 		this.defaultTextStyle = defaultTextStyle;
 		this.options = options ? { ...options } : {};
+		if (this.options.renderLatex !== false) {
+			void ensureLatexLoaded(() => this.invalidate());
+		}
 	}
 
 	setText(text: string): void {
@@ -295,29 +294,17 @@ export class Markdown implements Component {
 	}
 
 	invalidate(): void {
-		this.cachedText = undefined;
-		this.cachedWidth = undefined;
-		this.cachedLines = undefined;
+		markComponentDirty(this);
 	}
 
 	render(width: number): string[] {
-		// Check cache
-		if (this.cachedLines && this.cachedText === this.text && this.cachedWidth === width) {
-			return this.cachedLines;
-		}
-
 		// Calculate available width for content (subtract horizontal padding)
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
 		const text = this.options.transform?.(this.text, contentWidth) ?? this.text;
 
 		// Don't render anything if there's no actual text
 		if (!text || text.trim() === "") {
-			const result: string[] = [];
-			// Update cache
-			this.cachedText = this.text;
-			this.cachedWidth = width;
-			this.cachedLines = result;
-			return result;
+			return [];
 		}
 
 		// Replace tabs with 3 spaces for consistent rendering
@@ -391,11 +378,6 @@ export class Markdown implements Component {
 		// Combine top padding, content, and bottom padding
 		const result = emptyLines.concat(contentLines, emptyLines);
 		flattenLines(result);
-
-		// Update cache
-		this.cachedText = this.text;
-		this.cachedWidth = width;
-		this.cachedLines = result;
 
 		return result.length > 0 ? result : [""];
 	}
@@ -536,9 +518,10 @@ export class Markdown implements Component {
 
 			case "latexBlock": {
 				const latexToken = token as LatexToken;
+				const latex = getRenderLatex();
 				const rendered =
-					!latexToken.pending && this.options.renderLatex !== false
-						? (renderLatex(latexToken.text, { display: true }) ?? latexToken.raw.trim())
+					!latexToken.pending && this.options.renderLatex !== false && latex
+						? (latex(latexToken.text, { display: true }) ?? latexToken.raw.trim())
 						: latexToken.raw.trim();
 				for (const line of rendered.split("\n")) {
 					lines.push(this.applyDefaultStyle(line));
@@ -573,7 +556,7 @@ export class Markdown implements Component {
 
 			case "list": {
 				const listLines = this.renderList(token as Tokens.List, 0, width, styleContext);
-				lines.push(...listLines);
+				for (const line of listLines) lines.push(line);
 				// Don't add spacing after lists if a space token follows
 				// (the space token will handle it)
 				break;
@@ -581,7 +564,7 @@ export class Markdown implements Component {
 
 			case "table": {
 				const tableLines = this.renderTable(token as Tokens.Table, width, nextTokenType, styleContext);
-				lines.push(...tableLines);
+				for (const line of tableLines) lines.push(line);
 				break;
 			}
 
@@ -676,9 +659,10 @@ export class Markdown implements Component {
 			switch (token.type) {
 				case "latex": {
 					const latexToken = token as LatexToken;
+					const latex = getRenderLatex();
 					const rendered =
-						!latexToken.pending && this.options.renderLatex !== false
-							? (renderLatex(latexToken.text) ?? latexToken.raw)
+						!latexToken.pending && this.options.renderLatex !== false && latex
+							? (latex(latexToken.text) ?? latexToken.raw)
 							: latexToken.raw;
 					result += applyTextWithNewlines(rendered);
 					break;
@@ -810,7 +794,8 @@ export class Markdown implements Component {
 
 			for (const itemToken of item.tokens) {
 				if (itemToken.type === "list") {
-					lines.push(...this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext));
+					for (const line of this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext))
+						lines.push(line);
 					renderedAnyLine = true;
 					continue;
 				}

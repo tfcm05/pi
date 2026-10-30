@@ -592,7 +592,6 @@ export const CompatSchemasByApi = {
 	"openai-completions": OpenAICompletionsCompatSchema,
 	"openai-responses": OpenAIResponsesCompatSchema,
 	"anthropic-messages": AnthropicMessagesCompatSchema,
-	"bedrock-converse-stream": BedrockCompatSchema,
 } as const;
 
 const ProviderCompatProperties = mergeCompatProperties(

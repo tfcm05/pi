@@ -1,5 +1,7 @@
 import { fuzzyFilter } from "../fuzzy.ts";
+import { centeredVisibleRange, clampIndex, wrapStep } from "../list-navigation.ts";
 import { getKeybindings } from "../keybindings.ts";
+import { markComponentDirty } from "../render-context.ts";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "../tui.ts";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 import { Input } from "./input.ts";
@@ -77,6 +79,7 @@ export class SettingsList implements Component {
 		const item = this.items.find((i) => i.id === id);
 		if (item) {
 			item.currentValue = newValue;
+			this.invalidate();
 		}
 	}
 
@@ -86,10 +89,12 @@ export class SettingsList implements Component {
 		const index = items.findIndex((i) => i.id === id);
 		if (index !== -1) {
 			this.selectedIndex = index;
+			this.invalidate();
 		}
 	}
 
 	invalidate(): void {
+		markComponentDirty(this);
 		this.submenuComponent?.invalidate?.();
 	}
 
@@ -106,7 +111,7 @@ export class SettingsList implements Component {
 		const lines: string[] = [];
 
 		if (this.searchEnabled && this.searchInput) {
-			lines.push(...this.searchInput.render(width));
+			for (const line of this.searchInput.render(width)) lines.push(line);
 			lines.push("");
 		}
 
@@ -195,7 +200,7 @@ export class SettingsList implements Component {
 		if (event.type === "wheel" && event.wheelDelta) {
 			const delta = event.wheelDelta < 0 ? -1 : 1;
 			const previousIndex = this.selectedIndex;
-			this.selectedIndex = Math.max(0, Math.min(displayItems.length - 1, this.selectedIndex + delta));
+			this.selectedIndex = clampIndex(this.selectedIndex + delta, displayItems.length);
 			return { handled: true, render: this.selectedIndex !== previousIndex };
 		}
 		// Hover must not change selection: the visible range is centered on it.
@@ -232,10 +237,10 @@ export class SettingsList implements Component {
 		const displayItems = this.getDisplayItems();
 		if (kb.matches(data, "tui.select.up")) {
 			if (displayItems.length === 0) return;
-			this.selectedIndex = this.selectedIndex === 0 ? displayItems.length - 1 : this.selectedIndex - 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, displayItems.length, -1);
 		} else if (kb.matches(data, "tui.select.down")) {
 			if (displayItems.length === 0) return;
-			this.selectedIndex = this.selectedIndex === displayItems.length - 1 ? 0 : this.selectedIndex + 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, displayItems.length, 1);
 		} else if (
 			kb.matches(data, "tui.select.confirm") ||
 			(data === " " && (!this.searchEnabled || this.searchInput?.getValue().length === 0))
@@ -254,11 +259,7 @@ export class SettingsList implements Component {
 	}
 
 	private getVisibleRange(displayItems: readonly SettingItem[]): { startIndex: number; endIndex: number } {
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), displayItems.length - this.maxVisible),
-		);
-		return { startIndex, endIndex: Math.min(startIndex + this.maxVisible, displayItems.length) };
+		return centeredVisibleRange(this.selectedIndex, displayItems.length, this.maxVisible);
 	}
 
 	private activateItem(): void {

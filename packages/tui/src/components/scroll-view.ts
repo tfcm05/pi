@@ -1,4 +1,6 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../layout-node.ts";
+import { renderLayoutDocument } from "../layout.ts";
+import { markComponentDirty } from "../render-context.ts";
 import { type Component, Container } from "../tui.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -44,7 +46,7 @@ export class ScrollView extends Container {
 			throw new Error(`Unsupported ScrollView axis: ${options.axis}`);
 		}
 		this.child = component;
-		this.children.push(component);
+		this.adopt(component);
 		this.followEnd = (options.follow ?? "none") === "end";
 		this.followingEnd = this.followEnd;
 		this.primary = options.primary ?? false;
@@ -142,6 +144,8 @@ export class ScrollView extends Container {
 		this.followingEnd = nextFollowingEnd;
 		this.followSuppressedAtEnd = nextFollowSuppressedAtEnd;
 		if (moved) this.markScrollbarActivity();
+		// scrollTop changes the painted window: drop this entry (and ancestors); descendants stay.
+		markComponentDirty(this);
 		this.requestRenderCallback?.();
 	}
 
@@ -157,7 +161,10 @@ export class ScrollView extends Container {
 		this.followingEnd = this.followEnd && next === maxScrollTop;
 		this.followSuppressedAtEnd = false;
 		if (moved !== 0) this.markScrollbarActivity();
-		if (moved !== 0 || this.followingEnd !== wasFollowingEnd) this.requestRenderCallback?.();
+		if (moved !== 0 || this.followingEnd !== wasFollowingEnd) {
+			markComponentDirty(this); // see scrollTo
+			this.requestRenderCallback?.();
+		}
 		return requested - moved;
 	}
 
@@ -170,6 +177,7 @@ export class ScrollView extends Container {
 		this.followSuppressedAtEnd = false;
 		if (changed) {
 			this.markScrollbarActivity();
+			markComponentDirty(this); // see scrollTo
 			this.requestRenderCallback?.();
 		}
 	}
@@ -182,10 +190,10 @@ export class ScrollView extends Container {
 		this.followSuppressedAtEnd = false;
 		if (changed) {
 			this.markScrollbarActivity();
+			markComponentDirty(this); // see scrollTo
 			this.requestRenderCallback?.();
 		}
 	}
-
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {
 		this.contentHeight = Math.max(0, Math.floor(contentHeight));
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));
@@ -212,10 +220,9 @@ export class ScrollView extends Container {
 		throw new Error("ScrollView child cannot be cleared");
 	}
 
+	/** Document path: flatten via LAYOUT_NODE (child at content width). */
 	override render(width: number): string[] {
-		const contentWidth = this.getContentWidth(width);
-		const lines = this.child.render(contentWidth);
-		return contentWidth === width ? lines : lines.map((line) => `${line} `);
+		return renderLayoutDocument(this, width);
 	}
 
 	[LAYOUT_NODE](): ScrollLayoutNode {

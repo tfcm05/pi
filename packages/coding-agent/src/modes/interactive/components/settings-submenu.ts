@@ -9,7 +9,7 @@ import {
 	type SelectListLayoutOptions,
 	Spacer,
 	Text,
-} from "@earendil-works/pi-tui";
+} from "pi-tui";
 import { getSelectListTheme, theme } from "../theme/theme.ts";
 
 const SUBMENU_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
@@ -113,7 +113,7 @@ export class SelectSubmenu extends Container {
 			: this.allOptions;
 
 		const newList = this.buildSelectList(filtered, "");
-		this.children[this.listChildIndex] = newList;
+		this.replaceChild(this.listChildIndex, newList);
 		this.selectList = newList;
 	}
 

@@ -2,105 +2,42 @@
 // Do not edit manually - run 'npm run generate-models' to update
 
 import { ANTHROPIC_CLASSIFIER_MODELS, ANTHROPIC_IMAGE_MODELS, ANTHROPIC_MODELS } from "./providers/anthropic.models.ts";
-import { DEEPSEEK_CLASSIFIER_MODELS, DEEPSEEK_IMAGE_MODELS, DEEPSEEK_MODELS } from "./providers/deepseek.models.ts";
-import { GITHUB_COPILOT_CLASSIFIER_MODELS, GITHUB_COPILOT_IMAGE_MODELS, GITHUB_COPILOT_MODELS } from "./providers/github-copilot.models.ts";
-import { KIMI_CODING_CLASSIFIER_MODELS, KIMI_CODING_IMAGE_MODELS, KIMI_CODING_MODELS } from "./providers/kimi-coding.models.ts";
 import { OPENAI_CLASSIFIER_MODELS, OPENAI_IMAGE_MODELS, OPENAI_MODELS } from "./providers/openai.models.ts";
-import { QWEN_TOKEN_PLAN_CLASSIFIER_MODELS, QWEN_TOKEN_PLAN_IMAGE_MODELS, QWEN_TOKEN_PLAN_MODELS } from "./providers/qwen-token-plan.models.ts";
 import { QWEN_TOKEN_PLAN_CN_CLASSIFIER_MODELS, QWEN_TOKEN_PLAN_CN_IMAGE_MODELS, QWEN_TOKEN_PLAN_CN_MODELS } from "./providers/qwen-token-plan-cn.models.ts";
-import { QWEN_TOKEN_PLAN_INDIVIDUAL_CLASSIFIER_MODELS, QWEN_TOKEN_PLAN_INDIVIDUAL_IMAGE_MODELS, QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS } from "./providers/qwen-token-plan-individual.models.ts";
-import { XIAOMI_TOKEN_PLAN_AMS_CLASSIFIER_MODELS, XIAOMI_TOKEN_PLAN_AMS_IMAGE_MODELS, XIAOMI_TOKEN_PLAN_AMS_MODELS } from "./providers/xiaomi-token-plan-ams.models.ts";
 import { XIAOMI_TOKEN_PLAN_CN_CLASSIFIER_MODELS, XIAOMI_TOKEN_PLAN_CN_IMAGE_MODELS, XIAOMI_TOKEN_PLAN_CN_MODELS } from "./providers/xiaomi-token-plan-cn.models.ts";
-import { XIAOMI_TOKEN_PLAN_SGP_CLASSIFIER_MODELS, XIAOMI_TOKEN_PLAN_SGP_IMAGE_MODELS, XIAOMI_TOKEN_PLAN_SGP_MODELS } from "./providers/xiaomi-token-plan-sgp.models.ts";
-import { ZAI_CLASSIFIER_MODELS, ZAI_IMAGE_MODELS, ZAI_MODELS } from "./providers/zai.models.ts";
-import { ZAI_CODING_CN_CLASSIFIER_MODELS, ZAI_CODING_CN_IMAGE_MODELS, ZAI_CODING_CN_MODELS } from "./providers/zai-coding-cn.models.ts";
 
 export const MODELS: {
 	readonly "anthropic": typeof ANTHROPIC_MODELS;
-	readonly "deepseek": typeof DEEPSEEK_MODELS;
-	readonly "github-copilot": typeof GITHUB_COPILOT_MODELS;
-	readonly "kimi-coding": typeof KIMI_CODING_MODELS;
 	readonly "openai": typeof OPENAI_MODELS;
-	readonly "qwen-token-plan": typeof QWEN_TOKEN_PLAN_MODELS;
 	readonly "qwen-token-plan-cn": typeof QWEN_TOKEN_PLAN_CN_MODELS;
-	readonly "qwen-token-plan-individual": typeof QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS;
-	readonly "xiaomi-token-plan-ams": typeof XIAOMI_TOKEN_PLAN_AMS_MODELS;
 	readonly "xiaomi-token-plan-cn": typeof XIAOMI_TOKEN_PLAN_CN_MODELS;
-	readonly "xiaomi-token-plan-sgp": typeof XIAOMI_TOKEN_PLAN_SGP_MODELS;
-	readonly "zai": typeof ZAI_MODELS;
-	readonly "zai-coding-cn": typeof ZAI_CODING_CN_MODELS;
 } = {
 	"anthropic": ANTHROPIC_MODELS,
-	"deepseek": DEEPSEEK_MODELS,
-	"github-copilot": GITHUB_COPILOT_MODELS,
-	"kimi-coding": KIMI_CODING_MODELS,
 	"openai": OPENAI_MODELS,
-	"qwen-token-plan": QWEN_TOKEN_PLAN_MODELS,
 	"qwen-token-plan-cn": QWEN_TOKEN_PLAN_CN_MODELS,
-	"qwen-token-plan-individual": QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS,
-	"xiaomi-token-plan-ams": XIAOMI_TOKEN_PLAN_AMS_MODELS,
 	"xiaomi-token-plan-cn": XIAOMI_TOKEN_PLAN_CN_MODELS,
-	"xiaomi-token-plan-sgp": XIAOMI_TOKEN_PLAN_SGP_MODELS,
-	"zai": ZAI_MODELS,
-	"zai-coding-cn": ZAI_CODING_CN_MODELS,
 };
 
 export const IMAGE_MODELS: {
 	readonly "anthropic": typeof ANTHROPIC_IMAGE_MODELS;
-	readonly "deepseek": typeof DEEPSEEK_IMAGE_MODELS;
-	readonly "github-copilot": typeof GITHUB_COPILOT_IMAGE_MODELS;
-	readonly "kimi-coding": typeof KIMI_CODING_IMAGE_MODELS;
 	readonly "openai": typeof OPENAI_IMAGE_MODELS;
-	readonly "qwen-token-plan": typeof QWEN_TOKEN_PLAN_IMAGE_MODELS;
 	readonly "qwen-token-plan-cn": typeof QWEN_TOKEN_PLAN_CN_IMAGE_MODELS;
-	readonly "qwen-token-plan-individual": typeof QWEN_TOKEN_PLAN_INDIVIDUAL_IMAGE_MODELS;
-	readonly "xiaomi-token-plan-ams": typeof XIAOMI_TOKEN_PLAN_AMS_IMAGE_MODELS;
 	readonly "xiaomi-token-plan-cn": typeof XIAOMI_TOKEN_PLAN_CN_IMAGE_MODELS;
-	readonly "xiaomi-token-plan-sgp": typeof XIAOMI_TOKEN_PLAN_SGP_IMAGE_MODELS;
-	readonly "zai": typeof ZAI_IMAGE_MODELS;
-	readonly "zai-coding-cn": typeof ZAI_CODING_CN_IMAGE_MODELS;
 } = {
 	"anthropic": ANTHROPIC_IMAGE_MODELS,
-	"deepseek": DEEPSEEK_IMAGE_MODELS,
-	"github-copilot": GITHUB_COPILOT_IMAGE_MODELS,
-	"kimi-coding": KIMI_CODING_IMAGE_MODELS,
 	"openai": OPENAI_IMAGE_MODELS,
-	"qwen-token-plan": QWEN_TOKEN_PLAN_IMAGE_MODELS,
 	"qwen-token-plan-cn": QWEN_TOKEN_PLAN_CN_IMAGE_MODELS,
-	"qwen-token-plan-individual": QWEN_TOKEN_PLAN_INDIVIDUAL_IMAGE_MODELS,
-	"xiaomi-token-plan-ams": XIAOMI_TOKEN_PLAN_AMS_IMAGE_MODELS,
 	"xiaomi-token-plan-cn": XIAOMI_TOKEN_PLAN_CN_IMAGE_MODELS,
-	"xiaomi-token-plan-sgp": XIAOMI_TOKEN_PLAN_SGP_IMAGE_MODELS,
-	"zai": ZAI_IMAGE_MODELS,
-	"zai-coding-cn": ZAI_CODING_CN_IMAGE_MODELS,
 };
 
 export const CLASSIFIER_MODELS: {
 	readonly "anthropic": typeof ANTHROPIC_CLASSIFIER_MODELS;
-	readonly "deepseek": typeof DEEPSEEK_CLASSIFIER_MODELS;
-	readonly "github-copilot": typeof GITHUB_COPILOT_CLASSIFIER_MODELS;
-	readonly "kimi-coding": typeof KIMI_CODING_CLASSIFIER_MODELS;
 	readonly "openai": typeof OPENAI_CLASSIFIER_MODELS;
-	readonly "qwen-token-plan": typeof QWEN_TOKEN_PLAN_CLASSIFIER_MODELS;
 	readonly "qwen-token-plan-cn": typeof QWEN_TOKEN_PLAN_CN_CLASSIFIER_MODELS;
-	readonly "qwen-token-plan-individual": typeof QWEN_TOKEN_PLAN_INDIVIDUAL_CLASSIFIER_MODELS;
-	readonly "xiaomi-token-plan-ams": typeof XIAOMI_TOKEN_PLAN_AMS_CLASSIFIER_MODELS;
 	readonly "xiaomi-token-plan-cn": typeof XIAOMI_TOKEN_PLAN_CN_CLASSIFIER_MODELS;
-	readonly "xiaomi-token-plan-sgp": typeof XIAOMI_TOKEN_PLAN_SGP_CLASSIFIER_MODELS;
-	readonly "zai": typeof ZAI_CLASSIFIER_MODELS;
-	readonly "zai-coding-cn": typeof ZAI_CODING_CN_CLASSIFIER_MODELS;
 } = {
 	"anthropic": ANTHROPIC_CLASSIFIER_MODELS,
-	"deepseek": DEEPSEEK_CLASSIFIER_MODELS,
-	"github-copilot": GITHUB_COPILOT_CLASSIFIER_MODELS,
-	"kimi-coding": KIMI_CODING_CLASSIFIER_MODELS,
 	"openai": OPENAI_CLASSIFIER_MODELS,
-	"qwen-token-plan": QWEN_TOKEN_PLAN_CLASSIFIER_MODELS,
 	"qwen-token-plan-cn": QWEN_TOKEN_PLAN_CN_CLASSIFIER_MODELS,
-	"qwen-token-plan-individual": QWEN_TOKEN_PLAN_INDIVIDUAL_CLASSIFIER_MODELS,
-	"xiaomi-token-plan-ams": XIAOMI_TOKEN_PLAN_AMS_CLASSIFIER_MODELS,
 	"xiaomi-token-plan-cn": XIAOMI_TOKEN_PLAN_CN_CLASSIFIER_MODELS,
-	"xiaomi-token-plan-sgp": XIAOMI_TOKEN_PLAN_SGP_CLASSIFIER_MODELS,
-	"zai": ZAI_CLASSIFIER_MODELS,
-	"zai-coding-cn": ZAI_CODING_CN_CLASSIFIER_MODELS,
 };

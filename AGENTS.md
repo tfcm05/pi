@@ -16,7 +16,7 @@
 - Inline single-line helpers that have only one call site
 - **No inline imports** (`await import()`, `import("pkg").Type`). Top-level imports only
 - In `packages/coding-agent`, resolve package assets through helpers in `src/config.ts`. Do not use `__dirname` directly
-- Use only erasable TypeScript syntax in `packages/*/src` and `packages/*/test`: no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`
+- Use only erasable TypeScript syntax in `packages/*/src`: no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`
 - Never hardcode key checks. Add defaults to `DEFAULT_EDITOR_KEYBINDINGS` or `DEFAULT_APP_KEYBINDINGS`
 - Never modify `packages/ai/src/models.generated.ts` directly; update `packages/ai/scripts/generate-models.ts`, then regenerate. Generated model data in `packages/ai/src/providers/data/` is gitignored: never stage it
 
@@ -32,13 +32,9 @@ Do not preserve upstream backward compatibility unless the user asks.
 
 ## Commands
 
-- After code changes (not docs): `pnpm check`. Fix all errors before committing. Does not run tests.
-- Never run `pnpm build` or `pnpm test` unless requested.
-- For all non-e2e tests, run `./test.sh` from the repo root. Otherwise run specific tests from the package root:
-  - Vitest: `node "$(git rev-parse --show-toplevel)/node_modules/vitest/dist/cli.js" --run test/specific.test.ts`
-  - `packages/tui` (`node:test`): `node --test --experimental-strip-types test/specific.test.ts`
-- If you create or modify a test file, run it until it passes.
-- For `packages/coding-agent/test/suite/`, use `test/suite/harness.ts` + the faux provider. No real provider APIs.
+- After code changes (not docs): `pnpm check`（仅 `tsc --noEmit`）。修完再提交。
+- Never run `pnpm build` unless requested.
+- No biome / vitest / `./test.sh` in this fork. Local CLI: `./scripts/pi-test.sh`.
 - For ad-hoc scripts, write them to a temp file, run, remove when done.
 - Never commit unless the user asks.
 - Hydrate/update locally with `pnpm install`.
@@ -49,10 +45,6 @@ Do not preserve upstream backward compatibility unless the user asks.
 - Stage explicit paths; never `git add -A` / `git add .`.
 - Never run `git reset --hard`, `git checkout .`, `git clean -fd`, `git stash`, `git commit --no-verify`.
 - Never force push.
-
-## Testing interactive mode
-
-Load `.pi/skills/interactive-testing.md`.
 
 ## User Override
 

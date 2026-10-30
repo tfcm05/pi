@@ -9,7 +9,7 @@ import {
 	Text,
 	type TUI,
 	type TuiMouseEvent,
-} from "@earendil-works/pi-tui";
+} from "pi-tui";
 import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../core/extensions/types.ts";
 
 /** What this component needs from a tool: how to draw it, without executing it. */
@@ -17,6 +17,7 @@ export type { ToolRenderers };
 
 import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
+import { DeferredDisplay } from "../streaming-content-coalesce.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
@@ -51,6 +52,7 @@ export class ToolExecutionComponent extends Container {
 	private isPartial = true;
 	private toolDefinition?: ToolRenderers;
 	private ui: TUI;
+	private deferredDisplay: DeferredDisplay;
 	private cwd: string;
 	private executionStarted = false;
 	private argsComplete = false;
@@ -80,6 +82,14 @@ export class ToolExecutionComponent extends Container {
 		this.imageWidthCells = options.imageWidthCells ?? 60;
 		this.outputPad = options.outputPad ?? 1;
 		this.ui = ui;
+		this.deferredDisplay = new DeferredDisplay(
+			() => {
+				this.ui.requestRender();
+			},
+			() => {
+				this.updateDisplay();
+			},
+		);
 		this.cwd = cwd;
 
 		this.addChild(new Spacer(1));
@@ -169,18 +179,18 @@ export class ToolExecutionComponent extends Container {
 
 	updateArgs(args: any): void {
 		this.args = args;
-		this.updateDisplay();
+		this.deferredDisplay.defer();
 	}
 
 	markExecutionStarted(): void {
 		this.executionStarted = true;
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 		this.ui.requestRender();
 	}
 
 	setArgsComplete(): void {
 		this.argsComplete = true;
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 		this.ui.requestRender();
 	}
 
@@ -196,35 +206,47 @@ export class ToolExecutionComponent extends Container {
 	): void {
 		this.result = result;
 		this.isPartial = isPartial;
-		this.updateDisplay();
+		if (isPartial) this.deferredDisplay.defer();
+		else this.deferredDisplay.flush();
 	}
 
 	setExpanded(expanded: boolean): void {
 		this.expanded = expanded;
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 	}
 
 	setOutputPad(outputPad: number): void {
 		this.outputPad = outputPad;
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 	}
 
 	setShowImages(show: boolean): void {
 		this.showImages = show;
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 	}
 
 	setImageWidthCells(width: number): void {
 		this.imageWidthCells = Math.max(1, Math.floor(width));
-		this.updateDisplay();
+		this.deferredDisplay.flush();
+	}
+
+	/** Paint a deferred streaming frame now. Used when the turn ends and the row stays on screen. */
+	flushPendingPaint(): void {
+		this.deferredDisplay.settle();
+	}
+
+	/** Drop a deferred frame. Used when the row is about to be discarded. */
+	cancelPendingPaint(): void {
+		this.deferredDisplay.drop();
 	}
 
 	override invalidate(): void {
 		super.invalidate();
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 	}
 
 	override render(width: number): string[] {
+		this.deferredDisplay.applyIfDirty();
 		if (this.hideComponent) {
 			return [];
 		}

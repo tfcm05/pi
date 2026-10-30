@@ -8,11 +8,12 @@ import {
 	type Focusable,
 	getKeybindings,
 	Input,
+	markComponentDirty,
 	Spacer,
 	Text,
 	truncateToWidth,
 	visibleWidth,
-} from "@earendil-works/pi-tui";
+} from "pi-tui";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import type { SessionInfo, SessionListProgress } from "../../../core/session-manager.ts";
 import { canonicalizePath as _canonicalizePath } from "../../../utils/paths.ts";
@@ -360,6 +361,7 @@ class SessionList implements Component, Focusable {
 	}
 
 	setSessions(sessions: SessionInfo[], showCwd: boolean): void {
+		this.invalidate();
 		const selectedPath = this.selectionTouched ? this.getSelectedSessionPath() : undefined;
 		this.allSessions = sessions;
 		this.showCwd = showCwd;
@@ -417,7 +419,9 @@ class SessionList implements Component, Focusable {
 		return (canonicalizePath(path) ?? path) === this.currentSessionCanonicalPath;
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		markComponentDirty(this);
+	}
 
 	render(width: number): string[] {
 		const lines: string[] = [];

@@ -27,8 +27,8 @@ import {
 	type ResourceTemplate,
 	StdioTransport,
 	StreamableHttpTransport,
-} from "@earendil-works/pi-mcp";
-import { McpOAuthAuthorizationRequiredError, type OAuthChallenge } from "@earendil-works/pi-mcp/oauth";
+} from "pi-mcp";
+import { McpOAuthAuthorizationRequiredError, type OAuthChallenge } from "pi-mcp/oauth";
 import { VERSION } from "../../config.ts";
 import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
 import type { McpServerEntry } from "./config.ts";
@@ -86,10 +86,10 @@ function usesOAuth(entry: McpServerEntry): boolean {
 	return !Object.keys(config.headers ?? {}).some((header) => header.toLowerCase() === "authorization");
 }
 
-/** `~` and `~/…` (also `~\…` on Windows) name the home directory, like in a shell. */
+/** `~` and `~/...` name the home directory, like in a shell. */
 function expandHome(value: string): string {
 	if (value === "~") return homedir();
-	if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) {
+	if (value.startsWith("~/")) {
 		return join(homedir(), value.slice(2));
 	}
 	return value;

@@ -3,18 +3,9 @@ import { type CreateModelsOptions, createModels, type MutableModels, type Provid
 import type { AnyModel, Api, ClassifierApi, ClassifierModel, ImageApi, ImageModel, Model } from "../types.ts";
 import { anthropicProvider } from "./anthropic.ts";
 import modelDataManifest from "./data/.manifest.json" with { type: "json" };
-import { deepseekProvider } from "./deepseek.ts";
-import { githubCopilotProvider } from "./github-copilot.ts";
-import { kimiCodingProvider } from "./kimi-coding.ts";
 import { openaiProvider } from "./openai.ts";
-import { qwenTokenPlanProvider } from "./qwen-token-plan.ts";
 import { qwenTokenPlanCnProvider } from "./qwen-token-plan-cn.ts";
-import { qwenTokenPlanIndividualProvider } from "./qwen-token-plan-individual.ts";
-import { xiaomiTokenPlanAmsProvider } from "./xiaomi-token-plan-ams.ts";
 import { xiaomiTokenPlanCnProvider } from "./xiaomi-token-plan-cn.ts";
-import { xiaomiTokenPlanSgpProvider } from "./xiaomi-token-plan-sgp.ts";
-import { zaiProvider } from "./zai.ts";
-import { zaiCodingCnProvider } from "./zai-coding-cn.ts";
 
 /** Providers present in the generated catalog. */
 export type BuiltinProvider = keyof typeof MODELS;
@@ -101,21 +92,7 @@ export function getAllBuiltinModels<TProvider extends BuiltinProvider>(provider:
 
 /** All built-in providers, freshly constructed. */
 export function builtinProviders(): Provider[] {
-	return [
-		anthropicProvider(),
-		deepseekProvider(),
-		githubCopilotProvider(),
-		kimiCodingProvider(),
-		openaiProvider(),
-		qwenTokenPlanProvider(),
-		qwenTokenPlanCnProvider(),
-		qwenTokenPlanIndividualProvider(),
-		xiaomiTokenPlanAmsProvider(),
-		xiaomiTokenPlanCnProvider(),
-		xiaomiTokenPlanSgpProvider(),
-		zaiProvider(),
-		zaiCodingCnProvider(),
-	];
+	return [anthropicProvider(), openaiProvider(), qwenTokenPlanCnProvider(), xiaomiTokenPlanCnProvider()];
 }
 
 /** A `Models` collection with every built-in provider registered. */

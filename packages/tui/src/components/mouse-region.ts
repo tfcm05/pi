@@ -1,3 +1,5 @@
+import { linkComponentParent } from "../component-tree.ts";
+import { cachedComponentLines, getRenderingContext, markComponentDirty } from "../render-context.ts";
 import {
 	type Component,
 	dispatchMouseEvent,
@@ -15,11 +17,15 @@ export class MouseRegion implements Component {
 
 	constructor(child: Component, onMouse: MouseRegionHandler) {
 		this.child = child;
+		linkComponentParent(child, this);
 		this.onMouse = onMouse;
 	}
 
 	render(width: number): string[] {
-		return this.child.render(width);
+		const retained = getRenderingContext();
+		const lines = cachedComponentLines(retained, this.child, width);
+		retained?.place(this.child, retained.placementOrigin(), lines.length);
+		return lines;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | TuiMouseEventResult | undefined {
@@ -28,6 +34,7 @@ export class MouseRegion implements Component {
 	}
 
 	invalidate(): void {
+		markComponentDirty(this);
 		this.child.invalidate();
 	}
 }

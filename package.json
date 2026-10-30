@@ -5,16 +5,13 @@
 	"scripts": {
 		"clean": "pnpm -r --if-present run clean",
 		"build": "pnpm -r run build",
-		"build:offline": "pnpm --filter @earendil-works/pi-telemetry run build && pnpm --filter @earendil-works/pi-ai run build:offline && pnpm -r --filter '!@earendil-works/pi-ai' --filter '!@earendil-works/pi-telemetry' run build",
-		"build:native:linux": "pnpm --filter @earendil-works/pi-tui run build:native:linux",
-		"check": "node scripts/biome-check.mjs --write && tsc --noEmit",
-		"generate:models": "pnpm --filter @earendil-works/pi-ai run generate-models",
-		"hydrate:model-data": "pnpm --filter @earendil-works/pi-ai run hydrate-model-data",
-		"test": "pnpm -r --if-present run test"
+		"build:offline": "pnpm --filter pi-telemetry run build && pnpm --filter pi-ai run build:offline && pnpm -r --filter '!pi-ai' --filter '!pi-telemetry' run build",
+		"build:native:linux": "pnpm --filter pi-tui run build:native:linux",
+		"check": "tsc --noEmit",
+		"generate:models": "pnpm --filter pi-ai run generate-models",
+		"hydrate:model-data": "pnpm --filter pi-ai run hydrate-model-data"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "2.3.5",
-		"@biomejs/wasm-nodejs": "2.3.5",
 		"@types/node": "22.19.19",
 		"esbuild": "0.28.2",
 		"shx": "0.3.4",

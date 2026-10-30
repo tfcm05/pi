@@ -2,7 +2,7 @@
  * Component for displaying bash command execution with streaming output.
  */
 
-import { Container, Loader, Spacer, Text, type TUI } from "@earendil-works/pi-tui";
+import { Container, Loader, Spacer, Text, type TUI } from "pi-tui";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -10,6 +10,7 @@ import {
 	truncateTail,
 } from "../../../core/tools/truncate.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
+import { DeferredDisplay } from "../streaming-content-coalesce.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
@@ -31,12 +32,21 @@ export class BashExecutionComponent extends Container {
 	/** `dim` marks `!!` commands, whose output is excluded from the model context. */
 	private readonly colorKey: "dim" | "bashMode";
 	private outputPad: number;
+	private deferredDisplay: DeferredDisplay;
 
 	constructor(command: string, ui: TUI, excludeFromContext = false, outputPad = 1) {
 		super();
 		this.command = command;
 		this.colorKey = excludeFromContext ? "dim" : "bashMode";
 		this.outputPad = outputPad;
+		this.deferredDisplay = new DeferredDisplay(
+			() => {
+				ui.requestRender();
+			},
+			() => {
+				this.updateDisplay();
+			},
+		);
 		const borderColor = (str: string) => theme.fg(this.colorKey, str);
 
 		// Add spacer
@@ -67,17 +77,17 @@ export class BashExecutionComponent extends Container {
 	 */
 	setExpanded(expanded: boolean): void {
 		this.expanded = expanded;
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 	}
 
 	setOutputPad(outputPad: number): void {
 		this.outputPad = outputPad;
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 	}
 
 	override invalidate(): void {
 		super.invalidate();
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 	}
 
 	appendOutput(chunk: string): void {
@@ -95,7 +105,7 @@ export class BashExecutionComponent extends Container {
 			this.outputLines.push(...newLines);
 		}
 
-		this.updateDisplay();
+		this.deferredDisplay.defer();
 	}
 
 	setComplete(
@@ -116,7 +126,7 @@ export class BashExecutionComponent extends Container {
 		// Stop loader
 		this.loader.stop();
 
-		this.updateDisplay();
+		this.deferredDisplay.flush();
 	}
 
 	private updateDisplay(): void {
@@ -205,6 +215,21 @@ export class BashExecutionComponent extends Container {
 				this.contentContainer.addChild(new Text(`\n${statusParts.join("\n")}`, this.outputPad, 0));
 			}
 		}
+	}
+
+	override render(width: number): string[] {
+		this.deferredDisplay.applyIfDirty();
+		return super.render(width);
+	}
+
+	/** Paint a deferred streaming frame now. */
+	flushPendingPaint(): void {
+		this.deferredDisplay.settle();
+	}
+
+	/** Drop a deferred frame. Used when the row is about to be discarded. */
+	cancelPendingPaint(): void {
+		this.deferredDisplay.drop();
 	}
 
 	/**

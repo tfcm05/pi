@@ -1,3 +1,4 @@
+import { markComponentDirty } from "../render-context.ts";
 import type { Component } from "../tui.ts";
 
 /**
@@ -11,6 +12,7 @@ export class Spacer implements Component {
 	}
 
 	setLines(lines: number): void {
+		markComponentDirty(this);
 		this.lines = lines;
 	}
 

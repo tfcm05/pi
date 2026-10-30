@@ -8,18 +8,9 @@ import { getEffortThinkingLevelMap, type ModelsDevReasoningOption } from "./mode
 /** Providers this fork ships; every other source provider is dropped during generation. */
 const KEPT_PROVIDERS = new Set([
 	"anthropic",
-	"deepseek",
-	"github-copilot",
-	"kimi-coding",
 	"openai",
-	"qwen-token-plan",
 	"qwen-token-plan-cn",
-	"qwen-token-plan-individual",
-	"xiaomi-token-plan-ams",
 	"xiaomi-token-plan-cn",
-	"xiaomi-token-plan-sgp",
-	"zai",
-	"zai-coding-cn",
 ]);
 /** Workers AI direct endpoint. */
 const CLOUDFLARE_WORKERS_AI_BASE_URL =
@@ -2001,7 +1992,8 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 
 		// Process Kimi For Coding models
 		if (data["kimi-code-plan-global"]?.models) {
-			models.push(...createKimiCodingModels(data["kimi-code-plan-global"].models as Record<string, ModelsDevModel>));
+			// kimi-coding removed in this fork
+		// models.push(...createKimiCodingModels(...))
 		}
 
 		// Process Moonshot AI models

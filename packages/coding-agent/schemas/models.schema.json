@@ -36,11 +36,6 @@
               "minLength": 1,
               "description": "API for the provider's models, such as \"openai-completions\", \"openai-responses\", \"anthropic-messages\", or \"google-generative-ai\"."
             },
-            "oauth": {
-              "type": "string",
-              "const": "radius",
-              "description": "OAuth login flow. Requires baseUrl."
-            },
             "headers": {
               "type": "object",
               "patternProperties": {
@@ -961,7 +956,7 @@
               "const": "thinking_budget_tokens"
             }
           ],
-          "description": "Top-level request field used to cap reasoning tokens from thinkingBudgets. Reasoning and the answer share max_tokens on these endpoints. \"thinking_token_budget\" is vLLM, \"thinking_budget\" is Qwen, DashScope, or SGLang, and \"thinking_budget_tokens\" is llama.cpp. Off by default and not set on the generated catalog."
+          "description": "Top-level request field used to cap reasoning tokens from thinkingBudgets. Reasoning and the answer share max_tokens on these endpoints. \"thinking_token_budget\" is vLLM, \"thinking_budget\" is Qwen, DashScope, or SGLang, and \"thinking_budget_tokens\" is llama.cpp-style servers. Off by default and not set on the generated catalog."
         },
         "supportsThinkingTokenBudget": {
           "type": "boolean",
@@ -1107,27 +1102,6 @@
           },
           "maxItems": 3,
           "description": "Models Anthropic accepts for server-side refusal fallback, with local pricing metadata for returned fallback responses. When absent or empty, callers must omit fallbacks; Anthropic rejects the field for models with no permitted fallback targets."
-        },
-        "imageInput": {
-          "anyOf": [
-            {
-              "type": "string",
-              "const": "assets"
-            },
-            {
-              "type": "string",
-              "const": "images"
-            },
-            {
-              "type": "string",
-              "const": "state-image-urls"
-            }
-          ],
-          "description": "How the service takes classifier images. \"assets\" sends TypeSafe's assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. \"images\" sends Clef's images list of data URLs (PNG, JPEG, and WebP, at most four), as Clef on Workers AI expects. \"state-image-urls\" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat; models and modelOverrides entries apply to chat models only."
-        },
-        "sendImageOptInHeader": {
-          "type": "boolean",
-          "description": "Whether requests with images send the TypeSafe-Danger-Zone-Images: true header, which TypeSafe's own API requires for its experimental image input. Defaults to true for the typesafe-system-one API unless the model is detected as OpenRouter."
         }
       },
       "additionalProperties": true

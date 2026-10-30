@@ -67,8 +67,7 @@ export {
 } from "./components/select-list.ts";
 export { type SettingItem, SettingsList, type SettingsListTheme } from "./components/settings-list.ts";
 export { Spacer } from "./components/spacer.ts";
-export { Text } from "./components/text.ts";
-export { TruncatedText } from "./components/truncated-text.ts";
+export { Text, type TextOptions, type TextOverflow } from "./components/text.ts";
 export {
 	type StackChild,
 	type StackEntry,
@@ -106,17 +105,23 @@ export {
 	parseKey,
 	setKittyProtocolActive,
 } from "./keys.ts";
-// LaTeX rendering
-export { type RenderLatexOptions, renderLatex } from "./latex.ts";
+// LaTeX rendering (lazy chunk; ensureLatexLoaded / first Markdown with latex kicks it)
+export {
+	type RenderLatexOptions,
+	ensureLatexLoaded,
+	getRenderLatex,
+	renderLatex,
+} from "./latex.lazy.ts";
 // Native platform integration
 export { getNativeClipboard, type NativeClipboard } from "./native-platform.ts";
 export { oklabToOkhslLightness } from "./oklab.ts";
 // Program status reporting (OSC 7501)
 export { formatProgramStatus, type ProgramStatus } from "./program-status.ts";
+export { markComponentDirty } from "./render-context.ts";
 // Input buffering for batch splitting
 export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "./stdin-buffer.ts";
 // Terminal interface and implementations
-export { isAppleTerminalSession, ProcessTerminal, type Terminal } from "./terminal.ts";
+export { ProcessTerminal, type Terminal } from "./terminal.ts";
 // Terminal colors
 export {
 	parseTerminalColorSchemeReport,
@@ -132,7 +137,6 @@ export {
 	deleteAllKittyImages,
 	deleteKittyImage,
 	detectCapabilities,
-	encodeITerm2,
 	encodeKitty,
 	getCapabilities,
 	getCellDimensions,
@@ -170,6 +174,7 @@ export {
 	type OverlayUnfocusOptions,
 	renderFakeCursor,
 	type SizeValue,
+	TranscriptContainer,
 	type TUI,
 	type TuiInputListener,
 	type TuiInputListenerResult,

@@ -1,3 +1,4 @@
+import { markComponentDirty } from "../render-context.ts";
 import type { Component } from "../tui.ts";
 import { truncateToWidth } from "../utils.ts";
 
@@ -26,12 +27,14 @@ export class AltScreenFlashContainer implements Component {
 				const index = this.entries.findIndex((entry) => entry.id === id);
 				if (index === -1) return;
 				this.entries.splice(index, 1);
+				this.invalidate();
 				this.requestRender();
 			},
 			Math.max(0, durationMs),
 		);
 		timer.unref();
 		this.entries.push({ id, message, timer });
+		this.invalidate();
 		this.requestRender();
 	}
 
@@ -40,7 +43,9 @@ export class AltScreenFlashContainer implements Component {
 		this.entries.length = 0;
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		markComponentDirty(this);
+	}
 
 	render(width: number): string[] {
 		return this.entries.map((entry) => {

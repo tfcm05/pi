@@ -1,4 +1,4 @@
-import { Container, Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { Container, Markdown, type MarkdownTheme } from "pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
@@ -35,6 +35,17 @@ export class UserMessageComponent extends Container {
 		this.rebuild();
 	}
 
+	private rebuildPending = false;
+
+	override invalidate(): void {
+		// Transformers close over external state, so a rebuild is the only way to
+		// reapply them. The Markdown child's own cache does not know about that state.
+		// Defer the rebuild to render(): invalidate() can fire mid-layout via the
+		// generationChanged path, where swapping children would corrupt the walk.
+		this.rebuildPending = true;
+		super.invalidate();
+	}
+
 	private rebuild(): void {
 		this.clear();
 		// The Markdown pads and colors its own background: a Box around it would keep a second full-width copy of every
@@ -59,6 +70,10 @@ export class UserMessageComponent extends Container {
 	}
 
 	override render(width: number): string[] {
+		if (this.rebuildPending) {
+			this.rebuildPending = false;
+			this.rebuild();
+		}
 		const lines = super.render(width);
 		if (lines.length === 0) {
 			return lines;

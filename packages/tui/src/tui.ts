@@ -3,7 +3,15 @@
  */
 
 import { performance } from "node:perf_hooks";
+import { componentParent, linkComponentParent } from "./component-tree.ts";
 import { isKeyRelease, matchesKey } from "./keys.ts";
+import {
+	bindRenderContext,
+	cachedComponentLines,
+	getRenderingContext,
+	markComponentDirty,
+	RenderContext,
+} from "./render-context.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	parseOscColorResponse,
@@ -13,6 +21,7 @@ import {
 	type TerminalColors,
 } from "./terminal-colors.ts";
 import { getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
+import { TranscriptIndex } from "./transcript-index.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 
 /**
@@ -340,18 +349,6 @@ type RenderedOverlayLayout = {
 	height: number;
 };
 
-type OverlayBlockedFocusResume = { status: "restore-overlay" } | { status: "focus-target"; target: Component | null };
-type EligibleOverlayFocusRestoreState = { status: "eligible"; overlay: OverlayStackEntry };
-type BlockedOverlayFocusRestoreState = {
-	status: "blocked";
-	overlay: OverlayStackEntry;
-	blockedBy: Component;
-	resume: OverlayBlockedFocusResume;
-};
-type ActiveOverlayFocusRestoreState = EligibleOverlayFocusRestoreState | BlockedOverlayFocusRestoreState;
-type OverlayFocusRestoreState = { status: "inactive" } | ActiveOverlayFocusRestoreState;
-type OverlayFocusRestorePolicy = "clear" | "preserve";
-
 /**
  * Container - a component that contains other components
  */
@@ -359,33 +356,99 @@ export class Container implements Component {
 	children: Component[] = [];
 	private mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> };
 
-	addChild(component: Component): void {
+	/** Record the parent used for retained-cache dirty bubbling. TUI roots remap this to the render tree. */
+	protected adoptMounted(component: Component): void {
+		linkComponentParent(component, this);
+	}
+
+	protected adopt(component: Component): void {
+		this.adoptMounted(component);
 		this.children.push(component);
+		// Structural changes must reach the retained cache: a container's cached lines
+		// embed its children's rows, so a new or removed child invalidates it.
+		markComponentDirty(this);
+	}
+
+	addChild(component: Component): void {
+		this.adopt(component);
+	}
+
+	insertChild(index: number, component: Component): void {
+		const at = Math.max(0, Math.min(Math.trunc(index), this.children.length));
+		this.adoptMounted(component);
+		this.children.splice(at, 0, component);
+		markComponentDirty(this);
+	}
+
+	replaceChild(index: number, component: Component): void {
+		const previous = this.children[index];
+		if (!previous) return;
+		if (componentParent(previous) === this) linkComponentParent(previous, undefined);
+		this.adoptMounted(component);
+		this.children[index] = component;
+		markComponentDirty(this);
 	}
 
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
+			if (componentParent(component) === this) linkComponentParent(component, undefined);
 			this.children.splice(index, 1);
+			markComponentDirty(this);
 		}
 	}
 
 	clear(): void {
+		for (const child of this.children) {
+			if (componentParent(child) === this) linkComponentParent(child, undefined);
+		}
 		this.children = [];
+		markComponentDirty(this);
 	}
 
 	invalidate(): void {
-		for (const child of this.children) {
-			child.invalidate?.();
+		// Drop this entry and its ancestors, then tell children so nested state can refresh.
+		// Global invalidation does not come through here: TuiBase.invalidate() bumps
+		// the generation instead of walking.
+		markComponentDirty(this);
+		for (const child of this.children) child.invalidate?.();
+	}
+
+	/** Child heights from the latest render or flow layout. Mouse hits read this and do not call `render()`. */
+	setMouseLayout(width: number, children: ReadonlyArray<{ component: Component; height: number }>): void {
+		if (process.env.PI_TUI_MOUSE_DEBUG === "1") {
+			process.stderr.write(`setMouseLayout ${this.constructor.name} w=${width} n=${children.length}\n`);
 		}
+		this.mouseLayout = {
+			width,
+			children: children.map((child) => ({ component: child.component, height: child.height })),
+		};
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		if (event.y < 0 || event.y >= event.height) return undefined;
+		if (process.env.PI_TUI_MOUSE_DEBUG === "1") {
+			process.stderr.write(
+				`mouse ${this.constructor.name} y=${event.y} h=${event.height} w=${event.width} layoutW=${this.mouseLayout?.width ?? "-"} heights=${this.mouseLayout?.children.map((child) => child.height).join(",") ?? "-"} n=${this.children.length}\n`,
+			);
+		}
+		// A stale width re-measures through the retained cache. A container with no layout yet
+		// has no geometry to hit-test against, so only a pure wrapper can pass the event through.
+		const layout = this.mouseLayout;
+		if (!layout) {
+			const only = this.children.length === 1 ? this.children[0] : undefined;
+			if (!only) return undefined;
+			const forwarded = dispatchMouseEvent(only, event);
+			if (forwarded?.focus && (this as Component).handleInput) return { ...forwarded, focusTarget: this };
+			return forwarded;
+		}
 		const mouseChildren =
-			this.mouseLayout?.width === event.width
-				? this.mouseLayout.children
-				: this.children.map((component) => ({ component, height: component.render(event.width).length }));
+			layout.width === event.width
+				? layout.children
+				: this.children.map((component) => ({
+						component,
+						height: cachedComponentLines(getRenderingContext(), component, event.width).length,
+					}));
 		let childY = 0;
 		for (const { component: child, height: childHeight } of mouseChildren) {
 			if (event.y >= childY && event.y < childY + childHeight) {
@@ -405,15 +468,141 @@ export class Container implements Component {
 	render(width: number): string[] {
 		const lines: string[] = [];
 		const mouseChildren: Array<{ component: Component; height: number }> = [];
+		const retained = getRenderingContext();
+		const base = retained?.placementOrigin() ?? 0;
+		let y = 0;
 		for (const child of this.children) {
-			const childLines = child.render(width);
+			retained?.setPlacementOrigin(base + y);
+			const childLines = cachedComponentLines(retained, child, width);
+			retained?.place(child, base + y, childLines.length);
 			mouseChildren.push({ component: child, height: childLines.length });
 			for (const line of childLines) {
 				lines.push(line);
 			}
+			y += childLines.length;
 		}
-		this.mouseLayout = { width, children: mouseChildren };
+		this.setMouseLayout(width, mouseChildren);
 		return lines;
+	}
+}
+
+/**
+ * Transcript flow container. Child order is mirrored in a height index so layout
+ * can place the viewport without measuring every message.
+ */
+export class TranscriptContainer extends Container {
+	readonly transcriptIndex = new TranscriptIndex();
+
+	override addChild(component: Component): void {
+		super.addChild(component);
+		this.transcriptIndex.append(component);
+	}
+
+	override insertChild(index: number, component: Component): void {
+		const at = Math.max(0, Math.min(Math.trunc(index), this.children.length));
+		super.insertChild(at, component);
+		this.transcriptIndex.insertAt(at, component);
+	}
+
+	override replaceChild(index: number, component: Component): void {
+		if (!this.children[index]) return;
+		super.replaceChild(index, component);
+		this.transcriptIndex.replaceAt(index, component);
+	}
+
+	override removeChild(component: Component): void {
+		const index = this.children.indexOf(component);
+		super.removeChild(component);
+		if (index !== -1) this.transcriptIndex.removeRange(index, 1);
+	}
+
+	override clear(): void {
+		super.clear();
+		this.transcriptIndex.clear();
+	}
+
+	/**
+	 * With a render window + line backup (main screen), children fully above the window
+	 * and not dirty are copied from the previous frame. Avoids re-materializing scrollback
+	 * every paint. Alt already windows in layoutFlowContainer.
+	 */
+	override render(width: number): string[] {
+		const retained = getRenderingContext();
+		const safeWidth = Math.max(1, Math.floor(width));
+		const index = this.transcriptIndex;
+		if (index.length !== this.children.length) index.resync(this.children);
+		index.beginLayout(safeWidth);
+
+		const window = retained?.getRenderWindow();
+		const backup = retained?.getLineBackup();
+		const base = retained?.placementOrigin() ?? 0;
+		const lines: string[] = [];
+		const mouseChildren: Array<{ component: Component; height: number }> = [];
+		// Once any child re-renders, backup y-offsets may diverge; stop stitching after that.
+		let stitchAllowed = true;
+
+		for (let i = 0; i < this.children.length; i++) {
+			const child = this.children[i]!;
+			const childTop = index.prefix(i);
+			const height = index.heightAt(i);
+			const absTop = base + childTop;
+			const fullyAbove = window !== undefined && absTop + height <= window.top;
+			const canStitch =
+				stitchAllowed &&
+				retained !== undefined &&
+				backup !== undefined &&
+				window !== undefined &&
+				index.isMeasuredAt(i) &&
+				fullyAbove &&
+				!retained.isDirty(child) &&
+				absTop + height <= backup.length;
+
+			let childLines: string[];
+			if (canStitch) {
+				childLines = backup.slice(absTop, absTop + height);
+				if (childLines.length !== height) {
+					stitchAllowed = false;
+					retained.setPlacementOrigin(base + childTop);
+					childLines = cachedComponentLines(retained, child, safeWidth);
+					index.setHeight(i, childLines.length);
+					retained.place(child, base + childTop, childLines.length);
+				}
+			} else if (retained) {
+				stitchAllowed = false;
+				retained.setPlacementOrigin(base + childTop);
+				childLines = cachedComponentLines(retained, child, safeWidth);
+				index.setHeight(i, childLines.length);
+				retained.place(child, base + childTop, childLines.length);
+			} else {
+				stitchAllowed = false;
+				childLines = child.render(safeWidth);
+				index.setHeight(i, childLines.length);
+			}
+			mouseChildren.push({ component: child, height: childLines.length });
+			for (const line of childLines) lines.push(line);
+		}
+		this.setMouseLayout(safeWidth, mouseChildren);
+		return lines;
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		const index = this.transcriptIndex;
+		if (index.length !== this.children.length || event.y < 0 || event.y >= event.height || !index.allMeasured()) {
+			return super.handleMouse(event);
+		}
+		const childIndex = index.indexAt(event.y);
+		const child = this.children[childIndex];
+		if (!child) return undefined;
+		const top = index.prefix(childIndex);
+		const height = index.heightAt(childIndex);
+		if (event.y < top || event.y >= top + height) return undefined;
+		const result = dispatchMouseEvent(child, {
+			...event,
+			y: event.y - top,
+			height,
+		});
+		if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
+		return result;
 	}
 }
 
@@ -481,7 +670,10 @@ export interface TUI extends Component {
 	start(): void;
 	stop(options?: TuiStopOptions): void;
 	renderNow(force?: boolean): void;
+	/** Schedule a frame. force also resets differential state and skips retained cache once. Prefer invalidate()+requestRender. */
 	requestRender(force?: boolean): void;
+	/** Skip retained cache for one frame without resetting differential state. Prefer invalidate()+requestRender. */
+	requestFullRender(): void;
 	addInputListener(listener: TuiInputListener): () => void;
 	removeInputListener(listener: TuiInputListener): void;
 	onTerminalColorSchemeChange(listener: (scheme: TerminalColorScheme) => void): () => void;
@@ -492,7 +684,7 @@ export interface TUI extends Component {
 	}): Promise<TerminalColors>;
 }
 
-export const VIEWPORT_TUI = Symbol.for("@earendil-works/pi-tui/viewport");
+export const VIEWPORT_TUI = Symbol.for("pi-tui/viewport");
 
 export interface ViewportTUI extends TUI {
 	readonly [VIEWPORT_TUI]: true;
@@ -516,9 +708,12 @@ export abstract class TuiBase extends Container implements TUI {
 	private renderTimer: NodeJS.Timeout | undefined;
 	private lastRenderAt = 0;
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
+	private renderIntervalMs = TuiBase.MIN_RENDER_INTERVAL_MS;
+	private fastFrameStreak = 0;
 	private showHardwareCursor = false;
 	private clearOnShrink = false;
 	protected fullRedrawCount = 0;
+	protected readonly renderContext = new RenderContext();
 	protected stopped = false;
 	/**
 	 * Color queries waiting for their DA1 reply, oldest first. Terminals answer in order, so color
@@ -538,10 +733,10 @@ export abstract class TuiBase extends Container implements TUI {
 	get hasOverlayEntries(): boolean {
 		return this.overlayStack.length > 0;
 	}
-	private overlayFocusRestore: OverlayFocusRestoreState = { status: "inactive" };
 
 	constructor(terminal: Terminal, showHardwareCursor?: boolean, logDirectory?: string) {
 		super();
+		bindRenderContext(this, this.renderContext);
 		this.terminal = terminal;
 		this.logDirectory = logDirectory;
 		if (showHardwareCursor !== undefined) {
@@ -619,108 +814,21 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	setFocus(component: Component | null): void {
-		this.setFocusInternal({ component, overlayFocusRestore: "clear" });
-	}
-
-	private setFocusInternal({
-		component,
-		overlayFocusRestore,
-	}: {
-		component: Component | null;
-		overlayFocusRestore: OverlayFocusRestorePolicy;
-	}): void {
-		const previousFocus = this.focusedComponent;
-		let nextFocus = component;
-		const previousFocusedOverlay = previousFocus
-			? this.overlayStack.find((entry) => entry.component === previousFocus && this.isOverlayVisible(entry))
-			: undefined;
-		const nextFocusIsOverlay = nextFocus ? this.overlayStack.some((entry) => entry.component === nextFocus) : false;
-		const restoreState = this.getVisibleOverlayFocusRestore();
-		if (nextFocus && !nextFocusIsOverlay) {
-			if (restoreState.status === "blocked" && restoreState.blockedBy === previousFocus) {
-				if (restoreState.resume.status === "focus-target" || !this.isComponentMounted(restoreState.blockedBy)) {
-					nextFocus = this.resolveBlockedOverlayFocusResume(restoreState);
-				} else {
-					this.overlayFocusRestore = {
-						status: "blocked",
-						overlay: restoreState.overlay,
-						blockedBy: nextFocus,
-						resume: restoreState.resume,
-					};
-				}
-			} else if (
-				previousFocusedOverlay &&
-				restoreState.status !== "inactive" &&
-				restoreState.overlay === previousFocusedOverlay &&
-				!this.isOverlayFocusAncestor(previousFocusedOverlay, nextFocus)
-			) {
-				this.overlayFocusRestore = {
-					status: "blocked",
-					overlay: previousFocusedOverlay,
-					blockedBy: nextFocus,
-					resume: { status: "restore-overlay" },
-				};
-			}
-		} else if (nextFocus === null) {
-			if (restoreState.status === "blocked" && restoreState.blockedBy === previousFocus) {
-				nextFocus = this.resolveBlockedOverlayFocusResume(restoreState);
-			} else if (overlayFocusRestore === "clear") {
-				this.clearOverlayFocusRestore();
-			}
-		}
-
 		if (isFocusable(this.focusedComponent)) {
 			this.focusedComponent.focused = false;
 		}
-
-		this.focusedComponent = nextFocus;
-
-		if (isFocusable(nextFocus)) {
-			nextFocus.focused = true;
-		}
-
-		const focusedOverlay = nextFocus
-			? this.overlayStack.find((entry) => entry.component === nextFocus && this.isOverlayVisible(entry))
-			: undefined;
-		if (focusedOverlay) {
-			this.overlayFocusRestore = { status: "eligible", overlay: focusedOverlay };
+		this.focusedComponent = component;
+		if (isFocusable(component)) {
+			component.focused = true;
 		}
 	}
 
-	private clearOverlayFocusRestore(): void {
-		this.overlayFocusRestore = { status: "inactive" };
-	}
-
-	private clearOverlayFocusRestoreFor(overlay: OverlayStackEntry): void {
-		if (this.overlayFocusRestore.status !== "inactive" && this.overlayFocusRestore.overlay === overlay) {
-			this.clearOverlayFocusRestore();
+	/** Visible capturing overlay owns keyboard focus (stack-top by focusOrder). */
+	private ensureCapturingOverlayFocus(): void {
+		const top = this.getTopmostVisibleOverlay();
+		if (top && this.focusedComponent !== top.component) {
+			this.setFocus(top.component);
 		}
-	}
-
-	private resolveBlockedOverlayFocusResume(restoreState: BlockedOverlayFocusRestoreState): Component | null {
-		if (restoreState.resume.status === "restore-overlay") return restoreState.overlay.component;
-		this.clearOverlayFocusRestore();
-		return restoreState.resume.target;
-	}
-
-	private getVisibleOverlayFocusRestore(): OverlayFocusRestoreState {
-		const restoreState = this.overlayFocusRestore;
-		if (restoreState.status === "inactive") return restoreState;
-		if (!this.overlayStack.includes(restoreState.overlay) || !this.isOverlayVisible(restoreState.overlay)) {
-			return { status: "inactive" };
-		}
-		return restoreState;
-	}
-
-	private isOverlayFocusAncestor(entry: OverlayStackEntry, component: Component): boolean {
-		const visited = new Set<Component>();
-		let current = entry.preFocus;
-		while (current && !visited.has(current)) {
-			visited.add(current);
-			if (current === component) return true;
-			current = this.overlayStack.find((overlay) => overlay.component === current)?.preFocus ?? null;
-		}
-		return false;
 	}
 
 	private retargetOverlayPreFocus(removed: OverlayStackEntry): void {
@@ -735,8 +843,13 @@ export abstract class TuiBase extends Container implements TUI {
 		return this.children;
 	}
 
-	private isComponentMounted(component: Component): boolean {
-		return this.getMountedRoots().some((child) => this.containsComponent(child, component));
+	/** The component that actually parents the mounted roots in the render tree, if any. */
+	protected get renderTreeParent(): Component | undefined {
+		return undefined;
+	}
+
+	protected override adoptMounted(component: Component): void {
+		linkComponentParent(component, this.renderTreeParent ?? this);
 	}
 
 	private containsComponent(root: Component, target: Component): boolean {
@@ -758,6 +871,8 @@ export abstract class TuiBase extends Container implements TUI {
 			focusOrder: ++this.focusOrderCounter,
 		};
 		this.overlayStack.push(entry);
+		linkComponentParent(component, this);
+		markComponentDirty(component);
 		// Only focus if overlay is actually visible
 		if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
 			this.setFocus(component);
@@ -770,10 +885,9 @@ export abstract class TuiBase extends Container implements TUI {
 			hide: () => {
 				const index = this.overlayStack.indexOf(entry);
 				if (index !== -1) {
-					this.clearOverlayFocusRestoreFor(entry);
 					this.retargetOverlayPreFocus(entry);
 					this.overlayStack.splice(index, 1);
-					// Restore focus if this overlay had focus
+					if (componentParent(component) === this) linkComponentParent(component, undefined);
 					if (this.focusedComponent === component) {
 						const topVisible = this.getTopmostVisibleOverlay();
 						this.setFocus(topVisible?.component ?? entry.preFocus);
@@ -785,20 +899,14 @@ export abstract class TuiBase extends Container implements TUI {
 			setHidden: (hidden: boolean) => {
 				if (entry.hidden === hidden) return;
 				entry.hidden = hidden;
-				// Update focus when hiding/showing
 				if (hidden) {
-					this.clearOverlayFocusRestoreFor(entry);
-					// If this overlay had focus, move focus to next visible or preFocus
 					if (this.focusedComponent === component) {
 						const topVisible = this.getTopmostVisibleOverlay();
 						this.setFocus(topVisible?.component ?? entry.preFocus);
 					}
-				} else {
-					// Restore focus to this overlay when showing (if it's actually visible)
-					if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
-						entry.focusOrder = ++this.focusOrderCounter;
-						this.setFocus(component);
-					}
+				} else if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
+					entry.focusOrder = ++this.focusOrderCounter;
+					this.setFocus(component);
 				}
 				this.requestRender();
 			},
@@ -810,34 +918,12 @@ export abstract class TuiBase extends Container implements TUI {
 				this.requestRender();
 			},
 			unfocus: (unfocusOptions) => {
-				const isFocused = this.focusedComponent === component;
-				const restoreState = this.overlayFocusRestore;
-				const hasPendingRestore = restoreState.status !== "inactive" && restoreState.overlay === entry;
-				if (!isFocused && !hasPendingRestore) return;
-				if (
-					restoreState.status === "blocked" &&
-					restoreState.overlay === entry &&
-					this.focusedComponent === restoreState.blockedBy
-				) {
-					if (unfocusOptions) {
-						this.overlayFocusRestore = {
-							status: "blocked",
-							overlay: entry,
-							blockedBy: restoreState.blockedBy,
-							resume: { status: "focus-target", target: unfocusOptions.target },
-						};
-					} else {
-						this.clearOverlayFocusRestore();
-					}
-					this.requestRender();
-					return;
-				}
-				this.clearOverlayFocusRestoreFor(entry);
-				if (isFocused || unfocusOptions) {
-					const topVisible = this.getTopmostVisibleOverlay();
-					const fallbackTarget = topVisible && topVisible !== entry ? topVisible.component : entry.preFocus;
-					this.setFocus(unfocusOptions ? unfocusOptions.target : fallbackTarget);
-				}
+				if (this.focusedComponent !== component && !unfocusOptions) return;
+				const topVisible = this.getTopmostVisibleOverlay();
+				const fallback =
+					topVisible && topVisible !== entry ? topVisible.component : entry.preFocus;
+				// Next input reclaim focus if this capturing overlay stays visible.
+				this.setFocus(unfocusOptions ? unfocusOptions.target : fallback);
 				this.requestRender();
 			},
 			isFocused: () => this.focusedComponent === component,
@@ -852,11 +938,10 @@ export abstract class TuiBase extends Container implements TUI {
 	hideOverlay(): void {
 		const overlay = this.overlayStack[this.overlayStack.length - 1];
 		if (!overlay) return;
-		this.clearOverlayFocusRestoreFor(overlay);
 		this.retargetOverlayPreFocus(overlay);
 		this.overlayStack.pop();
+		if (componentParent(overlay.component) === this) linkComponentParent(overlay.component, undefined);
 		if (this.focusedComponent === overlay.component) {
-			// Find topmost visible overlay, or fall back to preFocus
 			const topVisible = this.getTopmostVisibleOverlay();
 			this.setFocus(topVisible?.component ?? overlay.preFocus);
 		}
@@ -943,12 +1028,22 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	override invalidate(): void {
-		for (const root of this.getMountedRoots()) root.invalidate();
-		for (const overlay of this.overlayStack) overlay.component.invalidate();
+		if (getRenderingContext() === this.renderContext) return;
+		this.renderContext.bumpGeneration();
+		for (const overlay of this.overlayStack) this.invalidateTree(overlay.component);
+		this.requestRender();
+	}
+
+	private invalidateTree(component: Component): void {
+		component.invalidate();
+		if (component instanceof Container) {
+			for (const child of component.children) this.invalidateTree(child);
+		}
 	}
 
 	start(): void {
 		this.stopped = false;
+		bindRenderContext(this, this.renderContext);
 		process.off("exit", this.exitRestoreHandler);
 		process.on("exit", this.exitRestoreHandler);
 		this.beforeTerminalStart();
@@ -1005,6 +1100,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	stop(options: TuiStopOptions = {}): void {
 		this.stopped = true;
+		bindRenderContext(this, undefined);
 		process.off("exit", this.exitRestoreHandler);
 		this.cancelRenderTimer();
 		if (this.terminalColorSchemeNotificationsEnabled) {
@@ -1016,26 +1112,74 @@ export abstract class TuiBase extends Container implements TUI {
 		this.afterTerminalStop(options);
 	}
 
+	private noteFrameCost(elapsedMs: number): void {
+		if (elapsedMs > 8) {
+			// Cap at 32ms: streaming tokens arrive faster than that, and a higher floor
+			// makes the transcript visibly lag or appear frozen between bursts.
+			this.renderIntervalMs = Math.min(32, this.renderIntervalMs * 2);
+			this.fastFrameStreak = 0;
+			return;
+		}
+		if (elapsedMs < 4) {
+			this.fastFrameStreak += 1;
+			// Mixed load (streaming + input) interleaves fresh and cached frames, so
+			// consecutive-fast streaks are rare. Recover quickly: ten fast frames mean
+			// the machine is keeping up regardless of the slow ones.
+			if (this.fastFrameStreak >= 10) {
+				this.renderIntervalMs = TuiBase.MIN_RENDER_INTERVAL_MS;
+				this.fastFrameStreak = 0;
+			}
+			return;
+		}
+		this.fastFrameStreak = 0;
+	}
+
+	private runFrame(): void {
+		const started = performance.now();
+		const redrawsBefore = this.fullRedrawCount;
+		this.doRender();
+		const elapsedMs = performance.now() - started;
+		this.noteFrameCost(elapsedMs);
+		if (process.env.PI_TUI_PERF === "1") {
+			process.stderr.write(
+				`[pi-tui] ${this.mode} frame ms=${elapsedMs.toFixed(2)} hits=${this.renderContext.hits} misses=${this.renderContext.misses} fullRedraw=${this.fullRedrawCount - redrawsBefore} interval=${this.renderIntervalMs}\n`,
+			);
+		}
+	}
+
 	renderNow(force = false): void {
 		if (force) this.resetRenderState();
 		this.renderRequested = false;
 		this.cancelRenderTimer();
 		this.lastRenderAt = performance.now();
-		this.doRender();
+		this.runFrame();
 	}
 
 	requestRender(force = false): void {
 		if (force) {
+			// Force: reset differential state and skip retained cache for this paint.
+			this.renderContext.expectFreshFrame();
 			this.resetRenderState();
 			this.requestImmediateRender();
 			return;
 		}
+		// Schedules a frame only. Callers that changed component state must invalidate()
+		// first — bare requestRender does not imply a fresh (cache-less) frame.
 		if (this.renderRequested) return;
 		this.renderRequested = true;
 		process.nextTick(() => this.scheduleRender());
 	}
 
-	private requestImmediateRender(): void {
+	requestFullRender(): void {
+		this.renderContext.expectFreshFrame();
+		if (this.renderRequested) return;
+		this.renderRequested = true;
+		process.nextTick(() => this.scheduleRender());
+	}
+
+	protected requestImmediateRender(): void {
+		// Latency path for input. Does not skip the retained cache; the focused component
+		// is invalidated before this runs.
 		this.cancelRenderTimer();
 		this.renderRequested = true;
 		if (this.immediateRenderScheduled) return;
@@ -1048,7 +1192,7 @@ export abstract class TuiBase extends Container implements TUI {
 			this.cancelRenderTimer();
 			this.renderRequested = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.runFrame();
 		});
 	}
 
@@ -1063,7 +1207,7 @@ export abstract class TuiBase extends Container implements TUI {
 			return;
 		}
 		const elapsed = performance.now() - this.lastRenderAt;
-		const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);
+		const delay = Math.max(0, this.renderIntervalMs - elapsed);
 		this.renderTimer = setTimeout(() => {
 			this.renderTimer = undefined;
 			if (this.stopped || !this.renderRequested) {
@@ -1071,7 +1215,7 @@ export abstract class TuiBase extends Container implements TUI {
 			}
 			this.renderRequested = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.runFrame();
 			if (this.renderRequested) {
 				this.scheduleRender();
 			}
@@ -1085,6 +1229,14 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.consumeTerminalColorSchemeReport(data)) {
 			return;
 		}
+
+		// Capturing overlay owns focus before listeners see the key.
+		const focusedOverlay = this.overlayStack.find((o) => o.component === this.focusedComponent);
+		if (focusedOverlay && !this.isOverlayVisible(focusedOverlay)) {
+			const topVisible = this.getTopmostVisibleOverlay();
+			this.setFocus(topVisible?.component ?? focusedOverlay.preFocus);
+		}
+		this.ensureCapturingOverlayFocus();
 
 		if (this.inputListeners.size > 0) {
 			let current = data;
@@ -1114,34 +1266,6 @@ export abstract class TuiBase extends Container implements TUI {
 			return;
 		}
 
-		// If focused component is an overlay, verify it's still visible
-		// (visibility can change due to terminal resize or visible() callback)
-		const focusedOverlay = this.overlayStack.find((o) => o.component === this.focusedComponent);
-		if (focusedOverlay && !this.isOverlayVisible(focusedOverlay)) {
-			// Focused overlay is no longer visible, redirect to topmost visible overlay
-			const topVisible = this.getTopmostVisibleOverlay();
-			if (topVisible) {
-				this.setFocus(topVisible.component);
-			} else {
-				this.setFocusInternal({ component: focusedOverlay.preFocus, overlayFocusRestore: "preserve" });
-			}
-		}
-
-		const focusIsOverlay = this.overlayStack.some((o) => o.component === this.focusedComponent);
-		if (!focusIsOverlay) {
-			const restoreState = this.getVisibleOverlayFocusRestore();
-			if (restoreState.status === "eligible") {
-				this.setFocus(restoreState.overlay.component);
-			} else if (restoreState.status === "blocked" && restoreState.blockedBy !== this.focusedComponent) {
-				if (restoreState.resume.status === "restore-overlay") {
-					this.setFocus(restoreState.overlay.component);
-				} else {
-					this.clearOverlayFocusRestore();
-					this.setFocus(restoreState.resume.target);
-				}
-			}
-		}
-
 		// Pass input to focused component (including Ctrl+C)
 		// The focused component can decide how to handle Ctrl+C
 		if (this.focusedComponent?.handleInput) {
@@ -1150,6 +1274,7 @@ export abstract class TuiBase extends Container implements TUI {
 				return;
 			}
 			this.focusedComponent.handleInput(data);
+			this.focusedComponent.invalidate();
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.
 			this.requestImmediateRender();

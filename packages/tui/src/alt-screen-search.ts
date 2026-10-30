@@ -1,4 +1,5 @@
 import { Input } from "./components/input.ts";
+import { markComponentDirty } from "./render-context.ts";
 import { getKeybindings } from "./keybindings.ts";
 import type { Component, Focusable } from "./tui.ts";
 import { getGraphemeSegmenter, stripTerminalSequences, truncateToWidth, visibleWidth } from "./utils.ts";
@@ -254,6 +255,7 @@ export class AltScreenSearchComponent implements Component, Focusable {
 	}
 
 	invalidate(): void {
+		markComponentDirty(this);
 		this.input.invalidate();
 	}
 
@@ -264,10 +266,7 @@ export class AltScreenSearchComponent implements Component, Focusable {
 			key
 				? key
 						.split("+")
-						.map((part) => {
-							if (process.platform === "darwin" && part.toLowerCase() === "alt") return "Option";
-							return part.charAt(0).toUpperCase() + part.slice(1);
-						})
+						.map((part) => part.charAt(0).toUpperCase() + part.slice(1))
 						.join("+")
 				: "Unbound";
 		const keybindings = getKeybindings();

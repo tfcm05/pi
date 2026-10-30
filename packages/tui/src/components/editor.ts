@@ -1,7 +1,9 @@
 import type { AutocompleteProvider, AutocompleteSuggestions } from "../autocomplete.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { decodePrintableKey, matchesKey } from "../keys.ts";
+import type { EditorComponent } from "../editor-component.ts";
 import { KillRing } from "../kill-ring.ts";
+import { markComponentDirty } from "../render-context.ts";
 import {
 	type Component,
 	CURSOR_MARKER,
@@ -294,7 +296,7 @@ function createScrollBorder(direction: "↑" | "↓", hiddenLineCount: number, w
 	return sliceByColumn(indicator, 0, indicatorWidth, true) + ellipsis;
 }
 
-export class Editor implements Component, Focusable {
+export class Editor implements Component, Focusable, EditorComponent {
 	private state: EditorState = {
 		lines: [""],
 		cursorLine: 0,
@@ -399,6 +401,7 @@ export class Editor implements Component, Focusable {
 		const newPadding = Number.isFinite(padding) ? Math.max(0, Math.floor(padding)) : 0;
 		if (this.paddingX !== newPadding) {
 			this.paddingX = newPadding;
+			this.invalidate();
 			this.tui.requestRender();
 		}
 	}
@@ -411,6 +414,7 @@ export class Editor implements Component, Focusable {
 		const newMaxVisible = Number.isFinite(maxVisible) ? Math.max(3, Math.min(20, Math.floor(maxVisible))) : 5;
 		if (this.autocompleteMaxVisible !== newMaxVisible) {
 			this.autocompleteMaxVisible = newMaxVisible;
+			this.invalidate();
 			this.tui.requestRender();
 		}
 	}
@@ -502,10 +506,11 @@ export class Editor implements Component, Focusable {
 		if (this.onChange) {
 			this.onChange(this.getText());
 		}
+		this.invalidate();
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		markComponentDirty(this);
 	}
 
 	protected renderTopBorder(width: number, hiddenLineCount: number): string {
@@ -1195,6 +1200,7 @@ export class Editor implements Component, Focusable {
 		if (this.onChange) {
 			this.onChange(this.getText());
 		}
+		this.invalidate();
 	}
 
 	// All the editor methods from before...
@@ -2386,6 +2392,7 @@ export class Editor implements Component, Focusable {
 
 		if (!suggestions || !Array.isArray(suggestions.items) || suggestions.items.length === 0) {
 			this.cancelAutocomplete();
+			this.invalidate();
 			this.tui.requestRender();
 			return;
 		}
@@ -2405,11 +2412,13 @@ export class Editor implements Component, Focusable {
 			this.state.cursorLine = result.cursorLine;
 			this.setCursorCol(result.cursorCol);
 			if (this.onChange) this.onChange(this.getText());
+			this.invalidate();
 			this.tui.requestRender();
 			return;
 		}
 
 		this.applyAutocompleteSuggestions(suggestions, options.force ? "force" : "regular");
+		this.invalidate();
 		this.tui.requestRender();
 	}
 

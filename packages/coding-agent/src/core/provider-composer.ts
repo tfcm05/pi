@@ -7,7 +7,6 @@ import {
 	type AuthInteraction,
 	type AuthResult,
 	type ClassifierApi,
-	type ClassifierModel,
 	type Credential,
 	type ImageApi,
 	isModelType,
@@ -25,9 +24,9 @@ import {
 	type SimpleStreamOptions,
 	type StreamOptions,
 	type TranscriptContext,
-} from "@earendil-works/pi-ai";
-import { getApiProvider } from "@earendil-works/pi-ai/compat";
-import { classifierErrorResult, imageErrorResult } from "@earendil-works/pi-ai/utils/model-operations";
+} from "pi-ai";
+import { getApiProvider } from "pi-ai/compat";
+import { classifierErrorResult, imageErrorResult } from "pi-ai/utils/model-operations";
 import type { ModelConfig, ModelsJsonModel, ModelsJsonModelOverride, ModelsJsonProvider } from "./model-config.ts";
 import {
 	clearConfigValueCache,
@@ -84,7 +83,6 @@ export interface ProviderClassifierModelConfig extends ProviderModelConfigBase {
 	type: "classifier";
 	api?: ClassifierApi;
 	contextWindow: number;
-	compat?: ClassifierModel<ClassifierApi>["compat"];
 }
 
 export type ProviderModelConfig = ProviderChatModelConfig | ProviderImageModelConfig | ProviderClassifierModelConfig;
@@ -305,9 +303,6 @@ function applyModelsJson(
 	config: ModelsJsonProvider | undefined,
 ): AnyModel[] {
 	if (!config) return [...baseModels];
-	if (config.oauth && !config.baseUrl) {
-		throw new Error(`Provider ${providerId}: "baseUrl" is required when "oauth" is set.`);
-	}
 	const hasOverrides = config.modelOverrides && Object.keys(config.modelOverrides).length > 0;
 	if (
 		!config.models?.length &&
@@ -316,7 +311,6 @@ function applyModelsJson(
 		!config.compat &&
 		!hasOverrides &&
 		!config.apiKey &&
-		!config.oauth &&
 		config.authHeader === undefined
 	) {
 		throw new Error(
@@ -325,12 +319,8 @@ function applyModelsJson(
 	}
 
 	const models: AnyModel[] = baseModels.map((model) => {
-		const baseUrl = config.oauth === "radius" ? model.baseUrl : (config.baseUrl ?? model.baseUrl);
+		const baseUrl = config.baseUrl ?? model.baseUrl;
 		if (isModelType(model, "chat")) return { ...model, baseUrl, compat: mergeCompat(model.compat, config.compat) };
-		// Classifier APIs read their own compat fields, such as how a System One service takes images.
-		if (isModelType(model, "classifier") && config.compat) {
-			return { ...model, baseUrl, compat: { ...model.compat, ...config.compat } };
-		}
 		return { ...model, baseUrl };
 	});
 	for (const definition of config.models ?? []) {

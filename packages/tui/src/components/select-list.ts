@@ -1,4 +1,6 @@
 import { getKeybindings } from "../keybindings.ts";
+import { centeredVisibleRange, clampIndex, wrapStep } from "../list-navigation.ts";
+import { markComponentDirty } from "../render-context.ts";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
 
@@ -62,14 +64,16 @@ export class SelectList implements Component {
 		this.filteredItems = this.items.filter((item) => item.value.toLowerCase().startsWith(filter.toLowerCase()));
 		// Reset selection when filter changes
 		this.selectedIndex = 0;
+		this.invalidate();
 	}
 
 	setSelectedIndex(index: number): void {
-		this.selectedIndex = Math.max(0, Math.min(index, this.filteredItems.length - 1));
+		this.selectedIndex = clampIndex(index, this.filteredItems.length);
+		this.invalidate();
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		markComponentDirty(this);
 	}
 
 	render(width: number): string[] {
@@ -111,7 +115,7 @@ export class SelectList implements Component {
 		if (event.type === "wheel" && event.wheelDelta) {
 			const delta = event.wheelDelta < 0 ? -1 : 1;
 			const previousIndex = this.selectedIndex;
-			this.selectedIndex = Math.max(0, Math.min(this.filteredItems.length - 1, this.selectedIndex + delta));
+			this.selectedIndex = clampIndex(this.selectedIndex + delta, this.filteredItems.length);
 			if (this.selectedIndex !== previousIndex) this.notifySelectionChange();
 			return { handled: true, render: this.selectedIndex !== previousIndex };
 		}
@@ -146,12 +150,12 @@ export class SelectList implements Component {
 		const kb = getKeybindings();
 		// Up arrow - wrap to bottom when at top
 		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = this.selectedIndex === 0 ? this.filteredItems.length - 1 : this.selectedIndex - 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, -1);
 			this.notifySelectionChange();
 		}
 		// Down arrow - wrap to top when at bottom
 		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = this.selectedIndex === this.filteredItems.length - 1 ? 0 : this.selectedIndex + 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, 1);
 			this.notifySelectionChange();
 		}
 		// Enter
@@ -170,14 +174,7 @@ export class SelectList implements Component {
 	}
 
 	private getVisibleRange(): { startIndex: number; endIndex: number } {
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.filteredItems.length - this.maxVisible),
-		);
-		return {
-			startIndex,
-			endIndex: Math.min(startIndex + this.maxVisible, this.filteredItems.length),
-		};
+		return centeredVisibleRange(this.selectedIndex, this.filteredItems.length, this.maxVisible);
 	}
 
 	private renderItem(

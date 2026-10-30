@@ -1,3 +1,4 @@
+import { markComponentDirty } from "../render-context.ts";
 import {
 	allocateImageId,
 	getCapabilities,
@@ -62,9 +63,6 @@ export class Image implements Component {
 	/** Converted PNG data for Kitty. Failures are not stored so a later transcoder can retry. */
 	private pngData?: string;
 
-	private cachedLines?: string[];
-	private cachedWidth?: number;
-
 	constructor(
 		base64Data: string,
 		mimeType: string,
@@ -86,15 +84,10 @@ export class Image implements Component {
 	}
 
 	invalidate(): void {
-		this.cachedLines = undefined;
-		this.cachedWidth = undefined;
+		markComponentDirty(this);
 	}
 
 	render(width: number): string[] {
-		if (this.cachedLines && this.cachedWidth === width) {
-			return this.cachedLines;
-		}
-
 		const maxWidth = Math.max(1, Math.min(width - 2, this.options.maxWidthCells ?? 60));
 		const cellDimensions = getCellDimensions();
 		const defaultMaxHeight = Math.max(1, Math.ceil((maxWidth * cellDimensions.widthPx) / cellDimensions.heightPx));
@@ -158,9 +151,6 @@ export class Image implements Component {
 			const fallback = imageFallback(this.mimeType, this.dimensions, this.options.filename);
 			lines = [truncateToWidth(this.theme.fallbackColor(fallback), width)];
 		}
-
-		this.cachedLines = lines;
-		this.cachedWidth = width;
 
 		return lines;
 	}

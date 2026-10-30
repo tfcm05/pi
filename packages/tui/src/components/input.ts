@@ -1,6 +1,7 @@
 import { getKeybindings } from "../keybindings.ts";
 import { decodeKittyPrintable } from "../keys.ts";
 import { KillRing } from "../kill-ring.ts";
+import { markComponentDirty } from "../render-context.ts";
 import {
 	type Component,
 	CURSOR_MARKER,
@@ -66,6 +67,7 @@ export class Input implements Component, Focusable {
 	setValue(value: string): void {
 		this.value = value;
 		this.cursor = Math.min(this.cursor, value.length);
+		this.invalidate();
 	}
 
 	handleInput(data: string): void {
@@ -413,7 +415,7 @@ export class Input implements Component, Focusable {
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		markComponentDirty(this);
 	}
 
 	render(width: number): string[] {

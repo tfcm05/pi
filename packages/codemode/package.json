@@ -1,5 +1,5 @@
 {
-	"name": "@earendil-works/pi-codemode",
+	"name": "pi-codemode",
 	"version": "1.4.0",
 	"description": "Sandboxed JavaScript execution where the only capability is calling injected tools",
 	"type": "module",
@@ -44,8 +44,7 @@
 	"scripts": {
 		"clean": "shx rm -rf dist",
 		"build": "tsc -p tsconfig.build.json",
-		"test": "vitest --run",
-		"prepublishOnly": "npm run clean && npm run build"
+		"prepublishOnly": "pnpm run clean && pnpm run build"
 	},
 	"keywords": [
 		"pi",
@@ -70,7 +69,6 @@
 		"quickjs-wasi": "3.6.2"
 	},
 	"devDependencies": {
-		"shx": "0.3.4",
-		"vitest": "4.1.11"
+		"shx": "0.3.4"
 	}
 }

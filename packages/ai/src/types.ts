@@ -1,11 +1,9 @@
-import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { TelemetrySpan } from "pi-telemetry";
 import type { AnthropicOptions } from "./api/anthropic-messages.ts";
-import type { BedrockOptions } from "./api/bedrock-converse-stream.ts";
 import type { OpenAICompletionsOptions } from "./api/openai-completions.ts";
 import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
 import type {
 	AnthropicMessagesCompat,
-	BedrockCompat,
 	OpenAICompletionsCompat,
 	OpenAIResponsesCompat,
 } from "./providers/compat-schema.ts";
@@ -26,7 +24,6 @@ import type { ClientIdentity } from "./utils/identity.ts";
 export type {
 	AnthropicAllowedFallbackModel,
 	AnthropicMessagesCompat,
-	BedrockCompat,
 	ChatTemplateKwargValue,
 	OpenAICompletionsCompat,
 	OpenAIResponsesCompat,
@@ -51,7 +48,7 @@ export type {
 } from "./providers/model-schema.ts";
 export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
-export type KnownApi = "openai-completions" | "openai-responses" | "anthropic-messages" | "bedrock-converse-stream";
+export type KnownApi = "openai-completions" | "openai-responses" | "anthropic-messages";
 
 export type Api = KnownApi | (string & {});
 
@@ -63,20 +60,7 @@ export type KnownClassifierApi = "openai-decisions";
 
 export type ClassifierApi = KnownClassifierApi | (string & {});
 
-export type KnownProvider =
-	| "anthropic"
-	| "deepseek"
-	| "github-copilot"
-	| "kimi-coding"
-	| "openai"
-	| "qwen-token-plan"
-	| "qwen-token-plan-cn"
-	| "qwen-token-plan-individual"
-	| "xiaomi-token-plan-ams"
-	| "xiaomi-token-plan-cn"
-	| "xiaomi-token-plan-sgp"
-	| "zai"
-	| "zai-coding-cn";
+export type KnownProvider = "anthropic" | "openai" | "qwen-token-plan-cn" | "xiaomi-token-plan-cn";
 export type ProviderId = KnownProvider | string;
 
 export type ToolChoice = "auto" | "none";
@@ -133,7 +117,7 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	/**
 	 * Optional custom HTTP headers to include in API requests.
 	 * Merged with provider defaults; caller values override default headers.
-	 * On AWS Bedrock these are injected via a Smithy `build`-step middleware so
+	 * Some providers inject these via middleware so
 	 * they are covered by SigV4 signing; reserved headers (`x-amz-*`,
 	 * `authorization`, `host`) are silently ignored to preserve SigV4 / bearer auth.
 	 * A null value suppresses a provider/API default header with the same name.
@@ -238,7 +222,6 @@ export interface ApiOptionsMap {
 	"anthropic-messages": AnthropicOptions;
 	"openai-completions": OpenAICompletionsOptions;
 	"openai-responses": OpenAIResponsesOptions;
-	"bedrock-converse-stream": BedrockOptions;
 }
 
 /**
@@ -813,9 +796,7 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
 			? OpenAIResponsesCompat
 			: TApi extends "anthropic-messages"
 				? AnthropicMessagesCompat
-				: TApi extends "bedrock-converse-stream"
-					? BedrockCompat
-					: never;
+				: never;
 }
 
 /** Image-generation model: usable with `generateImages()` only. */

@@ -21,13 +21,12 @@
  * so each branch sees the values written on its own path.
  */
 
-import { join } from "node:path";
-import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { CodemodeJsonSchema, CodemodeTool } from "@earendil-works/pi-codemode";
-import { renderToolOutputType, renderToolSample, toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
-import { CODEMODE_SOURCE_GRAMMAR } from "@earendil-works/pi-codemode/source";
+import type { AgentTool } from "pi-agent-core";
+import type { CodemodeJsonSchema, CodemodeTool } from "pi-codemode";
+import { renderToolOutputType, renderToolSample, toCodemodeIdentifier } from "pi-codemode/declarations";
+import { CODEMODE_SOURCE_GRAMMAR } from "pi-codemode/source";
 import { type Static, Type } from "typebox";
-import { getDocsPath } from "../../config.ts";
+import { getReadmePath } from "../../config.ts";
 import type { ToolDefinition, ToolLoadout, ToolLoadoutChanges, ToolNamespace } from "../../core/extensions/types.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
@@ -113,7 +112,7 @@ export const codemodeToolSystemPromptContribution = {
 } as const;
 
 /** The reference for scripts: globals, tool results, `store()`, the `models` API, and limits. */
-export const CODEMODE_DOCS_PATH = join(getDocsPath(), "codemode.md");
+export const CODEMODE_DOCS_PATH = getReadmePath();
 
 const DESCRIPTION_INTRO = `Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level \`await\` and \`return\` work. No Node, file system, network, or timers.
 - \`await tools.<name>({ ...args })\` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.

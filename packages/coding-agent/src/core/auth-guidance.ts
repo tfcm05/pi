@@ -1,14 +1,5 @@
-import { join } from "node:path";
-import { getDocsPath } from "../config.ts";
-
-const UNKNOWN_PROVIDER = "unknown";
-
 export function getProviderLoginHelp(): string {
-	return [
-		"Use /login to log into a provider via OAuth or API key. See:",
-		`  ${join(getDocsPath(), "providers.md")}`,
-		`  ${join(getDocsPath(), "models.md")}`,
-	].join("\n");
+	return "Use /login to log into a provider via OAuth or API key.";
 }
 
 export function formatNoModelsAvailableMessage(): string {
@@ -20,6 +11,6 @@ export function formatNoModelSelectedMessage(): string {
 }
 
 export function formatNoApiKeyFoundMessage(provider: string): string {
-	const providerDisplay = provider === UNKNOWN_PROVIDER ? "the selected model" : provider;
+	const providerDisplay = provider === "unknown" ? "the selected model" : provider;
 	return `No API key found for ${providerDisplay}.\n\n${getProviderLoginHelp()}`;
 }
