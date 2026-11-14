@@ -40,8 +40,38 @@ export function pendingCount(items: readonly UnifiedItem[]): number {
   return items.filter(isPending).length;
 }
 
-export function toggleLocal(item: LocalUnifiedItem): void {
+/** Reason a local toggle cannot be staged, if any. */
+export function stagingBlockedReason(item: LocalUnifiedItem): string | undefined {
+  if (item.settingsDisabled) {
+    return `Cannot enable ${item.activePath}: a pattern in the "extensions" setting disables it. Edit the setting or use pi config.`;
+  }
+  if (item.linkTarget) {
+    const verb = item.state === "enabled" ? "disable" : "enable";
+    return `Cannot ${verb} ${item.activePath}: it is in a symlinked extension directory (-> ${item.linkTarget}). Remove the link to stop loading it.`;
+  }
+  return undefined;
+}
+
+/** Stage a local enable/disable, or return the reason it cannot be staged. */
+export function toggleLocal(item: LocalUnifiedItem): string | undefined {
+  const blocked = stagingBlockedReason(item);
+  if (blocked) return blocked;
   item.state = item.state === "enabled" ? "disabled" : "enabled";
+  return undefined;
+}
+
+/** Re-apply unsaved local toggles onto a freshly loaded list. */
+export function preservePendingState(previous: readonly UnifiedItem[], next: UnifiedItem[]): UnifiedItem[] {
+  const pending = new Map<string, LocalUnifiedItem["state"]>();
+  for (const item of previous) {
+    if (item.type === "local" && isPending(item)) pending.set(item.id, item.state);
+  }
+  for (const item of next) {
+    if (item.type !== "local") continue;
+    const staged = pending.get(item.id);
+    if (staged !== undefined) item.state = staged;
+  }
+  return next;
 }
 
 /** Discard staged toggles: the item returns to the state on disk. */

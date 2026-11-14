@@ -29,6 +29,7 @@ export class UnifiedManagerBrowser {
   private readonly cwd: string;
   private readonly maxVisibleItems: number;
   private readonly onAction: (action: UnifiedAction) => void;
+  private readonly onNotice?: (message: string) => void;
 
   constructor(
     items: UnifiedItem[],
@@ -37,6 +38,7 @@ export class UnifiedManagerBrowser {
     cwd: string,
     maxVisibleItems: number,
     onAction: (action: UnifiedAction) => void,
+    onNotice?: (message: string) => void,
   ) {
     this.items = items;
     this.theme = theme;
@@ -44,6 +46,7 @@ export class UnifiedManagerBrowser {
     this.cwd = cwd;
     this.maxVisibleItems = maxVisibleItems;
     this.onAction = onAction;
+    this.onNotice = onNotice;
     this.refreshVisibleItems();
   }
 
@@ -224,8 +227,9 @@ export class UnifiedManagerBrowser {
       return this.emit({ type: "apply" });
     }
     if ((matchesKey(data, Key.space) || data === " ") && selected?.type === "local") {
-      toggleLocal(selected);
-      this.refreshVisibleItems(selected.id);
+      const blocked = toggleLocal(selected);
+      if (blocked) this.onNotice?.(blocked);
+      else this.refreshVisibleItems(selected.id);
       return true;
     }
 

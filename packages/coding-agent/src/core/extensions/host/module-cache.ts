@@ -34,7 +34,7 @@ const MODULE_EXTENSIONS = new Set([...TRANSPILE_EXTENSIONS, ...COPY_EXTENSIONS, 
 const TRANSPILE_EXTENSION = /\.(ts|mts)$/i;
 const STATIC_SPECIFIER = /(\bfrom\s*|\bimport\s*)(["'])([^"'\n]+)\2/g;
 const DYNAMIC_SPECIFIER = /\bimport\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
-/** An import whose specifier is computed at runtime: no walk can see its target. */
+/** Matches import() whose specifier is not a string literal. */
 const COMPUTED_IMPORT = /\bimport\s*\(\s*(?!["'][^"'\n]*["']\s*\))/;
 const TEST_MODULE = /\.(?:test|spec)\.[cm]?[jt]s$/;
 const DECLARATION = /\.d\.[cm]?ts$/;
@@ -170,10 +170,7 @@ function isTestModule(rel: string): boolean {
 		.some((segment) => segment === "__tests__" || segment === "test" || segment === "tests") || TEST_MODULE.test(base);
 }
 
-/**
- * Files reachable from the entry through literal relative specifiers. Reads each
- * file once and keeps the source, because the caller tests it for computed imports.
- */
+/** Files reachable from the entry through literal relative specifiers. */
 function relativeClosure(root: string, entryRel: string): Map<string, string> {
 	const sources = new Map<string, string>();
 	const pending = [entryRel];
@@ -201,23 +198,12 @@ function relativeClosure(root: string, entryRel: string): Map<string, string> {
 
 /**
  * Every module that belongs to one extension entry.
- *
- * A package ships its whole module set: a specifier computed at runtime (a lazy
- * loader taking a path argument, a directory built from a variable) is invisible
- * to any walk, so the walk is only trusted to find what to transpile, not what
- * to include. A loose file has no such fallback, since scanning its parent
- * directory would tie unrelated extensions to each other's edits, so a computed
- * import there means the entry cannot be cached at all.
+ * A package contributes its shipped module set, excluding tests and declaration files.
+ * A loose file contributes only the modules reachable through literal relative specifiers.
  */
 function moduleClosure(root: string, entryRel: string, standalone: boolean): string[] {
 	if (!standalone) return listPackageModules(root).filter((rel) => !isTestModule(rel) && !DECLARATION.test(rel));
-	const sources = relativeClosure(root, entryRel);
-	for (const [rel, source] of sources) {
-		if (COMPUTED_IMPORT.test(source)) {
-			throw new CacheUnsupported(`${rel} imports a specifier computed at runtime`);
-		}
-	}
-	return [...sources.keys()].sort();
+	return [...relativeClosure(root, entryRel).keys()].sort();
 }
 
 /** Relative or absolute specifiers in static imports and dynamic import() calls. */
@@ -498,12 +484,22 @@ function transpiledGraph(
 ): Map<string, string> {
 	const files = new Map<string, string>();
 	const pending = moduleClosure(root, entryRel, standalone);
+	// A package also ships files the extension never loads (dev scripts, fixtures).
+	// A dangling import in one of those must not disqualify the whole graph, so only
+	// the entry's own closure is mandatory.
+	const reachable = new Set(relativeClosure(root, entryRel).keys());
 	while (pending.length > 0) {
 		const rel = pending.pop() as string;
 		if (files.has(rel)) continue;
 		if (files.size > MAX_MODULES) throw new CacheUnsupported(`${root} has too many modules to cache`);
 		const source = fs.readFileSync(path.join(root, rel), "utf8");
-		const module = rewriteModuleSource(root, rel, source, host);
+		let module: RewrittenModule;
+		try {
+			module = rewriteModuleSource(root, rel, source, host);
+		} catch (error) {
+			if (reachable.has(rel)) throw error;
+			continue;
+		}
 		for (const [name, directory] of module.bare) bareDependencies.set(name, directory);
 		files.set(rel, module.code);
 		for (const dependency of module.dependencies) {
@@ -569,8 +565,16 @@ function rewriteModuleSource(root: string, rel: string, source: string, host: Ho
 	});
 
 	const importMeta = rewriteImportMeta(code, originalFile);
+	const rewritten = `${importMeta.preamble.join("\n")}${importMeta.preamble.length > 0 ? "\n" : ""}${importMeta.code}`;
+	// A computed specifier derived from this module's own location still resolves
+	// against the installed package, because import.meta.* is rewritten to point
+	// there; any other computed specifier cannot be reproduced faithfully.
+	const fromOwnLocation = rewritten.includes("__piModuleUrl") || rewritten.includes("__piModuleDirname");
+	if (COMPUTED_IMPORT.test(rewritten) && !fromOwnLocation) {
+		throw new CacheUnsupported(`${rel} imports a specifier computed at runtime`);
+	}
 	return {
-		code: `${importMeta.preamble.join("\n")}${importMeta.preamble.length > 0 ? "\n" : ""}${importMeta.code}`,
+		code: rewritten,
 		dependencies,
 		bare,
 	};

@@ -1,6 +1,7 @@
 /** Per-item actions: details, enable/disable, update, remove. */
 import { type ExtensionCommandContext } from "../../../../core/extensions/index.ts";
 import { removeLocalExtension, setExtensionState } from "../../extensions/discovery.ts";
+import { undoExtensionTrash } from "../../extensions/trash.ts";
 import { applyPackageStateChange } from "../../packages/activation.ts";
 import { removePackage, updatePackage } from "../../packages/management.ts";
 import {
@@ -13,9 +14,9 @@ import { compactPath, formatBytes } from "../../utils/format.ts";
 import { isProjectTrusted } from "../../utils/mode.ts";
 import { notify } from "../../utils/notify.ts";
 import { getPackageSourceKind } from "../../utils/source.ts";
-import { confirmReload } from "../../utils/ui-helpers.ts";
+import { confirmAction, confirmReload } from "../../utils/ui-helpers.ts";
 import { showReport } from "../report.ts";
-import { currentPath } from "./model.ts";
+import { currentPath, toggleLocal as stageLocalToggle } from "./model.ts";
 
 export type ItemAction = "toggle" | "details" | "update" | "remove" | "back";
 
@@ -73,13 +74,14 @@ export async function setLocalState(
   return target;
 }
 
-async function toggleLocal(item: LocalUnifiedItem, ctx: ExtensionCommandContext): Promise<void> {
-  const target: State = item.state === "enabled" ? "disabled" : "enabled";
-  if (!(await setLocalState(item, target, ctx))) return;
-  notify(ctx, `${item.displayName} ${target}.`);
+/** How the manager should continue after an item action. */
+export type ItemActionResult = "stay" | "refresh" | "leave";
+
+async function afterDiskChange(ctx: ExtensionCommandContext, reason: string): Promise<ItemActionResult> {
+  return (await confirmReload(ctx, reason)) ? "leave" : "refresh";
 }
 
-async function togglePackage(item: PackageUnifiedItem, ctx: ExtensionCommandContext): Promise<void> {
+async function togglePackage(item: PackageUnifiedItem, ctx: ExtensionCommandContext): Promise<ItemActionResult> {
   const target: State = item.disabled ? "enabled" : "disabled";
   const result = await applyPackageStateChange(
     item.source,
@@ -90,49 +92,77 @@ async function togglePackage(item: PackageUnifiedItem, ctx: ExtensionCommandCont
   );
   if (!result.ok) {
     notify(ctx, result.error, "error");
-    return;
+    return "stay";
   }
   item.disabled = target === "disabled";
   notify(ctx, `${item.displayName} ${target}${result.changed ? "" : " (no change)"}.`);
-  await confirmReload(ctx, "Package resources changed.");
+  return afterDiskChange(ctx, "Package resources changed.");
 }
 
-async function removeLocal(item: LocalUnifiedItem, ctx: ExtensionCommandContext): Promise<void> {
+async function removeLocal(item: LocalUnifiedItem, ctx: ExtensionCommandContext): Promise<ItemActionResult> {
+  if (!(await confirmAction(ctx, "Remove extension", `Move ${item.displayName} to the trash?`))) {
+    return "stay";
+  }
+
   const result = await removeLocalExtension(item, ctx.cwd);
   if (!result.ok) {
     notify(ctx, result.error, "error");
-    return;
+    return "stay";
   }
-  notify(ctx, `${item.displayName} moved to trash. Use /extensions trash to undo.`);
+  notify(ctx, `${item.displayName} moved to the trash.`);
+
+  if (result.removedDirectory) {
+    notify(ctx, `Removed the directory that held ${item.displayName}.`, "info");
+    return afterDiskChange(ctx, "Extension removed.");
+  }
+
+  if (ctx.hasUI) {
+    const undo = await ctx.ui.select("Removed", ["Undo", "Keep it in the trash"]);
+    if (undo === "Undo") {
+      await undoExtensionTrash(result.trashRecord);
+      notify(ctx, `${item.displayName} restored.`);
+      return "refresh";
+    }
+  }
+
+  return afterDiskChange(ctx, "Extension removed.");
 }
 
 export async function handleItemAction(
   item: UnifiedItem,
   requested: ItemAction,
   ctx: ExtensionCommandContext,
-): Promise<void> {
-  if (requested === "back") return;
+): Promise<ItemActionResult> {
+  if (requested === "back") return "stay";
 
   if (item.type === "local") {
     if (requested === "details") {
       await showReport(ctx, { title: item.displayName, lines: localDetailLines(item, ctx.cwd) });
-    } else if (requested === "toggle") {
-      await toggleLocal(item, ctx);
-    } else if (requested === "remove") {
-      await removeLocal(item, ctx);
+      return "stay";
     }
-    return;
+    if (requested === "toggle") {
+      const blocked = stageLocalToggle(item);
+      if (blocked) notify(ctx, blocked, "error");
+      return "stay";
+    }
+    if (requested === "remove") return removeLocal(item, ctx);
+    return "stay";
   }
 
   if (requested === "details") {
     await showReport(ctx, { title: item.displayName, lines: packageDetailLines(item, ctx.cwd) });
-  } else if (requested === "toggle") {
-    await togglePackage(item, ctx);
-  } else if (requested === "update") {
-    await updatePackage(item.source, ctx, item.scope);
-  } else if (requested === "remove") {
-    await removePackage(item.source, ctx);
+    return "stay";
   }
+  if (requested === "toggle") return togglePackage(item, ctx);
+  if (requested === "update") {
+    await updatePackage(item.source, ctx, item.scope);
+    return "refresh";
+  }
+  if (requested === "remove") {
+    await removePackage(item.source, ctx);
+    return "refresh";
+  }
+  return "stay";
 }
 
 export async function promptItemAction(
