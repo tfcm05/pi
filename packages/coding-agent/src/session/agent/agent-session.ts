@@ -251,6 +251,7 @@ import {
 	session_runBeforeSettleBoundary,
 } from "./boundary.ts";
 import type { SessionBoundaryAccess } from "./boundary.ts";
+import { sessionTurnGovernor } from "./turn-governor.ts";
 import {
 	session_installAgentNextTurnRefresh,
 	session_rebuildSystemPrompt,
@@ -866,10 +867,16 @@ export class AgentSession {
 		const projection = this.sessionManager.buildSessionProjection();
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
-		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
+		const virtual = Boolean(model && isVirtualModel(model));
+		const verdict = sessionTurnGovernor.decideThresholdCompact({
+			hasModel: Boolean(model),
+			deferForVirtualModel: virtual,
+			exceedsThreshold: !!model && !virtual && this._exceedsCompactionThreshold(model, projection),
+		});
+		if (verdict.action === "skip") {
 			return { ...context, messages: projection.messages.slice() };
 		}
-		await this._runAutoCompaction("threshold", false);
+		await this._runAutoCompaction(verdict.reason, false);
 		return { ...context, messages: this.sessionManager.buildSessionProjection().messages.slice() };
 	}
 
@@ -924,8 +931,13 @@ export class AgentSession {
 			}
 			// The route stands: the router already decided this request. The state entry does not change
 			// the projection.
-			if (this._exceedsCompactionThreshold(route.model, projection)) {
-				await this._runAutoCompaction("threshold", false);
+			const routeVerdict = sessionTurnGovernor.decideThresholdCompact({
+				hasModel: true,
+				deferForVirtualModel: false,
+				exceedsThreshold: this._exceedsCompactionThreshold(route.model, projection),
+			});
+			if (routeVerdict.action === "compact") {
+				await this._runAutoCompaction(routeVerdict.reason, false);
 				({ previous, context } = await prepare());
 			}
 			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };

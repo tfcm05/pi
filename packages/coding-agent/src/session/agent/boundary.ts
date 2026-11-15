@@ -4,6 +4,7 @@
  */
 
 import type { Agent, AgentMessage } from "pi-agent-core";
+import { sessionTurnGovernor } from "./turn-governor.ts";
 import type { AssistantMessage, ToolResultMessage } from "pi-ai";
 import type { BoundaryContextPreview, ExtensionRunner, SessionBoundaryDraft } from "../../core/extensions/index.ts";
 import { estimateProjectedContextTokens } from "../compaction/index.ts";
@@ -82,9 +83,10 @@ export function session_installAgentBoundaryHooks(
 		access._run.boundaryDispatchedMessages.add(turn.message);
 		const extensionContinue = await dispatchTurnEndBoundary(turn.message, turn.toolResults);
 		const previousDecision = await previousFinishTurn?.(turn, signal);
-		if (previousDecision?.action === "end") return previousDecision;
-		if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
-		return undefined;
+		return sessionTurnGovernor.decideFinishTurn({
+			previousDecision: previousDecision ?? undefined,
+			extensionContinue,
+		});
 	};
 }
 

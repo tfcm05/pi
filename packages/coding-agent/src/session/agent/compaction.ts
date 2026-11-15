@@ -37,6 +37,7 @@ import {
 	getLatestCompactionEntry,
 } from "../../persistence/session-manager.ts";
 import { estimateMessagesTokens } from "./types.ts";
+import { sessionTurnGovernor, type PostTurnCompactVerdict } from "./turn-governor.ts";
 
 export type SessionCompactionAccess = {
 	_recovery: AgentSessionRecoveryState;
@@ -214,10 +215,7 @@ export function sessionAbortBranchSummary(recovery: AgentSessionRecoveryState): 
 export async function session_checkCompaction(access: SessionCompactionAccess, assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
 
 	const settings = access.settingsManager.getCompactionSettings();
-	if (!settings.enabled) return false;
-
-	// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
-	if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
+	const skipAborted = skipAbortedCheck && assistantMessage.stopReason === "aborted";
 
 	// Skip overflow check if the message came from a different model.
 	// This handles the case where user switched from a smaller-context model (e.g. opus)
@@ -232,10 +230,24 @@ export async function session_checkCompaction(access: SessionCompactionAccess, a
 	// compaction boundary. This prevents a stale pre-compaction usage/error
 	// from retriggering compaction on the first prompt after compaction.
 	const compactionEntry = getLatestCompactionEntry(access.sessionManager.getBranch());
-	const assistantIsFromBeforeCompaction =
+	const beforeLatestCompaction =
 		compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
-	if (assistantIsFromBeforeCompaction) {
-		return false;
+	if (!settings.enabled || skipAborted || beforeLatestCompaction) {
+		return session_applyPostTurnCompactVerdict(
+			access,
+			assistantMessage,
+			sessionTurnGovernor.decidePostTurnCompact({
+				enabled: settings.enabled,
+				skipAborted,
+				beforeLatestCompaction,
+				overflow: false,
+				willRetryOverflow: false,
+				overflowRecoveryAttempted: false,
+				staleUsageEstimate: false,
+				exceedsThreshold: false,
+			}),
+			false,
+		);
 	}
 
 	// Automatic cases 1 and 2: context overflow.
@@ -271,81 +283,104 @@ export async function session_checkCompaction(access: SessionCompactionAccess, a
 			(assistantUsageMatchesProjection && isContextOverflow(assistantMessage, contextWindow)));
 	const recoverableLength =
 		sameModel && assistantIsProjected && isRecoverableLength(assistantMessage, messageModel.maxTokens);
-	if (contextOverflow || recoverableLength) {
-		const willRetry = assistantMessage.stopReason !== "stop";
-
-		// Case 2: the response completed successfully. Compact, but do not retry because
-		// agent.continue() cannot continue from a completed assistant response.
-		if (!willRetry) {
-			return await session_runAutoCompaction(access, "overflow", false);
-		}
-
-		if (access._run.overflowRecoveryAttempted) {
-			const errorMessage = contextOverflow
-				? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
-				: "Truncated response recovery failed after one compact-and-retry attempt.";
-			access.emit({
-				type: "compaction_end",
-				reason: "overflow",
-				result: undefined,
-				aborted: false,
-				willRetry: false,
-				errorMessage,
-			});
-			await access.emitSessionCompactFailed({
-				reason: "overflow",
-				errorMessage,
-				aborted: false,
-				willRetry: false,
-				fromExtension: false,
-			});
-			return false;
-		}
-
-		// Persistently omit the selected final attempt before post-run recovery compaction.
-		access._run.overflowRecoveryAttempted = true;
-		access.omitRecoveryAttempt(assistantMessage);
-		const retry = await session_runAutoCompaction(access, "overflow", willRetry);
-		if (retry) access._run.failedResponse = assistantMessage;
-		return retry;
-	}
+	const overflow = contextOverflow || recoverableLength;
 
 	// Case 3: threshold compaction without retry.
 	// For error messages or all-zero usage messages, estimate from the last valid response.
 	// This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
 	// responses can still compact and do not reset context accounting.
-	let contextTokens: number;
-	const projection = currentProjection;
-	const hasContextEdits = projection.entries.some((entry: any) => entry.sourceEntry.type === "context_edit");
-	const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
-	if (hasContextEdits) {
-		contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
-	} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
-		const messages = access.agent.state.messages;
-		const estimate = estimateContextTokens(messages);
-		// Without provider usage, estimate.tokens is the pure message-size estimate.
-		// Only usage-backed estimates need the stale pre-compaction check.
-		if (estimate.lastUsageIndex !== null) {
-			// Verify the usage source is post-compaction. Kept pre-compaction messages
-			// have stale usage reflecting the old (larger) context and would falsely
-			// trigger compaction right after one just finished.
-			const usageMsg = messages[estimate.lastUsageIndex];
-			if (
-				compactionEntry &&
-				usageMsg.role === "assistant" &&
-				(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
-			) {
-				return false;
+	let staleUsageEstimate = false;
+	let exceedsThreshold = false;
+	if (!overflow) {
+		let contextTokens: number;
+		const projection = currentProjection;
+		const hasContextEdits = projection.entries.some((entry: any) => entry.sourceEntry.type === "context_edit");
+		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
+		if (hasContextEdits) {
+			contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
+		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
+			const messages = access.agent.state.messages;
+			const estimate = estimateContextTokens(messages);
+			// Without provider usage, estimate.tokens is the pure message-size estimate.
+			// Only usage-backed estimates need the stale pre-compaction check.
+			if (estimate.lastUsageIndex !== null) {
+				// Verify the usage source is post-compaction. Kept pre-compaction messages
+				// have stale usage reflecting the old (larger) context and would falsely
+				// trigger compaction right after one just finished.
+				const usageMsg = messages[estimate.lastUsageIndex];
+				if (
+					compactionEntry &&
+					usageMsg.role === "assistant" &&
+					(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
+				) {
+					staleUsageEstimate = true;
+				}
 			}
+			contextTokens = estimate.tokens;
+		} else {
+			contextTokens = directContextTokens;
 		}
-		contextTokens = estimate.tokens;
-	} else {
-		contextTokens = directContextTokens;
+		exceedsThreshold = !staleUsageEstimate && shouldCompact(contextTokens, contextWindow, settings);
 	}
-	if (shouldCompact(contextTokens, contextWindow, settings)) {
-		return await session_runAutoCompaction(access, "threshold", false);
+
+	return session_applyPostTurnCompactVerdict(
+		access,
+		assistantMessage,
+		sessionTurnGovernor.decidePostTurnCompact({
+			enabled: settings.enabled,
+			skipAborted,
+			beforeLatestCompaction,
+			overflow,
+			willRetryOverflow: assistantMessage.stopReason !== "stop",
+			overflowRecoveryAttempted: access._run.overflowRecoveryAttempted,
+			staleUsageEstimate,
+			exceedsThreshold,
+		}),
+		contextOverflow,
+	);
+}
+
+async function session_applyPostTurnCompactVerdict(
+	access: SessionCompactionAccess,
+	assistantMessage: AssistantMessage,
+	verdict: PostTurnCompactVerdict,
+	contextOverflow: boolean,
+): Promise<boolean> {
+	if (verdict.action === "skip") return false;
+
+	if (verdict.action === "overflow_recovery_failed") {
+		const errorMessage = contextOverflow
+			? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
+			: "Truncated response recovery failed after one compact-and-retry attempt.";
+		access.emit({
+			type: "compaction_end",
+			reason: "overflow",
+			result: undefined,
+			aborted: false,
+			willRetry: false,
+			errorMessage,
+		});
+		await access.emitSessionCompactFailed({
+			reason: "overflow",
+			errorMessage,
+			aborted: false,
+			willRetry: false,
+			fromExtension: false,
+		});
+		return false;
 	}
-	return false;
+
+	if (verdict.reason === "overflow" && verdict.omitRecoveryAttempt) {
+		// Persistently omit the selected final attempt before post-run recovery compaction.
+		access._run.overflowRecoveryAttempted = true;
+		access.omitRecoveryAttempt(assistantMessage);
+	}
+	const willRetry = verdict.reason === "overflow" ? verdict.willRetry : false;
+	const retry = await session_runAutoCompaction(access, verdict.reason, willRetry);
+	if (verdict.reason === "overflow" && willRetry && retry) {
+		access._run.failedResponse = assistantMessage;
+	}
+	return retry;
 }
 
 export async function session_runAutoCompaction(access: SessionCompactionAccess, reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {

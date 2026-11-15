@@ -18,6 +18,7 @@ import {
 	validateToolArguments,
 } from "pi-ai";
 import { getDefaultStreamFn } from "./stream-fn.ts";
+import { decideToolExecution } from "./tool-execution-decision.ts";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -263,17 +264,17 @@ async function runLoop(
 				return;
 			}
 
-			// Check for tool calls
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
 
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
-			if (toolCalls.length > 0) {
-				// A "length" stop means the output was cut off by the token limit, so
-				// every tool call in the message may carry truncated arguments. Fail
-				// them all instead of executing potentially borked calls.
+			const toolVerdict = decideToolExecution({
+				hasToolCalls: toolCalls.length > 0,
+				stopReason: message.stopReason,
+			});
+			if (toolVerdict.action === "fail_truncated" || toolVerdict.action === "execute") {
 				const executedToolBatch =
-					message.stopReason === "length"
+					toolVerdict.action === "fail_truncated"
 						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
 						: await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);

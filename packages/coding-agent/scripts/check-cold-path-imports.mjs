@@ -57,7 +57,12 @@ const BUDGETS = new Map([
 	// back from an entry, recall-format.ts words the output, recall-run.ts pages and applies scope.
 	// 175 → 176: extract/commands.ts reads the bash invocations behind the brief's [Tracked Commands]
 	// section, the one vcc setting that had no implementation behind it.
-	["rpc-entry.ts", 176],
+	// 176 → 177: session/agent/turn-governor.ts holds the continue/end and threshold-compact
+	// decisions AgentSession already made in finishTurn, prepareNextTurn, and prepareRequest.
+	// Overflow and tool-execution decisions were later folded into this same module;
+	// the extract stayed one module.
+	// AgentSession is already on this path, so the extract costs one module.
+	["rpc-entry.ts", 177],
 ]);
 
 const files = collectSources(srcRoot);
