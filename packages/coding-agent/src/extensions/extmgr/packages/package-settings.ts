@@ -1,0 +1,58 @@
+/** Lookups over the package entries of one settings scope. */
+import { type PackageSource } from "../../../shared/settings/settings-schema.ts";
+import { SettingsManager } from "../../../settings/settings-manager.ts";
+import { type Scope } from "../types/index.ts";
+import { normalizePackageIdentity, packageSourceString } from "../utils/source.ts";
+import { getAgentDir, getProjectConfigDir } from "../utils/pi-paths.ts";
+
+/** Settings key holding the configuration saved by a whole-package disable. */
+export const DISABLED_SNAPSHOT_KEY = "piExtmgrDisabled";
+
+export function isDisabledPackageEntry(entry: PackageSource): boolean {
+  return typeof entry === "object" && Object.hasOwn(entry, DISABLED_SNAPSHOT_KEY);
+}
+
+/** Package sources from both settings scopes, deduplicated and sorted. */
+export function listConfiguredPackageSources(cwd: string, projectTrusted: boolean): string[] {
+  const settings = SettingsManager.create(cwd, getAgentDir(), { projectTrusted });
+  const sources = [
+    ...getScopedPackages(settings, "global"),
+    ...getScopedPackages(settings, "project"),
+  ].map(packageSourceString);
+  return [...new Set(sources)].sort();
+}
+
+export function getScopedPackages(settings: SettingsManager, scope: Scope): PackageSource[] {
+  // getPackages() returns the merged view, where trusted project packages
+  // replace the global list; writing that back would leak them into global.
+  const packages =
+    scope === "project"
+      ? settings.getProjectSettings().packages
+      : settings.getGlobalSettings().packages;
+  return packages ? [...packages] : [];
+}
+
+/** Exact spelling wins; otherwise match identity relative to the selected settings scope. */
+export function findConfiguredPackageIndex(
+  packages: PackageSource[],
+  source: string,
+  scope: Scope,
+  cwd: string
+): number {
+  const exact = packages.flatMap((entry, index) =>
+    packageSourceString(entry) === source ? [index] : []
+  );
+  const base = scope === "project" ? getProjectConfigDir(cwd) : getAgentDir();
+  const identity = normalizePackageIdentity(source, { cwd: base });
+  const matches = exact.length
+    ? exact
+    : packages.flatMap((entry, index) =>
+        normalizePackageIdentity(packageSourceString(entry), { cwd: base }) === identity
+          ? [index]
+          : []
+      );
+  if (matches.length > 1) {
+    throw new Error("Ambiguous package configuration in this scope.");
+  }
+  return matches[0] ?? -1;
+}

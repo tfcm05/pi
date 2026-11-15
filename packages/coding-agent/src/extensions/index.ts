@@ -1,7 +1,15 @@
-import type { InlineExtension } from "../core/extensions/contract/types.ts";
+import type { ExtensionFactory, InlineExtension } from "../core/extensions/contract/types.ts";
 import codemodeExtension from "./codemode/index.ts";
 import mcpExtension from "./mcp/index.ts";
 import toolSearchExtension from "./tool-search/index.ts";
+
+/**
+ * rpc-entry.ts reaches this module, so a static import would pull extmgr onto the cold path.
+ * The dynamic import keeps it off the static graph; the factory still loads it in every mode.
+ */
+function loadExtmgr(): Promise<{ default: ExtensionFactory }> {
+	return import("./extmgr/index.ts");
+}
 
 export const builtInExtensions: InlineExtension[] = [
 	// Replaceable: an extension that registers `codemode`, `tool_search`, or `/mcp` (such as a third-party
@@ -9,4 +17,15 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "codemode", factory: codemodeExtension, replaceable: true, builtin: true },
 	{ name: "tool-search", factory: toolSearchExtension, replaceable: true, builtin: true },
 	{ name: "mcp", factory: mcpExtension, replaceable: true, builtin: true },
+	// Based on pi-extmgr(MIT). It registers `/extensions`
+	// and the Ctrl+Alt+E shortcut, so an installed pi-extmgr package takes over instead.
+	{
+		name: "extmgr",
+		factory: async (pi) => {
+			const { default: extmgr } = await loadExtmgr();
+			await extmgr(pi);
+		},
+		replaceable: true,
+		builtin: true,
+	},
 ];
