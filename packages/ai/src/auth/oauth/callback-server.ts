@@ -1,8 +1,17 @@
 /**
- * Loopback OAuth redirect handler shared by the browser sign-in flows.
+ * Loopback OAuth redirect handler for the provider sign-in flows: one server, one waiter, the page
+ * shows the outcome of `complete`.
  *
  * NOTE: This module uses node:http. It is only reachable through the lazily
  * loaded OAuth flow modules, never from browser-facing entry points.
+ *
+ * pi-mcp carries its own loopback handler (`mcp/src/oauth/callback.ts`): it waits for several
+ * concurrent authorizations, matches each pending one against its own redirect path (a resource
+ * server and an authorization server may share one loopback port, so the path, not the port,
+ * tells their redirects apart), forwards the issuer a server signs its responses with, and lets
+ * the caller render the page. Merging the two would
+ * mean either pi-mcp depending on pi-ai (it deliberately depends on cross-spawn alone) or a new
+ * dependency-free package for ~150 lines of stable protocol plumbing — kept apart on purpose.
  */
 
 import { createServer, type ServerResponse } from "node:http";

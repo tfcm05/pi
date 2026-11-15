@@ -68,7 +68,6 @@ import {
 	prepareCompaction,
 	shouldCompact,
 	exceedsCompactionThreshold,
-	runDefaultSessionCompaction,
 	pickCompactionFields,
 } from "../compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../shared/settings/defaults.ts";
@@ -135,6 +134,7 @@ import {
 } from "../../resources/system-prompt.ts";
 import { type BashOperations, createLocalBashOperations } from "../../tools/bash/bash.ts";
 import { createAllToolDefinitions } from "../../tools/index.ts";
+import { createRecallToolDefinition } from "../../tools/recall.ts";
 import { createToolDefinitionFromAgentTool } from "../../tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "../usage-totals.ts";
 import {
@@ -412,13 +412,6 @@ export class AgentSession {
 			getModel: () => this.model,
 			_extensionRunner: this._extensionRunner,
 			emit: (event: AgentSessionEvent) => this._emit(event),
-			getSummarizationRequestAuth: (model: Model<any>, signal?: AbortSignal) =>
-				this._getRequiredRequestAuth(model, signal),
-			summarizationRetryCallbacks: (
-				ctx:
-					| { source: "branchSummary" }
-					| { source: "compaction"; reason: "manual" | "threshold" | "overflow" },
-			) => this._summarizationRetryCallbacks(ctx),
 			refreshFinalizedContext: () => this._refreshFinalizedContext(),
 			resolveIdleWaitIfIdle: () => this._resolveIdleWaitIfIdle(),
 			emitSessionCompactFailed: (event: Omit<SessionCompactFailedEvent, "type">) =>
@@ -670,44 +663,6 @@ export class AgentSession {
 		throw new Error(formatNoApiKeyFoundMessage(model.provider));
 	}
 
-	async _getSummarizationRequestAuth(
-		selectedModel: Model<any>,
-		signal?: AbortSignal,
-	): Promise<{
-		model: Model<any>;
-		apiKey?: string;
-		headers?: Record<string, string>;
-		env?: Record<string, string>;
-		thinkingLevel: ThinkingLevel;
-	}> {
-		// Route a virtual model first: summaries size their input and output from the model they get.
-		const { model, thinkingLevel } = isVirtualModel(selectedModel)
-			? await this._modelRuntime.resolveModel(selectedModel, convertToLlm(this.messages), {
-					reason: "direct",
-					thinkingLevel: this.thinkingLevel,
-					signal,
-				})
-			: { model: selectedModel, thinkingLevel: this.thinkingLevel };
-		if (this.agent.streamFunction === streamSimple) {
-			return { ...(await this._getRequiredRequestAuth(model, signal)), thinkingLevel };
-		}
-
-		try {
-			const result = await this._modelRuntime.getAuth(model, { signal });
-			if (!result) return { model, thinkingLevel };
-			const requestModel = result.auth.baseUrl ? { ...model, baseUrl: result.auth.baseUrl } : model;
-			return {
-				model: requestModel,
-				apiKey: result.auth.apiKey,
-				headers: withoutDeletedHeaders(result.auth.headers),
-				env: result.env,
-				thinkingLevel,
-			};
-		} catch (error) {
-			if (signal?.aborted) throw error;
-			return { model, thinkingLevel };
-		}
-	}
 
 	/**
 	 * The model whose limits apply to `message`, or undefined when the message came from another
@@ -895,7 +850,7 @@ export class AgentSession {
 			model,
 			projection,
 			this.sessionManager.getBranch(),
-			this.settingsManager.getCompactionSettings(this.model),
+			this.settingsManager.getCompactionSettings(),
 		);
 	}
 
@@ -2288,9 +2243,12 @@ export class AgentSession {
 					bash: { commandPrefix: shellCommandPrefix, shellPath },
 				});
 
-		this._baseToolDefinitions = new Map(
-			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
-		);
+		this._baseToolDefinitions = new Map([
+			...Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition] as const),
+			// Session-scoped: it reads back the entries a compaction summary refers to, so
+			// it needs the entry array rather than the cwd the file tools take.
+			["recall", createRecallToolDefinition({ getEntries: () => this.sessionManager.getEntries() }) as ToolDefinition] as const,
+		]);
 
 		const extensionsResult = this._resourceLoader.getExtensions();
 		if (options.flagValues) {
@@ -2314,7 +2272,7 @@ export class AgentSession {
 
 		const defaultActiveToolNames = this._baseToolsOverride
 			? Object.keys(this._baseToolsOverride)
-			: ["read", "bash", "edit", "write"];
+			: [...DEFAULT_TOOL_NAMES];
 		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
 		this._refreshToolRegistry({
 			activeToolNames: baseActiveToolNames,
@@ -2383,36 +2341,6 @@ export class AgentSession {
 		return isRetryableAssistantError(message);
 	}
 
-	/**
-	 * Retry policy + callbacks shared by compaction and branch-summary summarization calls.
-	 * Uses the same `settings.retry` budget/backoff as agent-turn retries so a single transient
-	 * stream drop no longer fails the whole operation. `source` carries the context
-	 * the TUI needs to render the retry and recreate the underlying indicator.
-	 */
-	_summarizationRetryCallbacks(
-		source: { source: "branchSummary" } | { source: "compaction"; reason: "manual" | "threshold" | "overflow" },
-	): RetryCallbacks {
-		return {
-			onRetryScheduled: (attempt, maxAttempts, delayMs, errorMessage) => {
-				this._emit({
-					type: "summarization_retry_scheduled",
-					attempt,
-					maxAttempts,
-					delayMs,
-					errorMessage,
-				});
-			},
-			onRetryAttemptStart: () => {
-				this._emit({
-					type: "summarization_retry_attempt_start",
-					...source,
-				});
-			},
-			onRetryFinished: () => {
-				this._emit({ type: "summarization_retry_finished" });
-			},
-		};
-	}
 
 	_finishCancelledRetry(): void {
 		if (this._run.retryAttempt === 0) return;

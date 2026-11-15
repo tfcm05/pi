@@ -13,7 +13,6 @@ import { SETTINGS_DEFAULTS } from "../shared/settings/settings-defaults.ts";
 import type { ResolvedCompactionSettings } from "../shared/schema/compaction-types.ts";
 import type {
 	CacheWarmingMode,
-	CompactionModelOverride,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	MermaidRenderingMode,
@@ -31,7 +30,6 @@ export type {
 	CacheWarmingMode,
 	CodemodeMode,
 	CodemodeSettings,
-	CompactionModelOverride,
 	CompactionSettings,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
@@ -52,7 +50,7 @@ export type {
 /** Cache-warming profile. "idle" also warms between agent runs. */
 export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const satisfies readonly CacheWarmingMode[];
 
-const DEFAULT_COMPACTION_TOKEN_SETTINGS: Required<CompactionModelOverride> = {
+const DEFAULT_COMPACTION_TOKEN_SETTINGS = {
 	reserveTokens: SETTINGS_DEFAULTS.compaction.reserveTokens,
 	keepRecentTokens: SETTINGS_DEFAULTS.compaction.keepRecentTokens,
 };
@@ -81,7 +79,7 @@ function deepMergeObjects(base: Record<string, unknown>, overrides: Record<strin
 }
 
 /** Tools enabled at startup when `defaultTools` does not change them. */
-export const DEFAULT_TOOL_NAMES: readonly string[] = ["read", "bash", "edit", "write"];
+export const DEFAULT_TOOL_NAMES: readonly string[] = ["read", "bash", "edit", "write", "recall"];
 
 /** Whether a tool selection entry is a `+name` or `-name` modifier. */
 export function isToolModifier(entry: unknown): boolean {
@@ -810,55 +808,22 @@ export class SettingsManager {
 		this.save();
 	}
 
-	private getCompactionTokenSetting(
-		field: keyof CompactionModelOverride,
-		model?: Pick<Model<string>, "provider" | "id">,
-	): number {
-		const compaction = this.settings.compaction;
-		const ordinary = compaction?.[field];
-		if (ordinary !== undefined && (typeof ordinary !== "number" || !Number.isSafeInteger(ordinary) || ordinary < 0)) {
+	private getCompactionTokenSetting(field: keyof typeof DEFAULT_COMPACTION_TOKEN_SETTINGS): number {
+		const value = this.settings.compaction?.[field];
+		if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) {
 			throw new Error(
-				`Invalid compaction.${field} setting: ${String(ordinary)}. Expected a non-negative safe integer.`,
+				`Invalid compaction.${field} setting: ${String(value)}. Expected a non-negative safe integer.`,
 			);
 		}
-
-		const modelKey = model ? `${model.provider}/${model.id}` : undefined;
-		const entry = modelKey !== undefined ? compaction?.modelOverrides?.[modelKey] : undefined;
-		if (entry !== undefined && !isMergeableObject(entry)) {
-			throw new Error(
-				`Invalid compaction.modelOverrides["${modelKey}"] setting: ${String(entry)}. Expected an object.`,
-			);
-		}
-		const override = entry?.[field];
-		if (override !== undefined && (typeof override !== "number" || !Number.isSafeInteger(override) || override < 0)) {
-			throw new Error(
-				`Invalid compaction.modelOverrides["${modelKey}"].${field} setting: ${String(override)}. Expected a non-negative safe integer.`,
-			);
-		}
-		return override ?? ordinary ?? DEFAULT_COMPACTION_TOKEN_SETTINGS[field];
+		return value ?? DEFAULT_COMPACTION_TOKEN_SETTINGS[field];
 	}
 
-	getCompactionReserveTokens(model?: Pick<Model<string>, "provider" | "id">): number {
-		return this.getCompactionTokenSetting("reserveTokens", model);
-	}
-
-	getCompactionKeepRecentTokens(model?: Pick<Model<string>, "provider" | "id">): number {
-		return this.getCompactionTokenSetting("keepRecentTokens", model);
-	}
-
-	/** Resolve each token setting through model override, ordinary setting, then built-in default. */
-	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): ResolvedCompactionSettings {
+	/** The cut policy's knobs. Compaction itself needs no model, so nothing here is per-model. */
+	getCompactionSettings(): ResolvedCompactionSettings {
 		return {
 			enabled: this.getCompactionEnabled(),
-			reserveTokens: this.getCompactionReserveTokens(model),
-			keepRecentTokens: this.getCompactionKeepRecentTokens(model),
-		};
-	}
-
-	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean } {
-		return {
-			reserveTokens: this.settings.branchSummary?.reserveTokens ?? SETTINGS_DEFAULTS.branchSummary.reserveTokens,
-			skipPrompt: this.settings.branchSummary?.skipPrompt ?? SETTINGS_DEFAULTS.branchSummary.skipPrompt,
+			reserveTokens: this.getCompactionTokenSetting("reserveTokens"),
+			keepRecentTokens: this.getCompactionTokenSetting("keepRecentTokens"),
 		};
 	}
 

@@ -26,14 +26,18 @@ export interface ResolvedCompactionSettings {
 export interface CompactionPreparation {
 	/** UUID of first entry to keep */
 	firstKeptEntryId: string;
-	/** Messages that will be summarized and discarded */
+	/** Messages the brief indexes; they leave the context after this pass */
 	messagesToSummarize: AgentMessage[];
-	/** Messages that will be turned into turn prefix summary (if splitting) */
+	/** Session entry id behind each message of `messagesToSummarize`, parallel to it */
+	summarizedEntryIds: string[];
+	/** Start of the turn the cut lands in: indexed too, but reported apart */
 	turnPrefixMessages: AgentMessage[];
-	/** Whether this is a split turn (cut point in middle of turn) */
+	/** Session entry id behind each message of `turnPrefixMessages`, parallel to it */
+	turnPrefixEntryIds: string[];
+	/** Whether the cut lands inside a turn instead of on its boundary */
 	isSplitTurn: boolean;
 	tokensBefore: number;
-	/** Summary from previous compaction, for iterative update */
+	/** Summary from the previous compaction, merged into the next brief */
 	previousSummary?: string;
 	/** File operations extracted from messagesToSummarize */
 	fileOps: FileOperations;
@@ -47,7 +51,7 @@ export interface CompactionResult<T = unknown> {
 	firstKeptEntryId: string;
 	tokensBefore: number;
 	estimatedTokensAfter?: number;
-	/** Usage from the LLM call(s) that generated this summary, if available */
+	/** Usage from the LLM call that produced this summary, when an extension supplied one */
 	usage?: Usage;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;

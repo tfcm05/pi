@@ -5,6 +5,7 @@
 
 import { contentText, type AssistantMessage, type Usage } from "pi-ai";
 import {
+	buildEntryIndexById,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	estimateProjectedContextTokens,
@@ -122,35 +123,14 @@ export async function sessionNavigateTree(session: AgentSessionInspectHost, targ
 			}
 		}
 
-		// Run default summarizer if needed
+		// Run the default compiler if needed
 		let summaryText: string | undefined;
 		let summaryDetails: unknown;
 		let summaryUsage: Usage | undefined;
 		if (options.summarize && entriesToSummarize.length > 0 && !extensionSummary) {
-			const signal = abortController.signal;
-			const branchSummarySettings = session.settingsManager.getBranchSummarySettings();
-			const result = await generateBranchSummary(entriesToSummarize, {
-				...(await session._getSummarizationRequestAuth(session.model!, signal)),
-				signal,
-				customInstructions,
-				replaceInstructions,
-				reserveTokens: branchSummarySettings.reserveTokens,
-				streamFn: session.agent.streamFunction,
-				retry: session.settingsManager.getRetrySettings(),
-				callbacks: session._summarizationRetryCallbacks({ source: "branchSummary" }),
-			});
-			if (result.aborted) {
-				return { cancelled: true, aborted: true };
-			}
-			if (result.error) {
-				throw new Error(result.error);
-			}
+			const result = generateBranchSummary(entriesToSummarize, buildEntryIndexById(session.sessionManager.getEntries()));
 			summaryText = result.summary;
-			summaryUsage = result.usage;
-			summaryDetails = {
-				readFiles: result.readFiles || [],
-				modifiedFiles: result.modifiedFiles || [],
-			};
+			summaryDetails = { readFiles: result.readFiles, modifiedFiles: result.modifiedFiles };
 		} else if (extensionSummary) {
 			summaryText = extensionSummary.summary;
 			summaryDetails = extensionSummary.details;

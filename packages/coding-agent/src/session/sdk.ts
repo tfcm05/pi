@@ -64,7 +64,7 @@ export interface CreateAgentSessionOptions {
 	 * Optional default tool suppression mode when no explicit allowlist is provided.
 	 *
 	 * - "all": start with no tools enabled
-	 * - "builtin": disable the default built-in tools (read, bash, edit, write)
+	 * - "builtin": disable the default built-in tools (see DEFAULT_TOOL_NAMES)
 	 *   but keep extension/custom tools enabled
 	 */
 	noTools?: "all" | "builtin";

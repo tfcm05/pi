@@ -207,13 +207,9 @@ export {
 	type FileOperations,
 	findCutPoint,
 	findTurnStartIndex,
-	type GenerateBranchSummaryOptions,
 	generateBranchSummary,
-	generateSummary,
-	generateSummaryWithUsage,
 	getLastAssistantUsage,
 	prepareBranchEntries,
-	serializeConversation,
 	shouldCompact,
 } from "../session/compaction/index.ts";
 
@@ -437,7 +433,6 @@ export {
 
 export type {
 	CacheWarmingMode,
-	CompactionModelOverride,
 	CompactionSettings,
 	DefaultProjectTrust,
 	FullscreenExitOutput,

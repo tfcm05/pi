@@ -13,13 +13,14 @@ import {
 	type CompactionPreparation,
 	type CompactionResult,
 	calculateContextTokens,
+	compact,
 	estimateContextTokens,
 	estimateProjectedContextTokens,
 	pickCompactionFields,
 	prepareCompaction,
-	runDefaultSessionCompaction,
 	shouldCompact,
 } from "../compaction/index.ts";
+import { buildEntryIndexById } from "../compaction/global-indices.ts";
 import type { Agent } from "pi-agent-core";
 import type {
 	ExtensionRunner,
@@ -30,13 +31,11 @@ import type { SessionManager } from "../../persistence/session-manager.ts";
 import type { SettingsManager } from "../../settings/settings-manager.ts";
 import type { AgentSessionEvent } from "./types.ts";
 import type { AgentSessionRecoveryState, AgentSessionRunState } from "./state.ts";
-import type { RetryCallbacks } from "pi-ai";
 import {
 	type CompactionEntry,
 	type ContextEditEntry,
 	getLatestCompactionEntry,
 } from "../../persistence/session-manager.ts";
-import { formatNoModelSelectedMessage } from "../../models/auth/auth-guidance.ts";
 import { estimateMessagesTokens } from "./types.ts";
 
 export type SessionCompactionAccess = {
@@ -48,12 +47,6 @@ export type SessionCompactionAccess = {
 	getModel: () => Model<any> | undefined;
 	_extensionRunner: ExtensionRunner;
 	emit: (event: AgentSessionEvent) => void;
-	getSummarizationRequestAuth: (model: Model<any>, signal?: AbortSignal) => Promise<any>;
-	summarizationRetryCallbacks: (
-		ctx:
-			| { source: "branchSummary" }
-			| { source: "compaction"; reason: "manual" | "threshold" | "overflow" },
-	) => RetryCallbacks;
 	refreshFinalizedContext: () => void;
 	resolveIdleWaitIfIdle: () => void;
 	emitSessionCompactFailed: (event: Omit<SessionCompactFailedEvent, "type">) => Promise<void>;
@@ -62,23 +55,16 @@ export type SessionCompactionAccess = {
 	abort: () => Promise<unknown>;
 };
 
-export async function session_runDefaultCompaction(access: SessionCompactionAccess, preparation: CompactionPreparation,
-		model: Model<any>,
-		customInstructions: string | undefined,
-		signal: AbortSignal,
-		reason: "manual" | "threshold" | "overflow",): Promise<CompactionResult> {
-
-	// Resolve the request only when Pi summarizes itself: routing may call models or fail.
-	const request = await access.getSummarizationRequestAuth(model, signal);
-	return runDefaultSessionCompaction({
-		preparation,
-		request,
-		customInstructions,
-		signal,
-		streamFunction: access.agent.streamFunction,
-		retrySettings: access.settingsManager.getRetrySettings(),
-		retryCallbacks: access.summarizationRetryCallbacks({ source: "compaction", reason }),
-	});
+/**
+ * Build the default compaction entry: deterministic, model-free, offline.
+ * Every summarized message keeps the position of its entry in the session's entry
+ * array, so the references in the brief point at what the recall tool reads back.
+ */
+export function session_runDefaultCompaction(
+	access: SessionCompactionAccess,
+	preparation: CompactionPreparation,
+): CompactionResult {
+	return compact(preparation, buildEntryIndexById(access.sessionManager.getEntries()));
 }
 
 export function session_clearManualCompactionState(
@@ -96,12 +82,8 @@ export async function sessionCompact(access: SessionCompactionAccess, customInst
 	let cancelledByExtension = false;
 
 	try {
-		const model = access.getModel();
-		if (!model) {
-			throw new Error(formatNoModelSelectedMessage());
-		}
-
-		const settings = access.settingsManager.getCompactionSettings(model);
+		// Manual compaction needs no model: the brief is compiled, not generated.
+		const settings = access.settingsManager.getCompactionSettings();
 		const pathEntries = access.sessionManager.getBranch();
 
 		const preparation = prepareCompaction(pathEntries, settings);
@@ -147,14 +129,8 @@ export async function sessionCompact(access: SessionCompactionAccess, customInst
 		if (extensionCompaction) {
 			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(extensionCompaction));
 		} else {
-			// Shared default summary generator, also used by automatic compaction.
-			const result = await session_runDefaultCompaction(access,
-				preparation,
-				model,
-				customInstructions,
-				access._recovery.compactionAbortController.signal,
-				"manual",
-			);
+			// Shared default compiler, also used by automatic compaction.
+			const result = session_runDefaultCompaction(access, preparation);
 			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(result));
 		}
 
@@ -237,7 +213,7 @@ export function sessionAbortBranchSummary(recovery: AgentSessionRecoveryState): 
 
 export async function session_checkCompaction(access: SessionCompactionAccess, assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
 
-	const settings = access.settingsManager.getCompactionSettings(access.getModel());
+	const settings = access.settingsManager.getCompactionSettings();
 	if (!settings.enabled) return false;
 
 	// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
@@ -375,7 +351,7 @@ export async function session_checkCompaction(access: SessionCompactionAccess, a
 export async function session_runAutoCompaction(access: SessionCompactionAccess, reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
 
 	const model = access.getModel();
-	const settings = access.settingsManager.getCompactionSettings(model);
+	const settings = access.settingsManager.getCompactionSettings();
 	let abortController: AbortController | undefined;
 	let started = false;
 	let fromExtension = false;
@@ -432,14 +408,8 @@ export async function session_runAutoCompaction(access: SessionCompactionAccess,
 		if (extensionCompaction) {
 			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(extensionCompaction));
 		} else {
-			// Shared default summary generator, also used by manual compaction.
-			const compactResult = await session_runDefaultCompaction(access,
-				preparation,
-				model,
-				undefined,
-				abortController.signal,
-				reason,
-			);
+			// Shared default compiler, also used by manual compaction.
+			const compactResult = session_runDefaultCompaction(access, preparation);
 			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(compactResult));
 		}
 		abortController.signal.throwIfAborted();

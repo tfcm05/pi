@@ -1,3 +1,12 @@
+/**
+ * Loopback OAuth redirect handler for MCP server sign-ins: one server, several concurrent waiters,
+ * each matched against its own redirect path, handing the caller a bare `{ code, state, iss }`.
+ *
+ * pi-ai carries its own loopback handler (`ai/src/auth/oauth/callback-server.ts`) for the provider
+ * sign-in flows (one waiter, outcome rendered into the page). Merging the two would mean either this
+ * package depending on pi-ai (it depends on cross-spawn alone) or a new dependency-free package for
+ * ~150 lines of stable protocol plumbing — kept apart on purpose.
+ */
 import { createServer, type Server, type ServerResponse } from "node:http";
 
 export interface OAuthCallback {

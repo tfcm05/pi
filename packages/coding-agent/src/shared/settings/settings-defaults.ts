@@ -11,7 +11,6 @@ export const SETTINGS_DEFAULTS = {
 		keepRecentTokens: 20000,
 	},
 	branchSummary: {
-		reserveTokens: 16384,
 		skipPrompt: false,
 	},
 	retry: {

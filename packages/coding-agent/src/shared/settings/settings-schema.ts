@@ -10,29 +10,13 @@ function timeoutSetting(options?: TSchemaOptions) {
 	return Type.Union([Type.Number({ minimum: 0 }), Type.Literal("disabled")], options);
 }
 
-const CompactionModelOverrideSchema = Type.Object({
-	reserveTokens: Type.Optional(nonNegativeSafeInteger()),
-	keepRecentTokens: Type.Optional(nonNegativeSafeInteger()),
-});
-
 const CompactionSettingsSchema = Type.Object({
 	enabled: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.compaction.enabled })),
 	reserveTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.reserveTokens })),
 	keepRecentTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.keepRecentTokens })),
-	modelOverrides: Type.Optional(
-		Type.Record(Type.String(), CompactionModelOverrideSchema, {
-			description: 'Per-model overrides keyed by exact "provider/modelId" strings.',
-		}),
-	),
 });
 
 const BranchSummarySettingsSchema = Type.Object({
-	reserveTokens: Type.Optional(
-		Type.Number({
-			description: "Tokens reserved for the prompt and LLM response.",
-			default: SETTINGS_DEFAULTS.branchSummary.reserveTokens,
-		}),
-	),
 	skipPrompt: Type.Optional(
 		Type.Boolean({
 			description: 'When true, skips the "Summarize branch?" prompt and defaults to no summary.',
@@ -424,7 +408,6 @@ export const SettingsSchema = Type.Object(
 
 type SettingsInput = Static<typeof SettingsSchema>;
 
-export interface CompactionModelOverride extends Static<typeof CompactionModelOverrideSchema> {}
 export interface CompactionSettings extends Static<typeof CompactionSettingsSchema> {}
 export interface BranchSummarySettings extends Static<typeof BranchSummarySettingsSchema> {}
 export interface ProviderRetrySettings extends Static<typeof ProviderRetrySettingsSchema> {}

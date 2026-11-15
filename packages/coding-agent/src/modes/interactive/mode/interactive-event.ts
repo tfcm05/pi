@@ -426,36 +426,5 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 			break;
 		}
 
-		case "summarization_retry_scheduled": {
-			uiHelpers.showError(host, event.errorMessage);
-			showStatusIndicator(host, 
-				new RetryStatusIndicator(host.ui, event.attempt, event.maxAttempts, event.delayMs),
-			);
-			host.ui.requestRender();
-			break;
-		}
-
-		case "summarization_retry_attempt_start": {
-			clearStatusIndicator(host, "retry");
-			if (event.source === "branchSummary") {
-				showStatusIndicator(host, new BranchSummaryStatusIndicator(host.ui));
-			} else {
-				const colorFn = isEmbeddedStatus(host.editor)
-					? (text: string) =>
-							(host.editor.borderColor ?? theme.getThinkingBorderColor(host.session.thinkingLevel || "off"))(
-								text,
-							)
-					: undefined;
-				showStatusIndicator(host, new CompactionStatusIndicator(host.ui, event.reason, colorFn));
-			}
-			host.ui.requestRender();
-			break;
-		}
-
-		case "summarization_retry_finished": {
-			clearStatusIndicator(host, "retry");
-			host.ui.requestRender();
-			break;
-		}
 	}
 }

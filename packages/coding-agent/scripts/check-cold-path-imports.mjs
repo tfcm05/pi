@@ -45,7 +45,14 @@ const BUDGETS = new Map([
 	// resolution, which the skill, template, theme, extension and package scanners each carried their
 	// own copy of (a broken symlink became "continue" in five slightly different spellings). It is not
 	// in ignore-rules.ts because that module's job is gitignore parsing, not directory IO.
-	["rpc-entry.ts", 153],
+	// 153 → 168: session/compaction/brief/ holds the deterministic summary compiler. It replaces
+	// the model-call path (which pulled pi-ai's completion stack) with pure functions that have no
+	// side effects and no external dependencies; compaction is reachable from AgentSession, so the
+	// compiler is on this path by construction.
+	// 168 → 170: tools/recall.ts + tools/recall-entries.ts read back the entries that compiler's
+	// summary refers to, so they register with every session; without them a summary points at
+	// entries nothing can read.
+	["rpc-entry.ts", 170],
 ]);
 
 const files = collectSources(srcRoot);
