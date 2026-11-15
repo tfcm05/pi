@@ -1580,10 +1580,13 @@ export class AgentSession {
 	private _restoreToolsFromTranscript(modifiers: readonly string[] = []): void {
 		this._pendingToolNames.clear();
 		// All system messages on the branch, including those before a compaction. Compaction snapshots
-		// are derived from these, so replaying them gives the current loadout.
-		const systemMessages = this.sessionManager
-			.getBranch()
-			.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : []));
+		// are derived from these, so replaying them gives the current loadout. Cold stubs from the
+		// working-set index hold only `role`, so they are hydrated before their tool deltas are read.
+		const coldIds = this.sessionManager.getColdEntryIds();
+		const systemMessages = this.sessionManager.getBranch().flatMap((entry) => {
+			const hydrated = coldIds.has(entry.id) ? (this.sessionManager.getEntry(entry.id) ?? entry) : entry;
+			return hydrated.type === "message" && hydrated.message.role === "system" ? [hydrated.message] : [];
+		});
 		// No recorded loadout: keep the current tools.
 		if (systemMessages.length === 0) return;
 		// Tools the branch ever added or removed. Removed tools stay inactive.
