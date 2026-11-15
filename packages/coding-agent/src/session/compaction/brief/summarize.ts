@@ -6,8 +6,9 @@ import { buildSections } from "./build-sections.ts";
 import { EARLY_REQUESTS_KEPT, keepNewestUserMessages } from "./extract/user-messages.ts";
 import { formatSummary, capBrief, capItems, stripCapMarker, BRIEF_MAX_LINES, FILES_PER_CATEGORY, RECALL_NOTE, wrapLongLines } from "./format.ts";
 import { selectRankedBriefBlocks, type BriefRankingOptions } from "./rank.ts";
+import { COMMANDS_PER_NAME, COMMAND_SEPARATOR } from "./extract/commands.ts";
 
-export interface CompileInput {
+interface CompileInput {
   messages: Message[];
   previousSummary?: string;
   fileOps?: FileOps;
@@ -20,14 +21,17 @@ export interface CompileInput {
   sourceIndices?: Array<number | undefined>;
   /** Line budget for the compiled summary; defaults to BRIEF_MAX_LINES. */
   maxLines?: number;
+  /** Commands recorded in [Tracked Commands] (settings: compaction.trackCommands). */
+  trackCommands?: readonly string[];
 }
 
-export interface RankedCompileInput extends CompileInput {
+interface RankedCompileInput extends CompileInput {
   ranking?: BriefRankingOptions;
 }
 
 const EARLY = "Early Session Requests";
-const HEADER_NAMES = [EARLY, "Files And Changes", "Commits", "User Messages"];
+const TRACKED = "Tracked Commands";
+const HEADER_NAMES = [EARLY, "Files And Changes", "Commits", TRACKED, "User Messages"];
 
 const SEPARATOR = "\n\n---\n\n";
 
@@ -50,7 +54,7 @@ const splitSummary = (text: string): { head: string; brief: string } => {
 };
 
 /** Extract a named section from summary text */
-export const sectionOf = (text: string, header: string): string => {
+const sectionOf = (text: string, header: string): string => {
   const lines = splitSummary(text).head.split("\n");
   const start = lines.indexOf(`[${header}]`);
   if (start < 0) return "";
@@ -114,6 +118,10 @@ const mergeHeaderSection = (header: string, prev: string, fresh: string): string
 
   const prevLines = prev.split("\n").filter(isClean);
   const freshLines = fresh.split("\n").filter(isClean);
+
+  if (header === TRACKED) {
+    return mergeTrackedCommandLines(prev, fresh);
+  }
 
   if (header === "User Messages") {
     return `[${header}]\n${keepNewestUserMessages([...prevLines, ...freshLines]).join("\n")}`;
@@ -190,6 +198,28 @@ const mergeFileLines = (prev: string, fresh: string): string => {
   // Dedup: if already in Modified, drop from Created (file existed before)
   for (const p of merged.Modified) merged.Created.delete(p);
   return formatCategorizedLines("Files And Changes", merged, FILE_CATEGORIES, ", ", FILES_PER_CATEGORY);
+};
+
+/** Command names present in either text: the merge must not depend on the settings
+ *  that produced them, since a summary outlives the settings it was built with. */
+const trackedCommandNames = (prev: string, fresh: string): string[] => {
+	const names = new Set<string>();
+	for (const text of [prev, fresh]) {
+		for (const line of text.split("\n")) {
+			const match = line.match(/^- ([^:\n]+): /);
+			if (match) names.add(match[1]);
+		}
+	}
+	return [...names];
+};
+
+/** Tracked Commands: per command name, newest entries kept, re-used entries moved
+ *  to the tail (same shape as Files And Changes, split on COMMAND_SEPARATOR). */
+const mergeTrackedCommandLines = (prev: string, fresh: string): string => {
+	const names = trackedCommandNames(prev, fresh);
+	if (names.length === 0) return "";
+	const merged = mergeCategorizedLines(names, prev, fresh, COMMAND_SEPARATOR, true);
+	return formatCategorizedLines(TRACKED, merged, names, COMMAND_SEPARATOR, COMMANDS_PER_NAME);
 };
 
 const mergeBriefTranscript = (prev: string, fresh: string): string => {
@@ -269,7 +299,13 @@ const compileWithBriefBlocks = (input: CompileInput, options: CompileWithBriefBl
     ? stripRecallNote(input.previousSummary)
     : undefined;
   const hasEarlyRequests = prev !== undefined && pinnedEarlyRequests(prev).length > 0;
-  const data = buildSections({ blocks, briefBlocks, fileOps: input.fileOps, hasEarlyRequests });
+  const data = buildSections({
+    blocks,
+    briefBlocks,
+    fileOps: input.fileOps,
+    trackCommands: input.trackCommands,
+    hasEarlyRequests,
+  });
   const maxLines = input.maxLines ?? BRIEF_MAX_LINES;
   const fresh = formatSummary(data, { capBriefTranscript: options.capFreshBrief ?? true, maxLines });
   const merged = prev ? mergePrevious(prev, fresh, { preserveFreshBrief: options.preserveFreshBriefOnMerge, maxLines }) : fresh;

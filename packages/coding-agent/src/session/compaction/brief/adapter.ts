@@ -12,7 +12,7 @@ import type { AgentMessage } from "pi-agent-core";
 import type { Message } from "pi-ai";
 import { convertToLlm } from "../../../shared/schema/messages.ts";
 
-export interface BriefInput {
+interface BriefInput {
 	messages: Message[];
 	/** Session index per message, parallel to `messages`; undefined prints no ref. */
 	sourceIndices: Array<number | undefined>;

@@ -808,6 +808,24 @@ export class SettingsManager {
 		this.save();
 	}
 
+	private getCompactionThresholdPercent(): number | undefined {
+		const value = this.settings.compaction?.thresholdPercent;
+		if (value === undefined) return undefined;
+		if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100) {
+			throw new Error(`Invalid compaction.thresholdPercent setting: ${String(value)}. Expected a number from 0 to 100.`);
+		}
+		return value;
+	}
+
+	private getCompactionListSetting(field: "skipCustomTypes" | "trackCommands"): readonly string[] {
+		const value = this.settings.compaction?.[field];
+		if (value === undefined) return SETTINGS_DEFAULTS.compaction[field];
+		if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+			throw new Error(`Invalid compaction.${field} setting: expected an array of strings.`);
+		}
+		return value;
+	}
+
 	private getCompactionTokenSetting(field: keyof typeof DEFAULT_COMPACTION_TOKEN_SETTINGS): number {
 		const value = this.settings.compaction?.[field];
 		if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) {
@@ -824,6 +842,9 @@ export class SettingsManager {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionTokenSetting("reserveTokens"),
 			keepRecentTokens: this.getCompactionTokenSetting("keepRecentTokens"),
+			thresholdPercent: this.getCompactionThresholdPercent(),
+			skipCustomTypes: this.getCompactionListSetting("skipCustomTypes"),
+			trackCommands: this.getCompactionListSetting("trackCommands"),
 		};
 	}
 

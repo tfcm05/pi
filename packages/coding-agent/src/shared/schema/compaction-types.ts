@@ -18,6 +18,15 @@ export interface ResolvedCompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
 	keepRecentTokens: number;
+	/** Start compacting once usage passes this share of the model window, e.g. 90 for
+	 *  90%. Set, it replaces `reserveTokens` (the two would otherwise disagree on a
+	 *  window that changes size). */
+	thresholdPercent?: number;
+	/** `custom_message` customType values left out of the brief: per-turn boilerplate
+	 *  injected by other extensions, which would otherwise fill the transcript. */
+	skipCustomTypes: readonly string[];
+	/** Command names recorded in the brief's `[Tracked Commands]` section. */
+	trackCommands: readonly string[];
 }
 
 /**

@@ -52,7 +52,12 @@ const BUDGETS = new Map([
 	// 168 → 170: tools/recall.ts + tools/recall-entries.ts read back the entries that compiler's
 	// summary refers to, so they register with every session; without them a summary points at
 	// entries nothing can read.
-	["rpc-entry.ts", 170],
+	// 170 → 175: recall grew to the shape of pi-vcc's tool, one concern per module: recall-request.ts
+	// decides what a call means, recall-search.ts ranks and aggregates, recall-drill.ts reads a file
+	// back from an entry, recall-format.ts words the output, recall-run.ts pages and applies scope.
+	// 175 → 176: extract/commands.ts reads the bash invocations behind the brief's [Tracked Commands]
+	// section, the one vcc setting that had no implementation behind it.
+	["rpc-entry.ts", 176],
 ]);
 
 const files = collectSources(srcRoot);

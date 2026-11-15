@@ -1,41 +1,76 @@
 import { type Static, Type } from "typebox";
 import type { SessionEntry } from "../persistence/session-manager.ts";
-import { formatExpanded, formatRange, formatSearch, formatTouched } from "./recall-entries.ts";
+import { buildCorpus } from "./recall-entries.ts";
+import { normalizeToolParams, parseToolRequest } from "./recall-request.ts";
+import { runRecall, SEARCH_PAGE_SIZE, type RecallContext, type RecallPagingHints } from "./recall-run.ts";
 import type { ToolDefinition } from "./tool-protocol.ts";
 
 const recallSchema = Type.Object({
 	query: Type.Optional(
 		Type.String({
 			description:
-				"Search terms. Every term must appear in the entry; the entry with the most hits comes first. Plain text, not a regex.",
+				"What to recall, in plain words ('redis cache decision'). Words are ranked by relevance; a pattern also works. '#N:path' instead reads a file as an entry recorded it.",
 		}),
 	),
 	expand: Type.Optional(
 		Type.Array(Type.Number(), {
-			description: "Read these entries in full, by the #N a summary or a search hit printed.",
+			description: "Positions to return in full, from a summary reference or a recall result.",
 		}),
 	),
 	range: Type.Optional(
 		Type.Array(Type.Number(), {
-			description: "Read entries #from..#to in order (at most 20 per call).",
 			minItems: 2,
 			maxItems: 2,
+			description: "[from, to]: every entry in that span, in order, 20 per page.",
+		}),
+	),
+	page: Type.Optional(Type.Number({ description: "Page (from 1) of a query, range or touched result." })),
+	scope: Type.Optional(
+		Type.Union([Type.Literal("lineage"), Type.Literal("all")], {
+			description:
+				"Default 'lineage' reads the active conversation path. 'all' also reads branches an edit or a retry left behind.",
 		}),
 	),
 	mode: Type.Optional(
-		Type.Literal("touched", {
-			description: "List the files this session read or edited, newest first, with the entry that touched each.",
+		Type.Union([Type.Literal("hybrid"), Type.Literal("touched")], {
+			description:
+				"hybrid (default) searches; touched lists the files this session named, each with its entry. A file written by a script or a shell redirect is not listed.",
 		}),
 	),
-	page: Type.Optional(Type.Number({ description: "Next page of a search, starting at 1." })),
 });
 
-export type RecallToolInput = Static<typeof recallSchema>;
-
 export interface RecallToolOptions {
-	/** Session entries in file order; the numbers a summary prints index into this array. */
+	/** Session entries in file order; a summary's references index into this array. */
 	getEntries: () => readonly SessionEntry[];
+	getCwd: () => string;
+	/** Entry ids on the active path, when the session can tell. */
+	getLineageIds?: () => readonly string[] | undefined;
+	/** Positions of the turn in progress, which the model already has in context. */
+	getCurrentTurnIndices?: () => readonly number[] | undefined;
 }
+
+const HINTS: RecallPagingHints = {
+	outOfRange: (totalPages, truncated) =>
+		truncated ? `Use a page from 1 to ${totalPages}.` : `Use a page from 1 to ${totalPages}, or narrow the query.`,
+	nextPage: (page, scope) => `\n\n--- Next page: page:${page}${scope === "all" ? " scope:'all'" : ""} ---`,
+	aroundHit: (index, scope) =>
+		`\n\n--- Around a hit: range:[${Math.max(0, index - 3)}, ${index + 3}]; in full: expand:[${index}]${scope === "all" ? " scope:'all'" : ""} ---`,
+};
+
+const contextOf = (options: RecallToolOptions, entries: readonly SessionEntry[]): RecallContext => {
+	const positionById = new Map(entries.map((entry, index) => [entry.id, index]));
+	const lineageIds = options.getLineageIds?.();
+	const lineage = lineageIds
+		? new Set(lineageIds.flatMap((id) => (positionById.has(id) ? [positionById.get(id) as number] : [])))
+		: undefined;
+	const turn = options.getCurrentTurnIndices?.();
+	return {
+		entries,
+		cwd: options.getCwd(),
+		...(lineage && { lineage }),
+		...(turn && turn.length > 0 && { currentTurn: new Set(turn) }),
+	};
+};
 
 /**
  * Reads back what a compaction summary refers to. Summary and tool count the same
@@ -46,29 +81,37 @@ export function createRecallToolDefinition(options: RecallToolOptions): ToolDefi
 		name: "recall",
 		label: "recall",
 		description: [
-			"Read back earlier parts of this session, including anything a compaction summary dropped.",
+			"Recall earlier parts of this session, including anything a compaction summary dropped.",
 			"Use it before saying the context is gone.",
 			"",
-			"Pick one action per call:",
-			"- query: plain-text terms; every term must match, most hits first.",
-			"- expand: [N, ...] whole entries by the #N a summary printed.",
-			"- range: [from, to] entries in order.",
-			"- mode: 'touched' files this session read or edited.",
+			"Pick one per call:",
+			`- query: word search, ${SEARCH_PAGE_SIZE} results per page; a pattern also works.`,
+			"- range: [from, to]: entries in order, 20 per page.",
+			"- expand: [N, ...]: whole entries.",
+			"- mode: 'touched': files this session named, with their entries.",
+			"- query '#N:path': a file as entry N recorded it ('#N:path:full' for all of it, '#N:path:30' to page).",
 			"",
-			"Add page: N to a query for more results. #N is a position in the session's entry list.",
+			"Add to any of them:",
+			"- page: next page of a query, a range or the touched list.",
+			"- scope: 'lineage' (default) reads the active conversation path; 'all' also",
+			"  reads branches an edit or a retry left behind.",
+			"",
+			"The numbers a summary prints and the numbers recall returns are positions in",
+			"one array, so a reference always resolves. Only this session is searchable,",
+			"and one result is capped at 50 KB.",
 		].join("\n"),
 		promptSnippet:
-			"Read back earlier parts of this session, including what a compaction summary only points at. Every (#N) in a summary is an entry: recall expand:[N].",
+			"Recall earlier parts of this session before saying the context is gone. " +
+			"One per call: query (search), range:[from, to], expand:[N], mode:'touched' (files), " +
+			"or query:'#N:path' (a file as entry N recorded it).",
 		parameters: recallSchema,
-		async execute(_toolCallId, input) {
+		// Repair argument mistakes before validation, so a recoverable slip never fails the call.
+		prepareArguments: (args: unknown) => normalizeToolParams(args) as Static<typeof recallSchema>,
+		async execute(_toolCallId, params) {
 			const entries = options.getEntries();
-			const text = (() => {
-				if (input.query !== undefined) return formatSearch(entries, input.query, input.page ?? 1).text;
-				if (input.expand && input.expand.length > 0) return formatExpanded(entries, input.expand).text;
-				if (input.range && input.range.length === 2) return formatRange(entries, input.range[0], input.range[1]).text;
-				if (input.mode === "touched") return formatTouched(entries).text;
-				return "Pick one: query, expand, range, or mode:'touched'.";
-			})();
+			// prepareArguments may have recorded what it had to remove; the request reads that back.
+			const request = parseToolRequest(params as Parameters<typeof parseToolRequest>[0]);
+			const text = runRecall(request, contextOf(options, entries), buildCorpus(entries), HINTS);
 			return { content: [{ type: "text", text }], details: undefined };
 		},
 	};

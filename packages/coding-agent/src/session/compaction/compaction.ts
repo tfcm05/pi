@@ -21,6 +21,7 @@ import type {
 	ResolvedCompactionSettings,
 } from "../../shared/schema/compaction-types.ts";
 import { convertToLlm } from "../../shared/schema/messages.ts";
+import { SETTINGS_DEFAULTS } from "../../shared/settings/settings-defaults.ts";
 import {
 	buildSessionProjection,
 	type CompactionEntry,
@@ -91,11 +92,8 @@ function getMessagesFromProjectedEntryForCompaction(entry: ProjectedSessionEntry
 	return entry.messages.filter((message) => message.role !== "system");
 }
 
-export const DEFAULT_COMPACTION_SETTINGS: ResolvedCompactionSettings = {
-	enabled: true,
-	reserveTokens: 16384,
-	keepRecentTokens: 20000,
-};
+/** For callers with no settings manager at hand; the values live in the settings schema. */
+export const DEFAULT_COMPACTION_SETTINGS: ResolvedCompactionSettings = { ...SETTINGS_DEFAULTS.compaction };
 
 // ============================================================================
 // Token calculation
@@ -199,9 +197,16 @@ export function estimateProjectedContextTokens(
 
 /**
  * Check if compaction should trigger based on context usage.
+ *
+ * `thresholdPercent` is the size-independent form: it follows the window when the
+ * window changes, where a fixed `reserveTokens` means a different share of a 200k
+ * and a 1M window. When both are set the percent wins, so a session cannot carry a
+ * threshold that means two things.
  */
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: ResolvedCompactionSettings): boolean {
 	if (!settings.enabled) return false;
+	const { thresholdPercent } = settings;
+	if (thresholdPercent !== undefined) return contextTokens > (contextWindow * thresholdPercent) / 100;
 	return contextTokens > contextWindow - settings.reserveTokens;
 }
 
@@ -239,44 +244,37 @@ function isTurnStartMessage(message: AgentMessage): boolean {
 	return false;
 }
 
-function isTurnStartEntry(entry: SessionEntry): boolean {
-	if (entry.type === "compaction") {
-		return false;
-	}
-	return sessionEntryToContextMessages(entry).some(isTurnStartMessage);
-}
-
 /**
- * Find valid cut points: indices of context-visible user-like or assistant messages.
- * Never cut at tool results (they must follow their tool call).
- * When we cut at an assistant message with tool calls, its tool results follow it
- * and will be kept.
+ * The cut point of `entries` between `startIndex` and `endIndex`, keeping about
+ * `keepRecentTokens` of the newest messages. Part of the package's public surface:
+ * the cut selection itself lives in `findProjectedCutIndex`, the one implementation
+ * the compaction path runs, so this reads that and reports it in the older shape.
  */
-function findValidCutPoints(entries: SessionEntry[], startIndex: number, endIndex: number): number[] {
-	const cutPoints: number[] = [];
-	for (let i = startIndex; i < endIndex; i++) {
-		const entry = entries[i];
-		if (entry.type === "compaction") {
-			continue;
-		}
-		if (sessionEntryToContextMessages(entry).some(isCutPointMessage)) {
-			cutPoints.push(i);
-		}
-	}
-	return cutPoints;
+export function findCutPoint(
+	entries: SessionEntry[],
+	startIndex: number,
+	endIndex: number,
+	keepRecentTokens: number,
+): CutPointResult {
+	const path = entries.slice(0, endIndex);
+	const pathById = new Map(path.map((entry) => [entry.id, entry]));
+	const projected = buildSessionProjection(path.at(-1)?.id ?? null, pathById).entries;
+	const firstKeptEntryIndex = findProjectedCutIndex(projected, startIndex, endIndex, keepRecentTokens);
+	const startsTurn = isProjectedTurnStart(projected[firstKeptEntryIndex]);
+	const turnStartIndex = startsTurn ? -1 : findProjectedTurnStartIndex(projected, firstKeptEntryIndex, startIndex);
+	return { firstKeptEntryIndex, turnStartIndex, isSplitTurn: !startsTurn && turnStartIndex !== -1 };
 }
 
 /**
- * Find the context-visible user-role message that starts the turn containing the given entry index.
- * Returns -1 if no turn start found before the index.
+ * Index of the message that starts the turn containing `entryIndex`, or -1.
+ * Public: reported alongside a cut point. Reads the projection, so a context edit
+ * cannot make an omitted message look like a turn boundary; the projection holds one
+ * entry per path entry, so positions are the caller's positions.
  */
 export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, startIndex: number): number {
-	for (let i = entryIndex; i >= startIndex; i--) {
-		if (isTurnStartEntry(entries[i])) {
-			return i;
-		}
-	}
-	return -1;
+	const path = entries.slice(0, entryIndex + 1);
+	const projected = buildSessionProjection(path.at(-1)?.id ?? null, new Map(path.map((entry) => [entry.id, entry]))).entries;
+	return findProjectedTurnStartIndex(projected, entryIndex, startIndex);
 }
 
 export interface CutPointResult {
@@ -286,79 +284,6 @@ export interface CutPointResult {
 	turnStartIndex: number;
 	/** Whether this cut splits a turn (cut point is not a user message) */
 	isSplitTurn: boolean;
-}
-
-/**
- * Find the cut point in session entries that keeps approximately `keepRecentTokens`.
- *
- * Algorithm: Walk backwards from newest, accumulating estimated message sizes.
- * Stop when we've accumulated >= keepRecentTokens. Cut at that point.
- *
- * Can cut at user OR assistant messages (never tool results). When cutting at an
- * assistant message with tool calls, its tool results come after and will be kept.
- *
- * Returns CutPointResult with:
- * - firstKeptEntryIndex: the entry index to start keeping from
- * - turnStartIndex: if cutting mid-turn, the user message that started that turn
- * - isSplitTurn: whether we're cutting in the middle of a turn
- *
- * Only considers entries between `startIndex` and `endIndex` (exclusive).
- */
-export function findCutPoint(
-	entries: SessionEntry[],
-	startIndex: number,
-	endIndex: number,
-	keepRecentTokens: number,
-): CutPointResult {
-	const cutPoints = findValidCutPoints(entries, startIndex, endIndex);
-
-	if (cutPoints.length === 0) {
-		return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
-	}
-
-	// Walk backwards from newest, accumulating estimated message sizes
-	let accumulatedTokens = 0;
-	let cutIndex = cutPoints[0]; // Default: keep from first message (not header)
-
-	for (let i = endIndex - 1; i >= startIndex; i--) {
-		const entry = entries[i];
-		const messageTokens = sessionEntryToContextMessages(entry).reduce(
-			(sum, message) => sum + estimateTokens(message),
-			0,
-		);
-		if (messageTokens === 0) continue;
-		accumulatedTokens += messageTokens;
-
-		// Check if we've exceeded the budget
-		if (accumulatedTokens >= keepRecentTokens) {
-			// Prefer the closest valid cut point at or after this entry. If trailing
-			// tool results exceed the budget by themselves, keep their preceding
-			// assistant tool call instead of falling back to the first message.
-			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
-			break;
-		}
-	}
-
-	// Scan backwards from cutIndex to include adjacent metadata entries that do not affect context.
-	while (cutIndex > startIndex) {
-		const prevEntry = entries[cutIndex - 1];
-		// Stop at compaction boundaries or context-visible entries.
-		if (prevEntry.type === "compaction" || sessionEntryToContextMessages(prevEntry).length > 0) {
-			break;
-		}
-		cutIndex--;
-	}
-
-	// Determine if this is a split turn
-	const cutEntry = entries[cutIndex];
-	const startsTurn = isTurnStartEntry(cutEntry);
-	const turnStartIndex = startsTurn ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
-
-	return {
-		firstKeptEntryIndex: cutIndex,
-		turnStartIndex,
-		isSplitTurn: !startsTurn && turnStartIndex !== -1,
-	};
 }
 
 // ============================================================================
@@ -395,6 +320,7 @@ export function compileCompactionSummary(
 		previousSummary: preparation.previousSummary,
 		fileOps: toBriefFileOps(preparation.fileOps),
 		sourceIndices,
+		trackCommands: preparation.settings.trackCommands,
 	});
 }
 
@@ -519,6 +445,10 @@ export function prepareCompaction(
 		const messages: AgentMessage[] = [];
 		const ids: string[] = [];
 		for (const entry of projectedEntries.slice(from, to)) {
+			// Boilerplate another extension injects every turn is left out of the brief.
+			// It is decided here, so cut selection and the token estimate keep counting it.
+			const source = entry.sourceEntry;
+			if (source.type === "custom_message" && settings.skipCustomTypes.includes(source.customType)) continue;
 			const entryMessages = getMessagesFromProjectedEntryForCompaction(entry);
 			messages.push(...entryMessages);
 			for (let i = 0; i < entryMessages.length; i++) ids.push(entry.sourceEntry.id);

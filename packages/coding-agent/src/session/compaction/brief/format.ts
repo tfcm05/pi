@@ -69,7 +69,7 @@ export const RECALL_NOTE =
   "Read any (#N) back with the recall tool; it also searches this session for prior work, decisions " +
   "and files. Do not redo work already completed.";
 
-export interface FormatSummaryOptions {
+interface FormatSummaryOptions {
   capBriefTranscript?: boolean;
   /** Line budget for the brief transcript; defaults to BRIEF_MAX_LINES. */
   maxLines?: number;
@@ -81,6 +81,7 @@ export const formatSummary = (data: SectionData, options: FormatSummaryOptions =
     section("Early Session Requests", data.earlyRequests),
     section("Files And Changes", data.filesAndChanges),
     section("Commits", data.commits),
+    section("Tracked Commands", data.trackedCommands),
     section("User Messages", data.userMessages),
   ].filter(Boolean);
 

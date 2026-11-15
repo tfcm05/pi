@@ -2,7 +2,7 @@ import { ModelThinkingLevelSchema } from "../schema/pi-ai-schemas.ts";
 import { type Static, type TSchemaOptions, Type } from "typebox";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 
-function nonNegativeSafeInteger(options: { default?: number } = {}) {
+function nonNegativeSafeInteger(options: TSchemaOptions & { default?: number } = {}) {
 	return Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, ...options });
 }
 
@@ -11,9 +11,47 @@ function timeoutSetting(options?: TSchemaOptions) {
 }
 
 const CompactionSettingsSchema = Type.Object({
-	enabled: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.compaction.enabled })),
-	reserveTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.reserveTokens })),
-	keepRecentTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.keepRecentTokens })),
+	enabled: Type.Optional(
+		Type.Boolean({
+			description: "Compact automatically once context usage passes the threshold.",
+			default: SETTINGS_DEFAULTS.compaction.enabled,
+		}),
+	),
+	reserveTokens: Type.Optional(
+		nonNegativeSafeInteger({
+			description:
+				"Headroom left below the model's context window. Compaction starts once usage passes window minus this.",
+			default: SETTINGS_DEFAULTS.compaction.reserveTokens,
+		}),
+	),
+	keepRecentTokens: Type.Optional(
+		nonNegativeSafeInteger({
+			description: "Tokens of the newest messages the cut keeps verbatim.",
+			default: SETTINGS_DEFAULTS.compaction.keepRecentTokens,
+		}),
+	),
+	thresholdPercent: Type.Optional(
+		Type.Number({
+			minimum: 0,
+			maximum: 100,
+			description:
+				"Start compacting once context usage passes this share of the model window, e.g. 90 for 90%. Replaces reserveTokens when set, so the threshold follows the window.",
+		}),
+	),
+	skipCustomTypes: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"custom_message customType values left out of the compaction brief: per-turn boilerplate injected by other extensions.",
+			default: [],
+		}),
+	),
+	trackCommands: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Command names whose invocations the brief lists in a [Tracked Commands] section, e.g. [\"ssh\", \"kubectl\"]. Matched at the start of a command.",
+			default: [],
+		}),
+	),
 });
 
 const BranchSummarySettingsSchema = Type.Object({

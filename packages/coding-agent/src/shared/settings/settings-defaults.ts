@@ -9,6 +9,8 @@ export const SETTINGS_DEFAULTS = {
 		enabled: true,
 		reserveTokens: 16384,
 		keepRecentTokens: 20000,
+		skipCustomTypes: [],
+		trackCommands: [],
 	},
 	branchSummary: {
 		skipPrompt: false,

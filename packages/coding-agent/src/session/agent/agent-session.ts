@@ -135,6 +135,7 @@ import {
 import { type BashOperations, createLocalBashOperations } from "../../tools/bash/bash.ts";
 import { createAllToolDefinitions } from "../../tools/index.ts";
 import { createRecallToolDefinition } from "../../tools/recall.ts";
+import { currentTurnPositions } from "../../tools/recall-run.ts";
 import { createToolDefinitionFromAgentTool } from "../../tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "../usage-totals.ts";
 import {
@@ -2247,7 +2248,15 @@ export class AgentSession {
 			...Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition] as const),
 			// Session-scoped: it reads back the entries a compaction summary refers to, so
 			// it needs the entry array rather than the cwd the file tools take.
-			["recall", createRecallToolDefinition({ getEntries: () => this.sessionManager.getEntries() }) as ToolDefinition] as const,
+			[
+				"recall",
+				createRecallToolDefinition({
+					getEntries: () => this.sessionManager.getEntries(),
+					getCwd: () => this.sessionManager.getCwd(),
+					getLineageIds: () => this.sessionManager.getBranch().map((entry) => entry.id),
+					getCurrentTurnIndices: () => currentTurnPositions(this.sessionManager),
+				}) as ToolDefinition,
+			] as const,
 		]);
 
 		const extensionsResult = this._resourceLoader.getExtensions();

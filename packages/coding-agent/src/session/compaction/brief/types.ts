@@ -1,7 +1,5 @@
 import type { Message } from "pi-ai";
 
-export type CompactionReason = "manual" | "threshold" | "overflow";
-
 export interface FileOps {
   readFiles?: string[];
   modifiedFiles?: string[];
