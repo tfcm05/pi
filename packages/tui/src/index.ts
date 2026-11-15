@@ -80,6 +80,15 @@ export {
 export type { EditorComponent } from "./input/editor-component.ts";
 // Fuzzy matching
 export { type FuzzyMatch, fuzzyFilter, fuzzyMatch } from "./input/fuzzy.ts";
+export {
+	centeredVisibleRange,
+	clampIndex,
+	type ListEdge,
+	type MoveOptions,
+	pageIndex,
+	stepIndex,
+	wrapStep,
+} from "./input/list-navigation.ts";
 // Keybindings
 export {
 	getKeybindings,
@@ -192,14 +201,9 @@ export {
 } from "./tui.ts";
 export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";
-// Utilities
-export {
-	getOsc8LinkAtColumn,
-	replaceControlCharacters,
-	sliceByColumn,
-	stripTerminalSequences,
-	truncateToWidth,
-	visibleWidth,
-	wrapTextWithAnsi,
-} from "./utils.ts";
+// Text metrics, wrapping, truncation
+export { stripTerminalSequences } from "./text/ansi.ts";
+export { getOsc8LinkAtColumn, replaceControlCharacters, visibleWidth } from "./text/width.ts";
+export { wrapTextWithAnsi } from "./text/wrap.ts";
+export { sliceByColumn, truncateToWidth } from "./text/truncate.ts";
 export type { WheelScrollLines } from "./input/wheel-scroll.ts";

@@ -35,7 +35,17 @@ const BUDGETS = new Map([
 	// directly — so one shared module replaces four copies and costs one path slot.
 	// 149 → 150: shared/pi-ai-schemas.ts retypes pi-schema JSON as TypeBox schemas. settings-schema.ts
 	// and model-config.ts were already on this path; Static needs the wrapper in this package.
-	["rpc-entry.ts", 150],
+	// 150 → 151: utils/storage/ignore-rules.ts holds the .gitignore parsing that the package scanner
+	// and the skill scanner each carried a byte-identical copy of. It is a new module rather than a
+	// member of paths.ts because it imports the `ignore` package; the two walkers are already here.
+	// 151 → 152: tui/components/input/text-layout.ts holds the editor's grapheme segmentation and word
+	// wrapping, split out of the 2500-line editor.ts. The editor is already on this path, so the split
+	// costs one more module here.
+	// 152 → 153: utils/storage/dir.ts holds `readDirEntries` — one level of readdir plus symlink
+	// resolution, which the skill, template, theme, extension and package scanners each carried their
+	// own copy of (a broken symlink became "continue" in five slightly different spellings). It is not
+	// in ignore-rules.ts because that module's job is gitignore parsing, not directory IO.
+	["rpc-entry.ts", 153],
 ]);
 
 const files = collectSources(srcRoot);

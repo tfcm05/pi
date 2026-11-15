@@ -1,4 +1,13 @@
-import { type Component, Container, getKeybindings, Spacer, Text, truncateToWidth } from "pi-tui";
+import {
+	centeredVisibleRange,
+	type Component,
+	Container,
+	getKeybindings,
+	Spacer,
+	Text,
+	truncateToWidth,
+	wrapStep,
+} from "pi-tui";
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 
@@ -39,11 +48,7 @@ class UserMessageList implements Component {
 		}
 
 		// Calculate visible range with scrolling
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.messages.length - this.maxVisible),
-		);
-		const endIndex = Math.min(startIndex + this.maxVisible, this.messages.length);
+		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.messages.length, this.maxVisible);
 
 		// Render visible messages (2 lines per message + blank line)
 		for (let i = startIndex; i < endIndex; i++) {
@@ -82,11 +87,11 @@ class UserMessageList implements Component {
 		const kb = getKeybindings();
 		// Up arrow - go to previous (older) message, wrap to bottom when at top
 		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = this.selectedIndex === 0 ? this.messages.length - 1 : this.selectedIndex - 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, this.messages.length, -1);
 		}
 		// Down arrow - go to next (newer) message, wrap to top when at bottom
 		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = this.selectedIndex === this.messages.length - 1 ? 0 : this.selectedIndex + 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, this.messages.length, 1);
 		}
 		// Enter - select message and branch
 		else if (kb.matches(keyData, "tui.select.confirm")) {

@@ -5,7 +5,9 @@ import { getRenderingContext, markComponentDirty } from "../../render/render-con
 import { getCapabilities, hyperlink, isImageLine } from "../../terminal/terminal-image.ts";
 import type { Component } from "../../tui.ts";
 import { BlockTokenCache } from "./markdown-block-cache.ts";
-import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi, wrapTextWithWidths } from "../../utils.ts";
+import { visibleWidth } from "../../text/width.ts";
+import { flattenLines, wrapTextWithAnsi, wrapTextWithWidths } from "../../text/wrap.ts";
+import { applyBackgroundToLine } from "../../text/truncate.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 

@@ -1,3 +1,5 @@
+import { sleep } from "../../utils/http/sleep.ts";
+
 const CANCEL_MESSAGE = "Login cancelled";
 const TIMEOUT_MESSAGE = "Device flow timed out";
 const SLOW_DOWN_TIMEOUT_MESSAGE =
@@ -23,24 +25,13 @@ export type OAuthDeviceCodePollOptions<T> = {
 	signal: AbortSignal;
 };
 
-export function abortableSleep(ms: number, signal: AbortSignal, cancelMessage: string): Promise<void> {
-	return new Promise((resolve, reject) => {
-		if (signal.aborted) {
-			reject(new Error(cancelMessage));
-			return;
-		}
-
-		const onAbort = () => {
-			clearTimeout(timeout);
-			reject(new Error(cancelMessage));
-		};
-		const timeout = setTimeout(() => {
-			signal.removeEventListener("abort", onAbort);
-			resolve();
-		}, ms);
-
-		signal.addEventListener("abort", onAbort, { once: true });
-	});
+/** Wait between polls; a cancel surfaces as the flow's own message instead of the raw abort reason. */
+async function sleepOrCancel(ms: number, signal: AbortSignal): Promise<void> {
+	try {
+		await sleep(ms, signal);
+	} catch {
+		throw new Error(CANCEL_MESSAGE);
+	}
 }
 
 export async function pollOAuthDeviceCodeFlow<T>(options: OAuthDeviceCodePollOptions<T>): Promise<T> {
@@ -57,7 +48,7 @@ export async function pollOAuthDeviceCodeFlow<T>(options: OAuthDeviceCodePollOpt
 	if (options.waitBeforeFirstPoll) {
 		const remainingMs = deadline - Date.now();
 		if (remainingMs > 0) {
-			await abortableSleep(Math.min(intervalMs, remainingMs), options.signal, CANCEL_MESSAGE);
+			await sleepOrCancel(Math.min(intervalMs, remainingMs), options.signal);
 		}
 	}
 
@@ -91,7 +82,7 @@ export async function pollOAuthDeviceCodeFlow<T>(options: OAuthDeviceCodePollOpt
 			break;
 		}
 
-		await abortableSleep(Math.min(intervalMs, remainingMs), options.signal, CANCEL_MESSAGE);
+		await sleepOrCancel(Math.min(intervalMs, remainingMs), options.signal);
 	}
 
 	throw new Error(slowDownResponses > 0 ? SLOW_DOWN_TIMEOUT_MESSAGE : TIMEOUT_MESSAGE);

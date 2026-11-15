@@ -29,7 +29,8 @@ export class SessionHeaderScanLimitError extends Error {
 	}
 }
 
-function parseSessionEntryLine(line: string): FileEntry | null {
+/** One JSONL session line, or undefined for a blank or malformed one. */
+export function parseSessionEntryLine(line: string): FileEntry | null {
 	if (!line.trim()) return null;
 	try {
 		return JSON.parse(line) as FileEntry;
@@ -37,6 +38,16 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 		// Skip malformed lines
 		return null;
 	}
+}
+
+/** Every parseable entry in a session file's contents, in file order. */
+export function parseSessionEntries(content: string): FileEntry[] {
+	const entries: FileEntry[] = [];
+	for (const line of content.split("\n")) {
+		const entry = parseSessionEntryLine(line);
+		if (entry) entries.push(entry);
+	}
+	return entries;
 }
 
 /** Byte range of one JSONL line in a session file (excludes trailing newline). */
@@ -539,7 +550,6 @@ function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | nu
 	for (const id of order) {
 		byId.set(id, stubById.get(id)!);
 	}
-	const sessionEntriesFrom = (): SessionEntry[] => order.map((id) => byId.get(id)!);
 	const leafId = order[order.length - 1]!;
 
 	// JSONL is authority for compaction firstKept / never-strip / selected working set.
@@ -576,14 +586,14 @@ function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | nu
 		return true;
 	};
 
-	let workingIds = new Set(buildContextEntries(sessionEntriesFrom(), leafId, byId).map((e) => e.id));
+	let workingIds = new Set(buildContextEntries(leafId, byId).map((e) => e.id));
 	if (!hydrateWorkingSet(workingIds)) return null;
 
 	// Recompute after disk repair of firstKept/parentId on hydrated rows, then fill gaps.
-	workingIds = new Set(buildContextEntries(sessionEntriesFrom(), leafId, byId).map((e) => e.id));
+	workingIds = new Set(buildContextEntries(leafId, byId).map((e) => e.id));
 	if (!hydrateWorkingSet(workingIds)) return null;
 
-	workingIds = new Set(buildContextEntries(sessionEntriesFrom(), leafId, byId).map((e) => e.id));
+	workingIds = new Set(buildContextEntries(leafId, byId).map((e) => e.id));
 	for (const id of workingIds) {
 		if (!fullyParsed.has(id)) return null;
 	}

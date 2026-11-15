@@ -5,13 +5,9 @@ import { cachedComponentLines, getRenderingContext, RenderContext, setRenderingC
 import { cropKittyImageLine, getKittyImageMetadata, isImageLine } from "../terminal/terminal-image.ts";
 import { type TranscriptIndex, transcriptIndexFor } from "./transcript-index.ts";
 import { type Component, Container, CURSOR_MARKER, compositeTuiLine, TranscriptContainer } from "../tui.ts";
-import {
-	extractAnsiCode,
-	getActiveBackgroundAnsi,
-	getGraphemeCellRange,
-	sliceByColumn,
-	visibleWidth,
-} from "../utils.ts";
+import { extractAnsiCode } from "../text/ansi.ts";
+import { getActiveBackgroundAnsi, getGraphemeCellRange, visibleWidth } from "../text/width.ts";
+import { sliceByColumn } from "../text/truncate.ts";
 
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 

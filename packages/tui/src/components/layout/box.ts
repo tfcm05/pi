@@ -5,7 +5,8 @@ import {
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 } from "../../tui.ts";
-import { flattenLines, visibleWidth } from "../../utils.ts";
+import { visibleWidth } from "../../text/width.ts";
+import { flattenLines } from "../../text/wrap.ts";
 
 /**
  * Box — Container with padding and optional background.

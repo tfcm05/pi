@@ -180,14 +180,21 @@
     "wrapTextWithAnsi"
   ],
   "fork": [
+    "ListEdge",
+    "MoveOptions",
     "TextOptions",
     "TextOverflow",
     "TranscriptContainer",
+    "centeredVisibleRange",
+    "clampIndex",
     "componentParent",
     "ensureLatexLoaded",
     "getRenderLatex",
     "linkComponentParent",
     "markAlwaysDirty",
-    "markComponentDirty"
+    "markComponentDirty",
+    "pageIndex",
+    "stepIndex",
+    "wrapStep"
   ]
 }

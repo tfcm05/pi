@@ -5,6 +5,7 @@
 import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import {
+	centeredVisibleRange,
 	type Component,
 	Container,
 	type Focusable,
@@ -12,12 +13,15 @@ import {
 	Input,
 	markComponentDirty,
 	matchesKey,
+	pageIndex,
 	Spacer,
+	stepIndex,
 	truncateToWidth,
 	visibleWidth,
 } from "pi-tui";
 import { CONFIG_DIR_NAME } from "../../../../utils/storage/config.ts";
 import type { PathMetadata, ResolvedPaths, ResolvedResource } from "../../../../packages/package-manager.ts";
+import { RESOURCE_TYPES, type ResourceType } from "../../../../packages/resource-discovery.ts";
 import type { PackageSource, SettingsManager } from "../../../../settings/settings-manager.ts";
 import { BUILTIN_PATH_PREFIX } from "../../../../shared/view/source-info.ts";
 import { canonicalizePath, isLocalPath, resolvePath } from "../../../../utils/storage/paths.ts";
@@ -25,13 +29,10 @@ import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyHint, rawKeyHint } from "../../../../ui-kit/keybinding-hints.ts";
 
-type ResourceType = "extensions" | "skills" | "prompts" | "themes";
 type ConfigWriteScope = "global" | "project";
 type SettingsScope = "user" | "project";
 type ProjectOverrideState = "inherit" | "load" | "unload";
 export type ScopedResolvedPaths = Record<ConfigWriteScope, ResolvedPaths>;
-
-const RESOURCE_TYPES = ["extensions", "skills", "prompts", "themes"] as const satisfies readonly ResourceType[];
 
 const RESOURCE_TYPE_LABELS: Record<ResourceType, string> = {
 	extensions: "Extensions",
@@ -317,16 +318,19 @@ class ResourceList implements Component, Focusable {
 		if (this.selectedIndex < 0) this.selectedIndex = 0;
 	}
 
-	private findNextItem(fromIndex: number, direction: 1 | -1): number {
-		let idx = fromIndex + direction;
-		while (idx >= 0 && idx < this.filteredItems.length) {
-			if (this.filteredItems[idx].type === "item") {
-				return idx;
-			}
-			idx += direction;
-		}
-		return fromIndex; // Stay at current if no item found
+	/** Group and subgroup headers are not selectable: the cursor skips them. */
+	private moveSelection(direction: 1 | -1): number {
+		return stepIndex(this.selectedIndex, this.filteredItems.length, direction, {
+			edge: "clamp",
+			isSelectable: this.isSelectable,
+		});
 	}
+
+	private pageSelection(direction: 1 | -1): number {
+		return pageIndex(this.selectedIndex, this.filteredItems.length, direction, this.maxVisible, this.isSelectable);
+	}
+
+	private readonly isSelectable = (index: number): boolean => this.filteredItems[index]?.type === "item";
 
 	private filterItems(query: string): void {
 		if (!query.trim()) {
@@ -417,11 +421,7 @@ class ResourceList implements Component, Focusable {
 		}
 
 		// Calculate visible range
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.filteredItems.length - this.maxVisible),
-		);
-		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredItems.length);
+		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredItems.length, this.maxVisible);
 
 		for (let i = startIndex; i < endIndex; i++) {
 			const entry = this.filteredItems[i];
@@ -470,36 +470,22 @@ class ResourceList implements Component, Focusable {
 		const kb = getKeybindings();
 
 		if (kb.matches(data, "tui.select.up")) {
-			this.selectedIndex = this.findNextItem(this.selectedIndex, -1);
+			this.selectedIndex = this.moveSelection(-1);
 			this.invalidate();
 			return;
 		}
 		if (kb.matches(data, "tui.select.down")) {
-			this.selectedIndex = this.findNextItem(this.selectedIndex, 1);
+			this.selectedIndex = this.moveSelection(1);
 			this.invalidate();
 			return;
 		}
 		if (kb.matches(data, "tui.select.pageUp")) {
-			// Jump up by maxVisible, then find nearest item
-			let target = Math.max(0, this.selectedIndex - this.maxVisible);
-			while (target < this.filteredItems.length && this.filteredItems[target].type !== "item") {
-				target++;
-			}
-			if (target < this.filteredItems.length) {
-				this.selectedIndex = target;
-			}
+			this.selectedIndex = this.pageSelection(-1);
 			this.invalidate();
 			return;
 		}
 		if (kb.matches(data, "tui.select.pageDown")) {
-			// Jump down by maxVisible, then find nearest item
-			let target = Math.min(this.filteredItems.length - 1, this.selectedIndex + this.maxVisible);
-			while (target >= 0 && this.filteredItems[target].type !== "item") {
-				target--;
-			}
-			if (target >= 0) {
-				this.selectedIndex = target;
-			}
+			this.selectedIndex = this.pageSelection(1);
 			this.invalidate();
 			return;
 		}

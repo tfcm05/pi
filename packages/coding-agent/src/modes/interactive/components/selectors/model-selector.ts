@@ -1,5 +1,6 @@
 import { type Model, modelsAreEqual } from "pi-ai";
 import {
+	centeredVisibleRange,
 	Container,
 	type Focusable,
 	fuzzyFilter,
@@ -8,6 +9,7 @@ import {
 	Spacer,
 	Text,
 	type TUI,
+	wrapStep,
 } from "pi-tui";
 import type { ModelRuntime } from "../../../../models/routing/model-runtime.ts";
 import { refreshModelCatalogs } from "../../view/model-catalog-refresh.ts";
@@ -306,11 +308,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.listContainer.clear();
 
 		const maxVisible = 10;
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filteredModels.length - maxVisible),
-		);
-		const endIndex = Math.min(startIndex + maxVisible, this.filteredModels.length);
+		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredModels.length, maxVisible);
 
 		// Show visible slice of filtered models
 		for (let i = startIndex; i < endIndex; i++) {
@@ -374,13 +372,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		// Up arrow - wrap to bottom when at top
 		if (kb.matches(keyData, "tui.select.up")) {
 			if (this.filteredModels.length === 0) return;
-			this.selectedIndex = this.selectedIndex === 0 ? this.filteredModels.length - 1 : this.selectedIndex - 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredModels.length, -1);
 			this.updateList();
 		}
 		// Down arrow - wrap to top when at bottom
 		else if (kb.matches(keyData, "tui.select.down")) {
 			if (this.filteredModels.length === 0) return;
-			this.selectedIndex = this.selectedIndex === this.filteredModels.length - 1 ? 0 : this.selectedIndex + 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredModels.length, 1);
 			this.updateList();
 		}
 		// Enter

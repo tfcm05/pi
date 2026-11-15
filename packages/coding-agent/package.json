@@ -26,7 +26,6 @@
 	},
 	"files": [
 		"dist",
-		"schemas",
 		"containerization.md"
 	],
 	"scripts": {

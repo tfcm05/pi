@@ -6,12 +6,10 @@
  * definition, so the tool's public shape is unchanged.
  */
 
-import { Text } from "pi-tui";
-import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
 import type { LsToolDetails } from "./tool-details.ts";
-import { getTextOutput, renderToolPath, str } from "./render-utils.ts";
+import { getTextOutput, moreLinesHint, renderToolText, truncationNote, renderToolPath, str } from "./render-utils.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 
 function formatLsCall(args: { path?: string; limit?: number } | undefined, theme: Theme, cwd: string): string {
@@ -40,9 +38,7 @@ function formatLsResult(
 		const displayLines = lines.slice(0, maxLines);
 		const remaining = lines.length - maxLines;
 		text += `\n${displayLines.map((line) => theme.fg("toolOutput", line)).join("\n")}`;
-		if (remaining > 0) {
-			text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
-		}
+		if (remaining > 0) text += `\n${moreLinesHint(remaining, theme)}`;
 	}
 
 	const entryLimit = result.details?.entryLimitReached;
@@ -51,20 +47,16 @@ function formatLsResult(
 		const warnings: string[] = [];
 		if (entryLimit) warnings.push(`${entryLimit} entries limit`);
 		if (truncation?.truncated) warnings.push(`${formatSize(truncation.maxBytes ?? DEFAULT_MAX_BYTES)} limit`);
-		text += `\n${theme.fg("warning", `[Truncated: ${warnings.join(", ")}]`)}`;
+		text += truncationNote(warnings, theme);
 	}
 	return text;
 }
 
 export const lsRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> = {
 	renderCall(args, theme, context) {
-		const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-		text.setText(formatLsCall(args as any, theme, context.cwd));
-		return text;
+		return renderToolText(context, formatLsCall(args as any, theme, context.cwd));
 	},
 	renderResult(result, options, theme, context) {
-		const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-		text.setText(formatLsResult(result as any, options, theme, context.showImages));
-		return text;
+		return renderToolText(context, formatLsResult(result as any, options, theme, context.showImages));
 	},
 };

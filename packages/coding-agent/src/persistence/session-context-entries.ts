@@ -8,48 +8,22 @@
 
 import type { SessionEntry } from "../shared/schema/session-entry.ts";
 
-function buildEntryIndex(entries: SessionEntry[], byId?: Map<string, SessionEntry>): Map<string, SessionEntry> {
-	if (byId) return byId;
-	const index = new Map<string, SessionEntry>();
-	for (const entry of entries) {
-		index.set(entry.id, entry);
-	}
-	return index;
-}
-
 /**
  * Walk parent links from the leaf to the root.
  *
- * `leafId === null` selects no leaf at all (empty path); an unknown leafId falls back to the
- * last entry. Corrupt idx / bad parentId can introduce cycles, so the walk is seen-guarded.
+ * `leafId === null` selects no leaf at all (empty path). Corrupt idx / bad parentId can introduce
+ * cycles, so the walk is seen-guarded.
  */
-function buildSessionPath(
-	entries: SessionEntry[],
-	leafId?: string | null,
-	byId?: Map<string, SessionEntry>,
-): SessionEntry[] {
-	const index = buildEntryIndex(entries, byId);
-	let leaf: SessionEntry | undefined;
-	if (leafId === null) {
-		return [];
-	}
-	if (leafId) {
-		leaf = index.get(leafId);
-	}
-	leaf ??= entries[entries.length - 1];
-	if (!leaf) {
-		return [];
-	}
-
+function walkSessionPath(leafId: string | null, byId: Map<string, SessionEntry>): SessionEntry[] {
+	if (leafId === null) return [];
 	const path: SessionEntry[] = [];
 	const seen = new Set<string>();
-	let current: SessionEntry | undefined = leaf;
+	let current = byId.get(leafId);
 	while (current) {
-		// Corrupt idx / bad parentId can introduce cycles; never hang the open path.
 		if (seen.has(current.id)) break;
 		seen.add(current.id);
 		path.push(current);
-		current = current.parentId ? index.get(current.parentId) : undefined;
+		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
 	path.reverse();
 	return path;
@@ -102,19 +76,11 @@ export function selectContextEntries(path: SessionEntry[]): SessionEntry[] {
  * by the kept entries starting at firstKeptEntryId and all entries after the
  * compaction entry. Older summarized entries are omitted.
  */
-export function buildContextEntries(
-	entries: SessionEntry[],
-	leafId?: string | null,
-	byId?: Map<string, SessionEntry>,
-): SessionEntry[] {
-	return selectContextEntries(buildSessionPath(entries, leafId, byId));
+export function buildContextEntries(leafId: string | null, byId: Map<string, SessionEntry>): SessionEntry[] {
+	return selectContextEntries(walkSessionPath(leafId, byId));
 }
 
 /** Resolve the raw leaf path without applying compaction selection. */
-export function resolveSessionPath(
-	entries: SessionEntry[],
-	leafId?: string | null,
-	byId?: Map<string, SessionEntry>,
-): SessionEntry[] {
-	return buildSessionPath(entries, leafId, byId);
+export function resolveSessionPath(leafId: string | null, byId: Map<string, SessionEntry>): SessionEntry[] {
+	return walkSessionPath(leafId, byId);
 }

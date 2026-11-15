@@ -5,7 +5,7 @@
  * Spec: https://www.superlogical.com/rex/docs/build/program-status
  */
 
-import { replaceControlCharacters } from "../utils.ts";
+import { replaceControlCharacters } from "../text/width.ts";
 
 export interface ProgramStatus {
 	/** `clear` removes the status instead of reporting one. */

@@ -11,7 +11,7 @@ import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { CodeHighlighter, getLanguageFromPath, highlightCode } from "../../ui-kit/theme/theme-highlight.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
-import { normalizeDisplayText, renderToolPath, replaceTabs, str } from "./render-utils.ts";
+import { moreLinesHint, normalizeDisplayText, renderToolPath, replaceTabs, str } from "./render-utils.ts";
 
 type WriteHighlightCache = {
 	rawPath: string | null;
@@ -127,9 +127,7 @@ function formatWriteCall(
 		const displayLines = lines.slice(0, maxLines);
 		const remaining = lines.length - maxLines;
 		text += `\n\n${displayLines.map((line) => (lang ? line : theme.fg("toolOutput", replaceTabs(line)))).join("\n")}`;
-		if (remaining > 0) {
-			text += `${theme.fg("muted", `\n... (${remaining} more lines, ${totalLines} total,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
-		}
+		if (remaining > 0) text += `\n${moreLinesHint(remaining, theme, totalLines)}`;
 	}
 
 	return text;

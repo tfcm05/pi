@@ -3,45 +3,34 @@
  * Does not import the controller.
  */
 
-import {
-	APP_NAME,
-	AssistantMessageComponent,
-	BashExecutionComponent,
-	BranchSummaryMessageComponent,
-	CACHE_TTL_MS,
-	CompactionSummaryMessageComponent,
-	CONFIG_DIR_NAME,
-	CustomEntryComponent,
-	CustomMessageComponent,
-	detectInstallChange,
-	formatCacheWarmingUsage,
-	formatTokens,
-	hasTrustRequiringProjectResources,
-	isRetryableAssistantError,
-	parseSkillBlock,
-	sessionEntryToContextMessages,
-	SkillInvocationMessageComponent,
-	Spacer,
-	theme,
-	ThemedText,
-	ToolExecutionComponent,
-	TuiAltScreen,
-	UserMessageComponent,
-	VERSION,
-	withBuiltInRenderers,
-} from "./interactive-deps.ts";
-import type {
-	AgentMessage,
-	AssistantMessage,
-	CacheMiss,
-	MarkdownTransformer,
-	Message,
-	Component,
-	SessionEntry,
-	ToolStatus,
-	TruncationResult,
-	UsageEntry,
-} from "./interactive-deps.ts";
+import type { AgentMessage } from "pi-agent-core";
+import { isRetryableAssistantError } from "pi-ai";
+import type { AssistantMessage, Message } from "pi-ai";
+import { Spacer, TuiAltScreen } from "pi-tui";
+import type { Component } from "pi-tui";
+import type { MarkdownTransformer } from "../../../core/extensions/index.ts";
+import { CACHE_TTL_MS } from "../../../models/observability/cache-stats.ts";
+import type { CacheMiss } from "../../../models/observability/cache-stats.ts";
+import { formatCacheWarmingUsage } from "../../../models/observability/cache-warmer.ts";
+import { sessionEntryToContextMessages } from "../../../persistence/session-manager.ts";
+import type { SessionEntry, UsageEntry } from "../../../persistence/session-manager.ts";
+import { parseSkillBlock } from "../../../session/agent/agent-session.ts";
+import { hasTrustRequiringProjectResources } from "../../../settings/trust-manager.ts";
+import { withBuiltInRenderers } from "../../../tools/renderers/index.ts";
+import type { TruncationResult } from "../../../tools/truncate.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
+import { APP_NAME, CONFIG_DIR_NAME, VERSION, detectInstallChange } from "../../../utils/storage/config.ts";
+import type { ToolStatus } from "../../../utils/tools-manager.ts";
+import { formatTokens } from "../components/chrome/footer.ts";
+import { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
+import { BashExecutionComponent } from "../components/messages/bash-execution.ts";
+import { SummaryMessageComponent } from "../components/messages/summary-message.ts";
+import { CustomEntryComponent } from "../components/messages/custom-entry.ts";
+import { CustomMessageComponent } from "../components/messages/custom-message.ts";
+import { SkillInvocationMessageComponent } from "../components/messages/skill-invocation-message.ts";
+import { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
+import { UserMessageComponent } from "../components/messages/user-message.ts";
+import { ThemedText } from "../components/render/themed-text.ts";
 import {
 	formatResumeCommand,
 	isCompactionCostNotice,
@@ -233,8 +222,12 @@ export function addMessageToChat(host: InteractiveRenderHost, message: AgentMess
 		}
 		case "compactionSummary": {
 			host.chatContainer.addChild(new Spacer(1));
-			const component = new CompactionSummaryMessageComponent(
-				message,
+			const component = new SummaryMessageComponent(
+				{
+					tag: "compaction",
+					headline: `Compacted from ${message.tokensBefore.toLocaleString()} tokens`,
+					summary: message.summary,
+				},
 				host.getMarkdownThemeWithSettings(),
 				host.outputPad,
 				getMarkdownTransformers(host),
@@ -245,8 +238,8 @@ export function addMessageToChat(host: InteractiveRenderHost, message: AgentMess
 		}
 		case "branchSummary": {
 			host.chatContainer.addChild(new Spacer(1));
-			const component = new BranchSummaryMessageComponent(
-				message,
+			const component = new SummaryMessageComponent(
+				{ tag: "branch", headline: "Branch Summary", summary: message.summary },
 				host.getMarkdownThemeWithSettings(),
 				host.outputPad,
 				getMarkdownTransformers(host),

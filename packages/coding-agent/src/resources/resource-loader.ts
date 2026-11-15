@@ -1,7 +1,8 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "pi-tui";
 import chalk from "chalk";
+import { readDirEntries } from "../utils/storage/dir.ts";
 import { CONFIG_DIR_NAME, LEGACY_PACKAGE_SCOPES } from "../utils/storage/config.ts";
 import type { Theme } from "../ui-kit/theme/theme.ts";
 import { themeRuntime } from "../ui-kit/theme/theme-runtime.ts";
@@ -1091,23 +1092,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 
 		try {
-			const entries = readdirSync(dir, { withFileTypes: true });
-			for (const entry of entries) {
-				let isFile = entry.isFile();
-				if (entry.isSymbolicLink()) {
-					try {
-						isFile = statSync(join(dir, entry.name)).isFile();
-					} catch {
-						continue;
-					}
-				}
-				if (!isFile) {
-					continue;
-				}
-				if (!entry.name.endsWith(".json")) {
-					continue;
-				}
-				this.loadThemeFromFile(join(dir, entry.name), themes, diagnostics, colorMode);
+			for (const entry of readDirEntries(dir)) {
+				if (!entry.isFile || !entry.name.endsWith(".json")) continue;
+				this.loadThemeFromFile(entry.path, themes, diagnostics, colorMode);
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "failed to read theme directory";

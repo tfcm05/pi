@@ -3,52 +3,36 @@
  * Does not import the controller.
  */
 
-import {
-	APP_NAME,
-	BranchSummaryStatusIndicator,
-	configureHttpDispatcher,
-	copyToClipboard,
-	CredentialSynchronizationError,
-	DEFAULT_THINKING_LEVEL,
-	defaultModelPerProvider,
-	ExtensionSelectorComponent,
-	findExactModelReferenceMatch,
-	formatHttpIdleTimeoutMs,
-	getAuthPath,
-	getAvailableThemes,
-	hasTrustRequiringProjectResources,
-	LoginDialogComponent,
-	MissingSessionCwdError,
-	ModelSelectorComponent,
-	OAuthSelectorComponent,
-	onThemeChange,
-	ProjectTrustStore,
-	refreshModelCatalogs,
-	resolveModelScopeFromModels,
-	ScopedModelsSelectorComponent,
-	SessionManager,
-	SessionSelectorComponent,
-	SettingsSelectorComponent,
-	Spacer,
-	SYSTEM_THEME_NAME,
-	theme,
-	THINKING_LEVEL_OPTIONS,
-	ThinkingSelectorComponent,
-	ToolExecutionComponent,
-	TreeSelectorComponent,
-	TrustSelectorComponent,
-	TuiAltScreen,
-	UserMessageSelectorComponent,
-} from "./interactive-deps.ts";
-import type {
-	AuthEvent,
-	AuthPrompt,
-	AuthSelectorProvider,
-	Component,
-	ExtensionCommandContext,
-	Model,
-	ThinkingLevel,
-} from "./interactive-deps.ts";
+import type { ThinkingLevel } from "pi-agent-core";
+import type { AuthEvent, AuthPrompt, Model } from "pi-ai";
+import { Spacer, TuiAltScreen } from "pi-tui";
+import type { Component } from "pi-tui";
+import type { ExtensionCommandContext } from "../../../core/extensions/index.ts";
+import { defaultModelPerProvider, findExactModelReferenceMatch, resolveModelScopeFromModels } from "../../../models/catalog/model-resolver.ts";
+import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../../models/observability/http-dispatcher.ts";
+import { CredentialSynchronizationError } from "../../../models/routing/model-runtime.ts";
+import { MissingSessionCwdError } from "../../../persistence/session-cwd.ts";
+import { SessionManager } from "../../../persistence/session-manager.ts";
+import { ProjectTrustStore, hasTrustRequiringProjectResources } from "../../../settings/trust-manager.ts";
+import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../../shared/settings/defaults.ts";
+import { SYSTEM_THEME_NAME, getAvailableThemes, onThemeChange, theme } from "../../../ui-kit/theme/theme.ts";
+import { copyToClipboard } from "../../../utils/image/clipboard.ts";
+import { APP_NAME, getAuthPath } from "../../../utils/storage/config.ts";
+import { LoginDialogComponent } from "../components/chrome/login-dialog.ts";
+import { BranchSummaryStatusIndicator } from "../components/chrome/status-indicator.ts";
+import { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
+import { UserMessageSelectorComponent } from "../components/messages/user-message-selector.ts";
+import { ExtensionSelectorComponent } from "../components/selectors/extension-selector.ts";
+import { ModelSelectorComponent } from "../components/selectors/model-selector.ts";
+import { OAuthSelectorComponent } from "../components/selectors/oauth-selector.ts";
+import type { AuthSelectorProvider } from "../components/selectors/oauth-selector.ts";
+import { ScopedModelsSelectorComponent } from "../components/selectors/scoped-models-selector.ts";
+import { SessionSelectorComponent } from "../components/selectors/session-selector.ts";
+import { SettingsSelectorComponent } from "../components/selectors/settings-selector.ts";
+import { ThinkingSelectorComponent } from "../components/selectors/thinking-selector.ts";
+import { TreeSelectorComponent } from "../components/selectors/tree-selector.ts";
+import { TrustSelectorComponent } from "../components/selectors/trust-selector.ts";
+import { refreshModelCatalogs } from "../view/model-catalog-refresh.ts";
 import {
 	ANTHROPIC_SUBSCRIPTION_AUTH_WARNING,
 	hasDefaultModelProvider,

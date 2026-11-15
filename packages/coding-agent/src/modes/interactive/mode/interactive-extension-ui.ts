@@ -3,40 +3,24 @@
  * Does not import the controller.
  */
 
+import { Container, Spacer, Text, markAlwaysDirty } from "pi-tui";
+import type { Component, OverlayHandle, OverlayOptions, TUI } from "pi-tui";
+import type { EditorFactory, ExtensionUIContext, ExtensionUIDialogOptions, ExtensionWidgetOptions, ProjectTrustContext } from "../../../core/extensions/index.ts";
 import {
-	Container,
-	ExtensionEditorComponent,
-	ExtensionInputComponent,
-	ExtensionSelectorComponent,
+	type MissingSessionCwdChoice,
+	MissingSessionCwdError,
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdOptions,
-	type MissingSessionCwdChoice,
-	getAvailableThemesWithPaths,
-	getEditorTheme,
-	getThemeByName,
-	KeybindingsManager,
-	keyText,
-	markAlwaysDirty,
-	MissingSessionCwdError,
-	Spacer,
-	Text,
-	theme,
-	Theme,
-	ThemedText,
-} from "./interactive-deps.ts";
-import type {
-	BlockedStatus,
-	Component,
-	EditorFactory,
-	ExtensionUIContext,
-	ExtensionUIDialogOptions,
-	ExtensionWidgetOptions,
-	OverlayHandle,
-	OverlayOptions,
-	ProjectTrustContext,
-	ReadonlyFooterDataProvider,
-	TUI,
-} from "./interactive-deps.ts";
+} from "../../../persistence/session-cwd.ts";
+import { KeybindingsManager } from "../../../settings/keybindings.ts";
+import type { ReadonlyFooterDataProvider } from "../../../shared/view/footer-data-provider.ts";
+import { keyText } from "../../../ui-kit/keybinding-hints.ts";
+import { Theme, getAvailableThemesWithPaths, getEditorTheme, getThemeByName, theme } from "../../../ui-kit/theme/theme.ts";
+import { ExtensionEditorComponent } from "../components/editors/extension-editor.ts";
+import { ExtensionInputComponent } from "../components/editors/extension-input.ts";
+import { ThemedText } from "../components/render/themed-text.ts";
+import { ExtensionSelectorComponent } from "../components/selectors/extension-selector.ts";
+import type { BlockedStatus } from "../program-status-reporter.ts";
 import {
 	isExpandable,
 } from "./interactive-shared.ts";

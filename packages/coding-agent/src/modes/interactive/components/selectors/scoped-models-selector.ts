@@ -1,5 +1,6 @@
 import type { Model } from "pi-ai";
 import {
+	centeredVisibleRange,
 	Container,
 	type Focusable,
 	fuzzyFilter,
@@ -9,6 +10,7 @@ import {
 	matchesKey,
 	Spacer,
 	Text,
+	wrapStep,
 } from "pi-tui";
 import { getModelSearchText } from "../../view/model-search.ts";
 import { theme } from "../../../../ui-kit/theme/theme.ts";
@@ -240,11 +242,7 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 			return;
 		}
 
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.filteredItems.length - this.maxVisible),
-		);
-		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredItems.length);
+		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredItems.length, this.maxVisible);
 		for (let i = startIndex; i < endIndex; i++) {
 			const item = this.filteredItems[i]!;
 			const isSelected = i === this.selectedIndex;
@@ -283,13 +281,13 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 		// Navigation
 		if (kb.matches(data, "tui.select.up")) {
 			if (this.filteredItems.length === 0) return;
-			this.selectedIndex = this.selectedIndex === 0 ? this.filteredItems.length - 1 : this.selectedIndex - 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, -1);
 			this.updateList();
 			return;
 		}
 		if (kb.matches(data, "tui.select.down")) {
 			if (this.filteredItems.length === 0) return;
-			this.selectedIndex = this.selectedIndex === this.filteredItems.length - 1 ? 0 : this.selectedIndex + 1;
+			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, 1);
 			this.updateList();
 			return;
 		}

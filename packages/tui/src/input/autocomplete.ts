@@ -3,7 +3,7 @@ import { readdirSync, statSync } from "fs";
 import { homedir } from "os";
 import { basename, dirname, join } from "path";
 import { fuzzyFilter } from "./fuzzy.ts";
-import { autocompleteBoundaryRegex, autocompleteSeparatorRegex } from "../utils.ts";
+import { autocompleteBoundaryRegex, autocompleteSeparatorRegex } from "../text/width.ts";
 
 const PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
 const tokenStartRegex = new RegExp(`${autocompleteBoundaryRegex.source}$`, "u");

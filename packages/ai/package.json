@@ -63,7 +63,6 @@
 	},
 	"dependencies": {
 		"@anthropic-ai/sdk": "0.129.0",
-		"pi-telemetry": "workspace:*",
 		"pi-schema": "workspace:*",
 		"http-proxy-agent": "9.1.0",
 		"https-proxy-agent": "9.1.0",

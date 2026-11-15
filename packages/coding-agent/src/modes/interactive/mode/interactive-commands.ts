@@ -3,43 +3,28 @@
  * Does not import the controller.
  */
 
-import {
-	ArminComponent,
-	BashExecutionComponent,
-	computeCacheWaste,
-	Container,
-	copyToClipboard,
-	createModeCommandActions,
-	DynamicBorder,
-	formatCacheWarmingStatus,
-	formatKeyText,
-	formatTokens,
-	fs,
-	getDebugLogPath,
-	getUsageCostBreakdown,
-	keyDisplayText,
-	Markdown,
-	matchesKey,
-	MissingSessionCwdError,
-	path,
-	SessionImportFileNotFoundError,
-	setRegisteredThemes,
-	Spacer,
-	theme,
-	ThemedText,
-	TuiAltScreen,
-	visibleWidth,
-} from "./interactive-deps.ts";
-import type {
-	AppKeybinding,
-	Component,
-	ExtensionContext,
-	ExtensionRunner,
-	Keybinding,
-	KeyId,
-	TruncationResult,
-	UserBashEventResult,
-} from "./interactive-deps.ts";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { Container, Markdown, Spacer, TuiAltScreen, matchesKey, visibleWidth } from "pi-tui";
+import type { Component, KeyId, Keybinding } from "pi-tui";
+import type { ExtensionContext, ExtensionRunner, UserBashEventResult } from "../../../core/extensions/index.ts";
+import { computeCacheWaste } from "../../../models/observability/cache-stats.ts";
+import { formatCacheWarmingStatus } from "../../../models/observability/cache-warmer.ts";
+import { MissingSessionCwdError } from "../../../persistence/session-cwd.ts";
+import { SessionImportFileNotFoundError } from "../../../session/agent/runtime.ts";
+import { getUsageCostBreakdown } from "../../../session/usage-totals.ts";
+import type { AppKeybinding } from "../../../settings/keybindings.ts";
+import type { TruncationResult } from "../../../tools/truncate.ts";
+import { formatKeyText, keyDisplayText } from "../../../ui-kit/keybinding-hints.ts";
+import { setRegisteredThemes, theme } from "../../../ui-kit/theme/theme.ts";
+import { copyToClipboard } from "../../../utils/image/clipboard.ts";
+import { getDebugLogPath } from "../../../utils/storage/config.ts";
+import { createModeCommandActions } from "../../mode-command-actions.ts";
+import { ArminComponent } from "../components/chrome/armin.ts";
+import { DynamicBorder } from "../components/chrome/dynamic-border.ts";
+import { formatTokens } from "../components/chrome/footer.ts";
+import { BashExecutionComponent } from "../components/messages/bash-execution.ts";
+import { ThemedText } from "../components/render/themed-text.ts";
 import {
 	isExpandable,
 } from "./interactive-shared.ts";

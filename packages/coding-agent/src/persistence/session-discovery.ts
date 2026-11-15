@@ -9,7 +9,7 @@ import { getAgentDir as getDefaultAgentDir } from "../utils/storage/config.ts";
 import { normalizePath, resolvePath } from "../utils/storage/paths.ts";
 import type { FileEntry, SessionHeader, SessionMessageEntry } from "../shared/schema/session-entry.ts";
 import { getDefaultSessionDirPath } from "./session-paths.ts";
-import { readSessionHeaderForDiscovery } from "./session-store.ts";
+import { parseSessionEntryLine, readSessionHeaderForDiscovery } from "./session-store.ts";
 
 export interface SessionInfo {
 	path: string;
@@ -62,15 +62,6 @@ export async function mapWithConcurrency<T, R>(
 	};
 	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
 	return results;
-}
-
-function parseSessionEntryLine(line: string): FileEntry | null {
-	if (!line.trim()) return null;
-	try {
-		return JSON.parse(line) as FileEntry;
-	} catch {
-		return null;
-	}
 }
 
 export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultAgentDir()): string {

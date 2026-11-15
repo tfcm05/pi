@@ -1,4 +1,3 @@
-import type { TelemetrySpan } from "pi-telemetry";
 import type { AnthropicOptions } from "./api/anthropic-messages.ts";
 import type { OpenAICompletionsOptions } from "./api/openai-completions.ts";
 import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
@@ -90,8 +89,6 @@ export interface ProviderResponse {
 /** Authentication, HTTP transport, and lifecycle callbacks shared by provider requests. */
 export interface ProviderRequestOptions<TModel = Model<Api>> {
 	signal?: AbortSignal;
-	/** Explicit parent span for telemetry produced by this logical request. */
-	telemetry?: TelemetrySpan;
 	apiKey?: string;
 	/**
 	 * Optional fetch implementation for provider HTTP requests.

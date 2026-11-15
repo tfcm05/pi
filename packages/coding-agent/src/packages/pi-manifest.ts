@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { stripBom } from "../utils/render/text.ts";
 
 export interface PiManifest {
@@ -41,4 +42,31 @@ export function readPiManifest(packageJsonPath: string): PiManifest | null {
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * Extension entry points a directory exposes: the manifest's `extensions` list when it resolves to
+ * existing files, otherwise a top-level index.ts / index.js. Null when the directory is not a package
+ * of extensions.
+ */
+export function resolveExtensionEntries(dir: string): string[] | null {
+	const packageJsonPath = join(dir, "package.json");
+	if (existsSync(packageJsonPath)) {
+		const manifest = readPiManifest(packageJsonPath);
+		if (manifest?.extensions?.length) {
+			const entries: string[] = [];
+			for (const extPath of manifest.extensions) {
+				const resolved = resolve(dir, extPath);
+				if (existsSync(resolved)) entries.push(resolved);
+			}
+			if (entries.length > 0) return entries;
+		}
+	}
+
+	const indexTs = join(dir, "index.ts");
+	if (existsSync(indexTs)) return [indexTs];
+	const indexJs = join(dir, "index.js");
+	if (existsSync(indexJs)) return [indexJs];
+
+	return null;
 }

@@ -1,25 +1,12 @@
 import OpenAI from "openai";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
 import { clampThinkingLevel } from "../models.ts";
-import type {
-	Api,
-	AssistantMessage,
-	CacheRetention,
-	Model,
-	OpenAIResponsesCompat,
-	ProviderEnv,
-	ProviderHeaders,
-	SimpleStreamOptions,
-	StreamFunction,
-	StreamOptions,
-	TranscriptContext,
-	Usage,
-} from "../types.ts";
+import type { Api, AssistantMessage, CacheRetention, Model, OpenAIResponsesCompat, ProviderHeaders, SimpleStreamOptions, StreamFunction, StreamOptions, TranscriptContext, Usage } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/http/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/wire/event-stream.ts";
 import { headersToRecord } from "../utils/http/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
-import { getProviderEnvValue } from "../utils/catalog/provider-env.ts";
+
 import { retryProviderRequest } from "../utils/http/provider-retry.ts";
 import { getDeclaredTools, resolveTranscript, resolveTranscriptTools } from "../utils/transcript.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
@@ -31,6 +18,8 @@ import {
 	processResponsesStream,
 } from "./openai-responses-shared.ts";
 import { buildBaseOptions, resolveSamplingParams } from "./simple-options.ts";
+import { hasHeader } from "../utils/http/headers.ts";
+import { resolveCacheRetention } from "../utils/cache-retention.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 // OpenAI Responses rejects max_output_tokens below 16.
@@ -54,14 +43,6 @@ function isChatGPTSignIn(model: Model<"openai-responses">, apiKey: string | unde
 	);
 }
 
-function hasHeader(headers: ProviderHeaders | undefined, name: string): boolean {
-	if (!headers) return false;
-	const expected = name.toLowerCase();
-	for (const [key, value] of Object.entries(headers)) {
-		if (key.toLowerCase() === expected && value !== null && value.trim().length > 0) return true;
-	}
-	return false;
-}
 
 function getClientApiKey(provider: string, apiKey: string | undefined, headers: ProviderHeaders | undefined): string {
 	if (apiKey) return apiKey;
@@ -71,20 +52,6 @@ function getClientApiKey(provider: string, apiKey: string | undefined, headers: 
 
 function detectSessionAffinityFormat(model: Pick<Model<"openai-responses">, "provider" | "baseUrl">) {
 	return model.provider === "openrouter" || model.baseUrl.includes("openrouter.ai") ? "openrouter" : "openai";
-}
-
-/**
- * Resolve cache retention preference.
- * Defaults to "short" and uses PI_CACHE_RETENTION for backward compatibility.
- */
-function resolveCacheRetention(cacheRetention?: CacheRetention, env?: ProviderEnv): CacheRetention {
-	if (cacheRetention) {
-		return cacheRetention;
-	}
-	if (getProviderEnvValue("PI_CACHE_RETENTION", env) === "long") {
-		return "long";
-	}
-	return "short";
 }
 
 function getCompat(model: Model<"openai-responses">): Required<OpenAIResponsesCompat> {

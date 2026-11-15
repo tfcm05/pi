@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { existsSync, readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve, sep } from "path";
+import { readDirEntries } from "../utils/storage/dir.ts";
 import { CONFIG_DIR_NAME } from "../utils/storage/config.ts";
 import { parseFrontmatter } from "../utils/storage/frontmatter.ts";
 import { resolvePath } from "../utils/storage/paths.ts";
@@ -186,25 +187,9 @@ function loadTemplatesFromDir(dir: string, getSourceInfo: (filePath: string) => 
 	}
 
 	try {
-		const entries = readdirSync(dir, { withFileTypes: true });
-
-		for (const entry of entries) {
-			const fullPath = join(dir, entry.name);
-
-			// For symlinks, check if they point to a file
-			let isFile = entry.isFile();
-			if (entry.isSymbolicLink()) {
-				try {
-					const stats = statSync(fullPath);
-					isFile = stats.isFile();
-				} catch {
-					// Broken symlink, skip it
-					continue;
-				}
-			}
-
-			if (isFile && entry.name.endsWith(".md")) {
-				const result = loadTemplateFromFile(fullPath, getSourceInfo(fullPath));
+		for (const entry of readDirEntries(dir)) {
+			if (entry.isFile && entry.name.endsWith(".md")) {
+				const result = loadTemplateFromFile(entry.path, getSourceInfo(entry.path));
 				if (result.template) {
 					templates.push(result.template);
 				}

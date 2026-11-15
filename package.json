@@ -5,7 +5,7 @@
 	"scripts": {
 		"clean": "pnpm -r --if-present run clean",
 		"build": "pnpm -r run build",
-		"build:offline": "pnpm --filter pi-telemetry run build && pnpm --filter pi-schema run build && pnpm --filter pi-ai run build:offline && pnpm -r --filter '!pi-ai' --filter '!pi-telemetry' --filter '!pi-schema' run build",
+		"build:offline": "pnpm --filter pi-schema run build && pnpm --filter pi-ai run build:offline && pnpm -r --filter '!pi-ai' --filter '!pi-schema' run build",
 		"build:native:linux": "pnpm --filter pi-tui run build:native:linux",
 		"check": "tsc -p tsconfig.test.json && pnpm --filter pi-coding-agent run check:architecture && pnpm --filter pi-coding-agent run check:cold-path && pnpm --filter pi-coding-agent run check:public-exports && pnpm --filter pi-tui run check:extension-api",
 		"test": "pnpm -r --if-present run test",

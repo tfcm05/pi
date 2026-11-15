@@ -1,6 +1,7 @@
 import * as os from "node:os";
 import { pathToFileURL } from "node:url";
-import { getCapabilities, getImageDimensions, hyperlink, imageFallback } from "pi-tui";
+import { getCapabilities, getImageDimensions, hyperlink, imageFallback, Text } from "pi-tui";
+import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { stripAnsi } from "../../utils/render/ansi.ts";
 import { resolvePath } from "../../utils/storage/paths.ts";
@@ -163,6 +164,28 @@ export function toolTimerText(context: ToolRenderContext<ToolTimerState>, isPart
 	if (state.startedAt === undefined) return undefined;
 	const endTime = state.endedAt ?? Date.now();
 	return `${isPartial ? "Elapsed" : "Took"} ${formatToolDuration(endTime - state.startedAt)}`;
+}
+
+/** Paint into the component a renderer is asked to reuse, minting one on the first render. */
+export function renderToolText(context: { lastComponent?: unknown }, text: string): Text {
+	const component = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+	component.setText(text);
+	return component;
+}
+
+/**
+ * The "(N more lines, <expand key>)" hint that follows a clipped preview. Callers that paste it onto a
+ * text block prepend the newline themselves; the ones feeding a component's hint slot keep it inline.
+ */
+export function moreLinesHint(hidden: number, theme: Theme, total?: number): string {
+	const tail = total === undefined ? `${hidden} more lines,` : `${hidden} more lines, ${total} total,`;
+	return `${theme.fg("muted", `... (${tail}`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
+}
+
+/** The "[Truncated: a, b]" note for a clipped result, on its own line; empty when nothing was clipped. */
+export function truncationNote(warnings: readonly string[], theme: Theme): string {
+	if (warnings.length === 0) return "";
+	return `\n${theme.fg("warning", `[Truncated: ${warnings.join(", ")}]`)}`;
 }
 
 export function invalidArgText(theme: Theme): string {

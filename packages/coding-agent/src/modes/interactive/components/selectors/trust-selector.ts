@@ -1,10 +1,10 @@
-import { Container, getKeybindings, Spacer, Text } from "pi-tui";
+import { Container, type SelectItem, SelectList, Spacer, Text } from "pi-tui";
 import {
 	getProjectTrustOptions,
 	type ProjectTrustOption,
 	type ProjectTrustStoreEntry,
 } from "../../../../settings/trust-manager.ts";
-import { theme } from "../../../../ui-kit/theme/theme.ts";
+import { getSelectListTheme, theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyHint, rawKeyHint } from "../../../../ui-kit/keybinding-hints.ts";
 
@@ -30,24 +30,20 @@ function formatDecision(trustPath: string | undefined, decision: ProjectTrustSto
 }
 
 export class TrustSelectorComponent extends Container {
-	private selectedIndex: number;
-	private readonly listContainer: Container;
-	private readonly trustOptions: ProjectTrustOption[];
-	private readonly savedDecision: ProjectTrustStoreEntry | null;
-	private readonly onSelectCallback: (selection: TrustSelection) => void;
-	private readonly onCancelCallback: () => void;
+	private readonly selectList: SelectList;
 
 	constructor(options: TrustSelectorOptions) {
 		super();
 
-		this.savedDecision = options.savedDecision;
-		this.trustOptions = getProjectTrustOptions(options.cwd);
-		this.selectedIndex = Math.max(
-			0,
-			this.trustOptions.findIndex((option) => this.isSavedOption(option)),
-		);
-		this.onSelectCallback = options.onSelect;
-		this.onCancelCallback = options.onCancel;
+		const trustOptions = getProjectTrustOptions(options.cwd);
+		const isSaved = (option: ProjectTrustOption): boolean =>
+			option.savedPath !== undefined &&
+			options.savedDecision?.decision === option.trusted &&
+			options.savedDecision.path === option.savedPath;
+		const items: SelectItem[] = trustOptions.map((option, index) => ({
+			value: String(index),
+			label: `${isSaved(option) ? "✓ " : "  "}${option.label}`,
+		}));
 
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
@@ -56,10 +52,7 @@ export class TrustSelectorComponent extends Container {
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
-				theme.fg(
-					"muted",
-					`Saved decision: ${formatDecision(this.trustOptions[0]?.savedPath, options.savedDecision)}`,
-				),
+				theme.fg("muted", `Saved decision: ${formatDecision(trustOptions[0]?.savedPath, options.savedDecision)}`),
 				1,
 				0,
 			),
@@ -69,8 +62,25 @@ export class TrustSelectorComponent extends Container {
 		);
 		this.addChild(new Spacer(1));
 
-		this.listContainer = new Container();
-		this.addChild(this.listContainer);
+		this.selectList = new SelectList(
+			items,
+			Math.max(1, items.length),
+			getSelectListTheme(),
+			{ minPrimaryColumnWidth: 24, maxPrimaryColumnWidth: 60 },
+		);
+		const savedIndex = trustOptions.findIndex((option) => isSaved(option));
+		if (savedIndex > 0) {
+			this.selectList.setSelectedIndex(savedIndex);
+		}
+		this.selectList.onSelect = (item) => {
+			const option = trustOptions[Number(item.value)];
+			if (option) {
+				options.onSelect({ trusted: option.trusted, updates: option.updates });
+			}
+		};
+		this.selectList.onCancel = () => options.onCancel();
+		this.addChild(this.selectList);
+
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
@@ -85,50 +95,10 @@ export class TrustSelectorComponent extends Container {
 		);
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
-
-		this.updateList();
-	}
-
-	private isSavedOption(option: ProjectTrustOption): boolean {
-		return (
-			option.savedPath !== undefined &&
-			this.savedDecision?.decision === option.trusted &&
-			this.savedDecision.path === option.savedPath
-		);
-	}
-
-	private updateList(): void {
-		this.listContainer.clear();
-		for (let i = 0; i < this.trustOptions.length; i++) {
-			const option = this.trustOptions[i];
-			if (!option) {
-				continue;
-			}
-
-			const isSelected = i === this.selectedIndex;
-			const isCurrent = this.isSavedOption(option);
-			const currentMarker = isCurrent ? theme.fg("accent", "✓ ") : "  ";
-			const prefix = isSelected ? theme.fg("accent", "→ ") : "  ";
-			const label = isSelected ? theme.fg("accent", option.label) : theme.fg("text", option.label);
-			this.listContainer.addChild(new Text(`${prefix}${currentMarker}${label}`, 1, 0));
-		}
 	}
 
 	handleInput(keyData: string): void {
-		const kb = getKeybindings();
-		if (kb.matches(keyData, "tui.select.up") || keyData === "k") {
-			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
-			this.updateList();
-		} else if (kb.matches(keyData, "tui.select.down") || keyData === "j") {
-			this.selectedIndex = Math.min(this.trustOptions.length - 1, this.selectedIndex + 1);
-			this.updateList();
-		} else if (kb.matches(keyData, "tui.select.confirm") || keyData === "\n") {
-			const selected = this.trustOptions[this.selectedIndex];
-			if (selected) {
-				this.onSelectCallback({ trusted: selected.trusted, updates: selected.updates });
-			}
-		} else if (kb.matches(keyData, "tui.select.cancel")) {
-			this.onCancelCallback();
-		}
+		// Terminals that send LF for the enter key: the list listens for CR.
+		this.selectList.handleInput(keyData === "\n" ? "\r" : keyData);
 	}
 }

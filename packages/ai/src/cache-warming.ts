@@ -2,7 +2,8 @@
 // whether a refresh pays for itself. Hosts own the scheduling; this module owns the numbers.
 import { calculateCost } from "./models.ts";
 import type { Api, Model, SimpleStreamOptions, Usage } from "./types.ts";
-import { getProviderEnvValue } from "./utils/catalog/provider-env.ts";
+
+import { resolveCacheRetention } from "./utils/cache-retention.ts";
 
 /** Whether a refresh is sent ("warm") or warming ends until the next real request ("stop"). */
 export type CacheWarmingAction = "warm" | "stop";
@@ -53,9 +54,7 @@ export function getCacheWarmingDelayMs(ttlMs: number): number | undefined {
  * request used. Undefined when the model has no lifetime for that tier or caching is off.
  */
 export function getPromptCacheTtlMs(model: Model<Api>, options: SimpleStreamOptions | undefined): number | undefined {
-	const retention =
-		options?.cacheRetention ??
-		(getProviderEnvValue("PI_CACHE_RETENTION", options?.env) === "long" ? "long" : "short");
+	const retention = resolveCacheRetention(options?.cacheRetention, options?.env);
 	if (retention === "none") return undefined;
 	const seconds = model.promptCache?.[retention];
 	return seconds === undefined ? undefined : seconds * 1000;

@@ -1,4 +1,10 @@
+import { exponentialDelayMs } from "./retry.ts";
+import { sleep } from "./sleep.ts";
+
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+/** Matches the pinned OpenAI/Anthropic SDK exponential backoff: 0.5s doubling, capped at 8s. */
+const PROVIDER_RETRY_BASE_DELAY_MS = 500;
+const PROVIDER_RETRY_MAX_EXPONENTIAL_MS = 8_000;
 
 interface ProviderRetryOptions {
 	maxRetries?: number;
@@ -64,7 +70,7 @@ function getRetryDelayMs(error: ProviderError, retryIndex: number, maxRetryDelay
 		if (Number.isFinite(delayMs)) return validateServerRetryDelayMs(delayMs, maxRetryDelayMs, error.message);
 	}
 
-	const exponentialDelay = Math.min(0.5 * 2 ** retryIndex, 8) * 1000;
+	const exponentialDelay = exponentialDelayMs(PROVIDER_RETRY_BASE_DELAY_MS, retryIndex, PROVIDER_RETRY_MAX_EXPONENTIAL_MS);
 	return exponentialDelay * (1 - Math.random() * 0.25);
 }
 
@@ -72,28 +78,6 @@ function createAbortError(): Error {
 	const error = new Error("Request aborted");
 	error.name = "AbortError";
 	return error;
-}
-
-function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-	return new Promise((resolve, reject) => {
-		if (signal?.aborted) {
-			reject(createAbortError());
-			return;
-		}
-
-		const onAbort = () => {
-			clearTimeout(timeout);
-			reject(createAbortError());
-		};
-		const timeout = setTimeout(
-			() => {
-				signal?.removeEventListener("abort", onAbort);
-				resolve();
-			},
-			Math.max(0, ms),
-		);
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
 }
 
 /**
@@ -122,7 +106,12 @@ export async function retryProviderRequest<T>(
 
 			const retryIndex = maxRetries - retriesRemaining;
 			retriesRemaining--;
-			await abortableSleep(getRetryDelayMs(error, retryIndex, options.maxRetryDelayMs), options.signal);
+			try {
+				await sleep(getRetryDelayMs(error, retryIndex, options.maxRetryDelayMs), options.signal);
+			} catch {
+				// The shared sleep only rejects on abort.
+				throw createAbortError();
+			}
 		}
 	}
 }

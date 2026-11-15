@@ -20,7 +20,6 @@ import type {
 	ProviderAuth,
 } from "./auth/types.ts";
 import { InMemoryModelsStore, type ModelsStore, type ModelsStoreEntry } from "./models-store.ts";
-import { observeModelRequest } from "./telemetry.ts";
 import type {
 	AnyModel,
 	Api,
@@ -69,9 +68,9 @@ import {
 	isModelType,
 } from "./utils/catalog/model-operations.ts";
 import { normalizeContext } from "./utils/transcript.ts";
+import { mergeHeaders } from "./utils/http/headers.ts";
 
 export { ModelsError, type ModelsErrorCode } from "./auth/resolve.ts";
-export { AI_TELEMETRY_SCHEMA } from "./telemetry.ts";
 export { getModelType, isModelType } from "./utils/catalog/model-operations.ts";
 
 export interface ModelsPublication {
@@ -380,22 +379,6 @@ export interface CreateModelsOptions {
 	authContext?: AuthContext;
 	/** Default identity of every request; a request's `identity` overrides it field by field. */
 	identity?: ClientIdentity;
-}
-
-function mergeHeaders(
-	base: ProviderHeaders | undefined,
-	override: ProviderHeaders | undefined,
-): ProviderHeaders | undefined {
-	if (!base && !override) return undefined;
-	const merged = { ...base };
-	for (const [name, value] of Object.entries(override ?? {})) {
-		const lowerName = name.toLowerCase();
-		for (const existingName of Object.keys(merged)) {
-			if (existingName.toLowerCase() === lowerName) delete merged[existingName];
-		}
-		merged[name] = value;
-	}
-	return merged;
 }
 
 class ModelsImpl implements MutableModels {
@@ -915,7 +898,6 @@ class ModelsImpl implements MutableModels {
 				);
 				return provider.stream(requestModel, transcript, requestOptions as ApiStreamOptions<TApi>);
 			},
-			observeModelRequest(model, options, false),
 			options?.signal,
 		);
 	}
@@ -937,7 +919,6 @@ class ModelsImpl implements MutableModels {
 				const { requestModel, requestOptions } = await this.applyAuth(model, options);
 				return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
 			},
-			observeModelRequest(model, options, false),
 			options?.signal,
 		);
 	}
@@ -965,7 +946,6 @@ class ModelsImpl implements MutableModels {
 				const { requestModel, requestOptions } = await this.applyAuth(model, options);
 				return provider.fetchDeferred(requestModel, handle, requestOptions as DeferredFetchOptions);
 			},
-			observeModelRequest(model, options, true),
 			options?.signal,
 		);
 	}
@@ -1121,7 +1101,6 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 				async () => {
 					throw new ModelsError("stream", `Provider ${input.id} has no API implementation for "${model.api}"`);
 				},
-				undefined,
 				signal,
 			);
 		}
@@ -1186,7 +1165,6 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 					}
 					return implementation.fetchDeferred(model, handle, options);
 				},
-				undefined,
 				options?.signal,
 			);
 	}

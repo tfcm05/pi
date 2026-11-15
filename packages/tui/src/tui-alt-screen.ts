@@ -52,16 +52,9 @@ import {
 	VIEWPORT_TUI,
 	type ViewportTUI,
 } from "./tui.ts";
-import {
-	extractAnsiCode,
-	getGraphemeCellRange,
-	getOsc8LinkAtColumn,
-	getWordSegmenter,
-	sliceByColumn,
-	stripTerminalSequences,
-	truncateToWidth,
-	visibleWidth,
-} from "./utils.ts";
+import { extractAnsiCode, stripTerminalSequences } from "./text/ansi.ts";
+import { getGraphemeCellRange, getOsc8LinkAtColumn, getWordSegmenter, visibleWidth } from "./text/width.ts";
+import { sliceByColumn, truncateToWidth } from "./text/truncate.ts";
 import { WheelScrollAccelerator, type WheelScrollLines } from "./input/wheel-scroll.ts";
 
 const ENTER_ALT_SCREEN = "\x1b[?1049h";

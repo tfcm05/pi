@@ -2,20 +2,14 @@
  * Working-status indicators, footer invalidation, and thinking/tool expansion.
  */
 
-import {
-	setCapabilityOverrides,
-	TuiAltScreen,
-	markComponentDirty,
-	configureHttpDispatcher,
-	ensurePngTranscoder as ensurePngTranscoderUtil,
-	AssistantMessageComponent,
-	WorkingStatusIndicator,
-	theme,
-} from "./interactive-deps.ts";
-import type {
-	WorkingIndicatorOptions,
-	StatusIndicator,
-} from "./interactive-deps.ts";
+import { TuiAltScreen, markComponentDirty, setCapabilityOverrides } from "pi-tui";
+import type { WorkingIndicatorOptions } from "../../../core/extensions/index.ts";
+import { configureHttpDispatcher } from "../../../models/observability/http-dispatcher.ts";
+import { ensurePngTranscoder as ensurePngTranscoderUtil } from "../../../utils/image/image-convert.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
+import { WorkingStatusIndicator } from "../components/chrome/status-indicator.ts";
+import type { StatusIndicator } from "../components/chrome/status-indicator.ts";
+import { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
 import {
 	isEmbeddedStatus,
 	isExpandable,

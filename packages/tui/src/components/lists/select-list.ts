@@ -2,7 +2,8 @@ import { getKeybindings } from "../../input/keybindings.ts";
 import { centeredVisibleRange, clampIndex, wrapStep } from "../../input/list-navigation.ts";
 import { markComponentDirty } from "../../render/render-context.ts";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "../../tui.ts";
-import { truncateToWidth, visibleWidth } from "../../utils.ts";
+import { visibleWidth } from "../../text/width.ts";
+import { truncateToWidth } from "../../text/truncate.ts";
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
 const PRIMARY_COLUMN_GAP = 2;
@@ -148,13 +149,13 @@ export class SelectList implements Component {
 
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
-		// Up arrow - wrap to bottom when at top
-		if (kb.matches(keyData, "tui.select.up")) {
+		// Up arrow - wrap to bottom when at top. `k`/`j` are the vim aliases every list had re-implemented.
+		if (kb.matches(keyData, "tui.select.up") || keyData === "k") {
 			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, -1);
 			this.notifySelectionChange();
 		}
 		// Down arrow - wrap to top when at bottom
-		else if (kb.matches(keyData, "tui.select.down")) {
+		else if (kb.matches(keyData, "tui.select.down") || keyData === "j") {
 			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, 1);
 			this.notifySelectionChange();
 		}

@@ -1,4 +1,3 @@
-import type { Models, MutableModels } from "../models.ts";
 import { PI_AI_VERSION } from "./version.ts";
 
 /**
@@ -140,54 +139,4 @@ export function getOpenCodeSessionHeaders(
  */
 export function getIdentityHeaders(target: ClientIdentityTarget, identity?: ClientIdentity): Record<string, string> {
 	return { "User-Agent": formatUserAgent(identity), ...getAttributionHeaders(target, identity) };
-}
-
-function isMutableModels(models: Models): models is MutableModels {
-	return "setProvider" in models && "deleteProvider" in models && "clearProviders" in models;
-}
-
-/**
- * `models` with `identity` as the default identity of its requests: a request's `identity` overrides it field by
- * field, and it overrides the identity `models` was created with. Everything else is delegated unchanged; a
- * `MutableModels` stays mutable.
- */
-export function withClientIdentity(models: MutableModels, identity: ClientIdentity): MutableModels;
-export function withClientIdentity(models: Models, identity: ClientIdentity): Models;
-export function withClientIdentity(models: Models, identity: ClientIdentity): Models {
-	const withIdentity = <T extends { identity?: ClientIdentity }>(options: T | undefined): T =>
-		({ ...options, identity: mergeClientIdentity(identity, options?.identity) }) as T;
-	const wrapped: Models = {
-		getProviders: () => models.getProviders(),
-		getProvider: (id) => models.getProvider(id),
-		getModels: (provider) => models.getModels(provider),
-		getModel: (provider, id) => models.getModel(provider, id),
-		getModelsOfType: (type, provider) => models.getModelsOfType(type, provider),
-		getModelOfType: (type, provider, id) => models.getModelOfType(type, provider, id),
-		getAllModels: (provider) => models.getAllModels(provider),
-		refresh: (options) => models.refresh(options),
-		checkAuth: (providerId, options) => models.checkAuth(providerId, options),
-		getAvailable: (providerId, options) => models.getAvailable(providerId, options),
-		getAvailableOfType: (type, providerId, options) => models.getAvailableOfType(type, providerId, options),
-		getAllAvailable: (providerId, options) => models.getAllAvailable(providerId, options),
-		getAuth: models.getAuth.bind(models),
-		login: (providerId, type, interaction, options) => models.login(providerId, type, interaction, options),
-		logout: (providerId, options) => models.logout(providerId, options),
-		stream: (model, context, options) => models.stream(model, context, withIdentity(options)),
-		complete: (model, context, options) => models.complete(model, context, withIdentity(options)),
-		streamSimple: (model, context, options) => models.streamSimple(model, context, withIdentity(options)),
-		completeSimple: (model, context, options) => models.completeSimple(model, context, withIdentity(options)),
-		streamDeferred: (model, handle, options) => models.streamDeferred(model, handle, withIdentity(options)),
-		fetchDeferred: (model, handle, options) => models.fetchDeferred(model, handle, withIdentity(options)),
-		cancelDeferred: (model, handle, options) => models.cancelDeferred(model, handle, withIdentity(options)),
-		generateImages: (model, context, options) => models.generateImages(model, context, withIdentity(options)),
-		classify: (model, context, options) => models.classify(model, context, withIdentity(options)),
-	};
-	if (!isMutableModels(models)) return wrapped;
-	const mutable: MutableModels = {
-		...wrapped,
-		setProvider: (provider) => models.setProvider(provider),
-		deleteProvider: (id) => models.deleteProvider(id),
-		clearProviders: () => models.clearProviders(),
-	};
-	return mutable;
 }

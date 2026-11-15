@@ -33,28 +33,18 @@ function hasResult(
 	return typeof (source as { result?: unknown }).result === "function";
 }
 
-/** Synchronous, read-only observation of the stream's existing forwarding path. */
-export interface LazyStreamObserver {
-	onEvent?(event: AssistantMessageEvent): void;
-	onResult?(result: AssistantMessage | undefined): void;
-}
-
 async function forwardStream(
 	target: AssistantMessageEventStream,
 	source: AsyncIterable<AssistantMessageEvent>,
-	observer: LazyStreamObserver | undefined,
-	observeResult: (result: AssistantMessage | undefined) => void,
 ): Promise<void> {
 	let result: AssistantMessage | undefined;
 	for await (const event of source) {
 		target.push(event);
-		observer?.onEvent?.(event);
 		if (event.type === "done") result = event.message;
 		else if (event.type === "error") result = event.error;
 	}
 	if (hasResult(source)) result = await source.result();
 	target.end(result);
-	observeResult(result);
 }
 
 /**
@@ -65,28 +55,18 @@ async function forwardStream(
 export function lazyStream(
 	model: Model<Api>,
 	setup: () => Promise<AsyncIterable<AssistantMessageEvent>>,
-	observer?: LazyStreamObserver,
 	signal?: AbortSignal,
 ): AssistantMessageEventStream {
 	const startedAt = Date.now();
 	const outer = new AssistantMessageEventStream();
-	let observedResult = false;
-	const observeResult = (result: AssistantMessage | undefined): void => {
-		if (observedResult) return;
-		observedResult = true;
-		observer?.onResult?.(result);
-	};
-
 	setup()
-		.then((inner) => forwardStream(outer, inner, observer, observeResult))
+		.then((inner) => forwardStream(outer, inner))
 		.catch((error) => {
 			const reason = signal?.aborted ? "aborted" : "error";
 			const message = createSetupErrorMessage(model, error, startedAt, reason);
 			const event: AssistantMessageEvent = { type: "error", reason, error: message };
 			outer.push(event);
-			observer?.onEvent?.(event);
 			outer.end(message);
-			observeResult(message);
 		});
 
 	return outer;
@@ -105,12 +85,11 @@ export interface LazyApiCapabilities {
 export function lazyApi(load: () => Promise<ProviderStreams>, capabilities?: LazyApiCapabilities): ProviderStreams {
 	const api: ProviderStreams = {
 		stream: (model, context, options) =>
-			lazyStream(model, async () => (await load()).stream(model, context, options), undefined, options?.signal),
+			lazyStream(model, async () => (await load()).stream(model, context, options), options?.signal),
 		streamSimple: (model, context, options) =>
 			lazyStream(
 				model,
 				async () => (await load()).streamSimple(model, context, options),
-				undefined,
 				options?.signal,
 			),
 	};
@@ -124,7 +103,6 @@ export function lazyApi(load: () => Promise<ProviderStreams>, capabilities?: Laz
 					if (!implementation.fetchDeferred) throw new Error("API does not support deferred responses");
 					return implementation.fetchDeferred(model, handle, options);
 				},
-				undefined,
 				options?.signal,
 			);
 	}

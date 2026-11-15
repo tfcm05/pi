@@ -3,16 +3,12 @@
  * Does not import the controller.
  */
 
-import {
-	APP_NAME,
-	chalk,
-	findExtensionStackMatches,
-	killTrackedDetachedChildren,
-	recordCrash as recordCrashToLog,
-	stopThemeWatcher,
-	theme,
-	ThemedText,
-} from "./interactive-deps.ts";
+import chalk from "chalk";
+import { findExtensionStackMatches, recordCrash as recordCrashToLog } from "../../../core/extensions/host/crash-log.ts";
+import { stopThemeWatcher, theme } from "../../../ui-kit/theme/theme.ts";
+import { killTrackedDetachedChildren } from "../../../utils/process/shell.ts";
+import { APP_NAME } from "../../../utils/storage/config.ts";
+import { ThemedText } from "../components/render/themed-text.ts";
 import {
 	formatCrashExtensionHint,
 	formatResumeCommand,

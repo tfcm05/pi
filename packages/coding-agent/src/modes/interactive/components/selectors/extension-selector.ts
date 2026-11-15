@@ -3,8 +3,8 @@
  * Displays a list of string options with keyboard navigation.
  */
 
-import { Container, type Focusable, getKeybindings, Spacer, Text, type TUI } from "pi-tui";
-import { theme } from "../../../../ui-kit/theme/theme.ts";
+import { Container, type Focusable, getKeybindings, type SelectItem, SelectList, Spacer, Text, type TUI } from "pi-tui";
+import { getSelectListTheme, theme } from "../../../../ui-kit/theme/theme.ts";
 import { CountdownTimer } from "../chrome/countdown-timer.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyHint, rawKeyHint } from "../../../../ui-kit/keybinding-hints.ts";
@@ -17,15 +17,12 @@ export interface ExtensionSelectorOptions {
 }
 
 export class ExtensionSelectorComponent extends Container implements Focusable {
-	private options: string[];
-	private selectedIndex = 0;
-	private listContainer: Container;
-	private onSelectCallback: (option: string) => void;
-	private onCancelCallback: () => void;
-	private titleText: Text;
-	private baseTitle: string;
-	private countdown: CountdownTimer | undefined;
-	private onToggleToolsExpanded: (() => void) | undefined;
+	private readonly selectList: SelectList;
+	private readonly onToggleToolsExpanded: (() => void) | undefined;
+	private readonly titleText: Text;
+	private readonly baseTitle: string;
+	private readonly countdown: CountdownTimer | undefined;
+	private readonly onCancelCallback: () => void;
 	private _focused = false;
 	get focused(): boolean {
 		return this._focused;
@@ -43,8 +40,6 @@ export class ExtensionSelectorComponent extends Container implements Focusable {
 	) {
 		super();
 
-		this.options = options;
-		this.onSelectCallback = onSelect;
 		this.onCancelCallback = onCancel;
 		this.onToggleToolsExpanded = opts?.onToggleToolsExpanded;
 		this.baseTitle = title;
@@ -69,8 +64,15 @@ export class ExtensionSelectorComponent extends Container implements Focusable {
 			);
 		}
 
-		this.listContainer = new Container();
-		this.addChild(this.listContainer);
+		const items: SelectItem[] = options.map((option, index) => ({ value: String(index), label: option }));
+		this.selectList = new SelectList(items, Math.max(1, items.length), getSelectListTheme());
+		this.selectList.onSelect = (item) => {
+			const selected = options[Number(item.value)];
+			if (selected !== undefined) onSelect(selected);
+		};
+		this.selectList.onCancel = () => this.onCancelCallback();
+		this.addChild(this.selectList);
+
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
@@ -85,40 +87,15 @@ export class ExtensionSelectorComponent extends Container implements Focusable {
 		);
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
-
-		this.updateList();
-	}
-
-	private updateList(): void {
-		this.listContainer.clear();
-		for (let i = 0; i < this.options.length; i++) {
-			const isSelected = i === this.selectedIndex;
-			const text = isSelected
-				? theme.fg("accent", "→ ") + theme.fg("accent", this.options[i])
-				: `  ${theme.fg("text", this.options[i])}`;
-			this.listContainer.addChild(new Text(text, 1, 0));
-		}
-		// Structural child churn dirties listContainer; also mark this shell so retained
-		// cache never depends solely on the post-handleInput focused invalidate.
-		this.invalidate();
 	}
 
 	handleInput(keyData: string): void {
-		const kb = getKeybindings();
-		if (kb.matches(keyData, "app.tools.expand")) {
+		if (getKeybindings().matches(keyData, "app.tools.expand")) {
 			this.onToggleToolsExpanded?.();
-		} else if (kb.matches(keyData, "tui.select.up") || keyData === "k") {
-			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
-			this.updateList();
-		} else if (kb.matches(keyData, "tui.select.down") || keyData === "j") {
-			this.selectedIndex = Math.min(this.options.length - 1, this.selectedIndex + 1);
-			this.updateList();
-		} else if (kb.matches(keyData, "tui.select.confirm") || keyData === "\n") {
-			const selected = this.options[this.selectedIndex];
-			if (selected) this.onSelectCallback(selected);
-		} else if (kb.matches(keyData, "tui.select.cancel")) {
-			this.onCancelCallback();
+			return;
 		}
+		// Terminals that send LF for the enter key: the list listens for CR.
+		this.selectList.handleInput(keyData === "\n" ? "\r" : keyData);
 	}
 
 	dispose(): void {

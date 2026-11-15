@@ -3,7 +3,9 @@ import { centeredVisibleRange, clampIndex, wrapStep } from "../../input/list-nav
 import { getKeybindings } from "../../input/keybindings.ts";
 import { markComponentDirty } from "../../render/render-context.ts";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "../../tui.ts";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../../utils.ts";
+import { visibleWidth } from "../../text/width.ts";
+import { wrapTextWithAnsi } from "../../text/wrap.ts";
+import { truncateToWidth } from "../../text/truncate.ts";
 import { Input } from "../input/input.ts";
 
 export interface SettingItem {

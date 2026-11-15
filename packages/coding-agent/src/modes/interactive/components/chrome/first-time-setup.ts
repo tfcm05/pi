@@ -1,13 +1,12 @@
-import { Container, getKeybindings, Spacer, Text } from "pi-tui";
+import { Container, SelectList, Spacer, Text } from "pi-tui";
 import { APP_NAME } from "../../../../utils/storage/config.ts";
 import { SYSTEM_THEME_NAME } from "../../../../ui-kit/theme/system-theme.ts";
-import { theme } from "../../../../ui-kit/theme/theme.ts";
+import { getSelectListTheme, theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, rawKeyHint } from "../../../../ui-kit/keybinding-hints.ts";
 
 export interface FirstTimeSetupResult {
 	theme: string;
-	shareAnalytics: boolean;
 }
 
 export interface FirstTimeSetupOptions {
@@ -22,34 +21,26 @@ const THEME_OPTIONS: Array<{ value: string; label: string }> = [
 	{ value: "light", label: "Light" },
 ];
 
-const ANALYTICS_OPTIONS: Array<{ value: boolean; label: string }> = [
-	{ value: true, label: "Share anonymous usage data" },
-	{ value: false, label: "Don't share" },
-];
-
 const SETUP_LOGO_LINES = ["██████", "██  ██", "████  ██", "██    ██"];
 
-/** First-time setup dialog: theme choice and analytics opt-in. */
+/** First-time setup dialog: theme choice. */
 export class FirstTimeSetupComponent extends Container {
-	private step: "theme" | "analytics" = "theme";
-	private themeIndex: number;
-	private analyticsIndex = 0;
+	private selectList: SelectList | undefined;
+	private themeIndex = 0;
 	private readonly options: FirstTimeSetupOptions;
 
 	constructor(options: FirstTimeSetupOptions) {
 		super();
 		this.options = options;
-		this.themeIndex = 0;
 		this.update();
 	}
 
-	/** Rebuild on theme changes, e.g. when the system theme receives the terminal's colors. */
+	/** Rebuild on theme changes: every line bakes its colors, so a preview needs fresh children. */
 	override invalidate(): void {
 		this.update();
 		super.invalidate();
 	}
 
-	// Rebuild the whole dialog on every change so theme previews recolor all text.
 	private update(): void {
 		this.clear();
 		this.addChild(new DynamicBorder());
@@ -60,39 +51,31 @@ export class FirstTimeSetupComponent extends Container {
 			new Text(theme.fg("accent", theme.bold(`Welcome to ${APP_NAME}, the minimal coding agent.`)), 1, 0),
 		);
 		this.addChild(new Spacer(1));
+		this.addChild(new Text(theme.fg("text", "Pick a theme."), 1, 0));
+		this.addChild(new Spacer(1));
 
-		if (this.step === "theme") {
-			this.addChild(new Text(theme.fg("text", "Pick a theme."), 1, 0));
-			this.addChild(new Spacer(1));
-			this.addOptionList(
-				THEME_OPTIONS.map((option) => option.label),
-				this.themeIndex,
-			);
-		} else {
-			this.addChild(new Text(theme.fg("text", "Opt-in to anonymous usage data sharing?"), 1, 0));
-			this.addChild(
-				new Text(
-					theme.fg(
-						"muted",
-						"Opting in stores a tracking identifier in settings.json and enables anonymous\nusage analytics. This helps us to better debug, reproduce, and resolve issues\nand bugs within Pi. You can observe what is shared using /privacy and make\nchanges anytime in settings.json.",
-					),
-					1,
-					0,
-				),
-			);
-			this.addChild(new Spacer(1));
-			this.addOptionList(
-				ANALYTICS_OPTIONS.map((option) => option.label),
-				this.analyticsIndex,
-			);
-		}
+		const list = new SelectList(
+			THEME_OPTIONS.map((option) => ({ value: option.value, label: option.label })),
+			THEME_OPTIONS.length,
+			getSelectListTheme(),
+			{ minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 48 },
+		);
+		list.setSelectedIndex(this.themeIndex);
+		list.onSelectionChange = (item) => {
+			this.themeIndex = THEME_OPTIONS.findIndex((option) => option.value === item.value);
+			this.options.onThemePreview(item.value);
+		};
+		list.onSelect = (item) => this.options.onSubmit({ theme: item.value });
+		list.onCancel = () => this.options.onCancel();
+		this.selectList = list;
+		this.addChild(list);
 
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
 				rawKeyHint("↑↓", "navigate") +
 					"  " +
-					keyHint("tui.select.confirm", this.step === "theme" ? "continue" : "finish") +
+					keyHint("tui.select.confirm", "finish") +
 					"  " +
 					keyHint("tui.select.cancel", "skip setup"),
 				1,
@@ -103,46 +86,8 @@ export class FirstTimeSetupComponent extends Container {
 		this.addChild(new DynamicBorder());
 	}
 
-	private addOptionList(labels: string[], selectedIndex: number): void {
-		for (let i = 0; i < labels.length; i++) {
-			const isSelected = i === selectedIndex;
-			const prefix = isSelected ? theme.fg("accent", "→ ") : "  ";
-			const label = isSelected ? theme.fg("accent", labels[i]) : theme.fg("text", labels[i]);
-			this.addChild(new Text(`${prefix}${label}`, 1, 0));
-		}
-	}
-
-	private moveSelection(delta: number): void {
-		if (this.step === "theme") {
-			const next = Math.max(0, Math.min(THEME_OPTIONS.length - 1, this.themeIndex + delta));
-			if (next !== this.themeIndex) {
-				this.themeIndex = next;
-				this.options.onThemePreview(THEME_OPTIONS[this.themeIndex].value);
-			}
-		} else {
-			this.analyticsIndex = Math.max(0, Math.min(ANALYTICS_OPTIONS.length - 1, this.analyticsIndex + delta));
-		}
-		this.update();
-	}
-
 	handleInput(keyData: string): void {
-		const kb = getKeybindings();
-		if (kb.matches(keyData, "tui.select.up") || keyData === "k") {
-			this.moveSelection(-1);
-		} else if (kb.matches(keyData, "tui.select.down") || keyData === "j") {
-			this.moveSelection(1);
-		} else if (kb.matches(keyData, "tui.select.confirm") || keyData === "\n") {
-			if (this.step === "theme") {
-				this.step = "analytics";
-				this.update();
-			} else {
-				this.options.onSubmit({
-					theme: THEME_OPTIONS[this.themeIndex].value,
-					shareAnalytics: ANALYTICS_OPTIONS[this.analyticsIndex].value,
-				});
-			}
-		} else if (kb.matches(keyData, "tui.select.cancel")) {
-			this.options.onCancel();
-		}
+		// Terminals that send LF for the enter key: the list listens for CR.
+		this.selectList?.handleInput(keyData === "\n" ? "\r" : keyData);
 	}
 }

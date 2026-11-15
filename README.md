@@ -12,7 +12,6 @@ Pi 1.5.0 的本地源码 fork。只保留 **CLI 循环 + 扩展 API**：从源�
 | `pi-tui` | 终端 UI |
 | `pi-mcp` | MCP 客户端 |
 | `pi-codemode` | 代码模式运行时 |
-| `pi-telemetry` | `pi-ai` 的可选 span 契约（默认 noop） |
 
 ## 已裁剪
 

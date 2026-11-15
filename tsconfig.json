@@ -5,9 +5,6 @@
 		"module": "NodeNext",
 		"moduleResolution": "NodeNext",
 		"paths": {
-			"pi-telemetry": ["./packages/telemetry/src/index.ts"],
-			"pi-telemetry/testing": ["./packages/telemetry/src/testing/index.ts"],
-			"pi-telemetry/render": ["./packages/telemetry/src/render.ts"],
 			"pi-codemode": ["./packages/codemode/src/index.ts"],
 			"pi-codemode/cloudflare": ["./packages/codemode/src/cloudflare.ts"],
 			"pi-codemode/declarations": ["./packages/codemode/src/declarations.ts"],

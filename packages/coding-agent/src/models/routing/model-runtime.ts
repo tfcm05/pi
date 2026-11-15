@@ -92,6 +92,7 @@ import {
 	type VirtualModelDefinition,
 	withVirtualModels,
 } from "./virtual-models.ts";
+import { mergeHeaders } from "pi-ai/utils/http/headers";
 
 interface RegisteredVirtualModel {
 	model: Model<Api>;
@@ -150,22 +151,6 @@ export class CredentialSynchronizationError extends Error {
 		this.operation = operation;
 		this.credential = credential;
 	}
-}
-
-function mergeHeaders(
-	base: ProviderHeaders | undefined,
-	override: ProviderHeaders | undefined,
-): ProviderHeaders | undefined {
-	if (!base && !override) return undefined;
-	const merged = { ...base };
-	for (const [name, value] of Object.entries(override ?? {})) {
-		const lowerName = name.toLowerCase();
-		for (const existingName of Object.keys(merged)) {
-			if (existingName.toLowerCase() === lowerName) delete merged[existingName];
-		}
-		merged[name] = value;
-	}
-	return merged;
 }
 
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
@@ -695,7 +680,6 @@ export class ModelRuntime implements Models {
 				);
 				return prepared.provider.stream(prepared.model, transcript, prepared.options as ApiStreamOptions<TApi>);
 			},
-			undefined,
 			options?.signal,
 		);
 	}
@@ -731,7 +715,6 @@ export class ModelRuntime implements Models {
 					const auth = route.model.provider === model.provider ? { apiKey, headers, env } : {};
 					return this.streamSimple(route.model, context, { ...rest, ...auth, maxTokens, reasoning });
 				},
-				undefined,
 				options?.signal,
 			);
 		}
@@ -742,7 +725,6 @@ export class ModelRuntime implements Models {
 				const prepared = await this.prepareRequest(model, options);
 				return prepared.provider.streamSimple(prepared.model, transcript, prepared.options as SimpleStreamOptions);
 			},
-			undefined,
 			options?.signal,
 		);
 	}
@@ -766,7 +748,6 @@ export class ModelRuntime implements Models {
 				}
 				return prepared.provider.fetchDeferred(prepared.model, handle, prepared.options as DeferredFetchOptions);
 			},
-			undefined,
 			options?.signal,
 		);
 	}

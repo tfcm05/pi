@@ -1,12 +1,15 @@
 import {
+	centeredVisibleRange,
 	type Component,
 	Container,
 	type Focusable,
 	getKeybindings,
 	Input,
 	type Keybinding,
-	Spacer,
+	pageIndex,
 	sliceByColumn,
+	Spacer,
+	stepIndex,
 	Text,
 	truncateToWidth,
 	visibleWidth,
@@ -676,14 +679,7 @@ class TreeList implements Component {
 			return lines;
 		}
 
-		const startIndex = Math.max(
-			0,
-			Math.min(
-				this.selectedIndex - Math.floor(this.maxVisibleLines / 2),
-				this.filteredNodes.length - this.maxVisibleLines,
-			),
-		);
-		const endIndex = Math.min(startIndex + this.maxVisibleLines, this.filteredNodes.length);
+		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredNodes.length, this.maxVisibleLines);
 
 		const renderedRows: HorizontalViewportRow[] = [];
 		for (let i = startIndex; i < endIndex; i++) {
@@ -997,9 +993,9 @@ class TreeList implements Component {
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
 		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = this.selectedIndex === 0 ? this.filteredNodes.length - 1 : this.selectedIndex - 1;
+			this.selectedIndex = stepIndex(this.selectedIndex, this.filteredNodes.length, -1);
 		} else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = this.selectedIndex === this.filteredNodes.length - 1 ? 0 : this.selectedIndex + 1;
+			this.selectedIndex = stepIndex(this.selectedIndex, this.filteredNodes.length, 1);
 		} else if (kb.matches(keyData, "app.tree.foldOrUp")) {
 			const currentId = this.filteredNodes[this.selectedIndex]?.node.entry.id;
 			if (currentId && this.isFoldable(currentId) && !this.foldedNodes.has(currentId)) {
@@ -1017,11 +1013,11 @@ class TreeList implements Component {
 				this.selectedIndex = this.findBranchSegmentStart("down");
 			}
 		} else if (kb.matches(keyData, "tui.editor.cursorLeft") || kb.matches(keyData, "tui.select.pageUp")) {
-			// Page up
-			this.selectedIndex = Math.max(0, this.selectedIndex - this.maxVisibleLines);
+			// Page up (clamps, unlike the one-row arrows)
+			this.selectedIndex = pageIndex(this.selectedIndex, this.filteredNodes.length, -1, this.maxVisibleLines);
 		} else if (kb.matches(keyData, "tui.editor.cursorRight") || kb.matches(keyData, "tui.select.pageDown")) {
 			// Page down
-			this.selectedIndex = Math.min(this.filteredNodes.length - 1, this.selectedIndex + this.maxVisibleLines);
+			this.selectedIndex = pageIndex(this.selectedIndex, this.filteredNodes.length, 1, this.maxVisibleLines);
 		} else if (kb.matches(keyData, "tui.select.confirm")) {
 			const selected = this.filteredNodes[this.selectedIndex];
 			if (selected && this.onSelect) {

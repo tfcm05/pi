@@ -1,4 +1,5 @@
 import type { AssistantMessage } from "../../types.ts";
+import { sleep } from "./sleep.ts";
 
 function buildProviderErrorPattern(patterns: readonly string[]): RegExp {
 	return new RegExp(patterns.join("|"), "i");
@@ -146,10 +147,22 @@ export interface RetryPolicy {
 
 export const DEFAULT_MAX_AGENT_RETRY_DELAY_MS = 60_000;
 
-export function retryDelayMs(policy: Pick<RetryPolicy, "baseDelayMs" | "maxAgentDelayMs">, attempt: number): number {
-	const delay = policy.baseDelayMs * 2 ** Math.max(0, attempt - 1);
+/**
+ * `baseDelayMs * 2 ^ exponent`, capped. The single backoff shape shared by agent-level retries and
+ * provider HTTP retries; only their base and cap differ.
+ */
+export function exponentialDelayMs(baseDelayMs: number, exponent: number, capMs: number): number {
+	const delay = baseDelayMs * 2 ** Math.max(0, exponent);
 	const safeDelay = Number.isSafeInteger(delay) ? delay : Number.MAX_SAFE_INTEGER;
-	return Math.min(safeDelay, policy.maxAgentDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS);
+	return Math.min(safeDelay, capMs);
+}
+
+export function retryDelayMs(policy: Pick<RetryPolicy, "baseDelayMs" | "maxAgentDelayMs">, attempt: number): number {
+	return exponentialDelayMs(
+		policy.baseDelayMs,
+		attempt - 1,
+		policy.maxAgentDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS,
+	);
 }
 
 /** Optional callbacks emitted by {@link retryAssistantCall} around each retry. */
@@ -165,30 +178,6 @@ export interface RetryCallbacks {
 	onRetryAttemptStart?: () => void | Promise<void>;
 	/** Emitted once when the loop ends: success if a later call completed normally. */
 	onRetryFinished?: (success: boolean, attempt: number, finalError?: string) => void | Promise<void>;
-}
-
-class RetrySleepAbortError extends Error {
-	constructor() {
-		super("Aborted");
-	}
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-	return new Promise((resolve, reject) => {
-		if (signal?.aborted) {
-			reject(new RetrySleepAbortError());
-			return;
-		}
-		const timeout = setTimeout(resolve, ms);
-		signal?.addEventListener(
-			"abort",
-			() => {
-				clearTimeout(timeout);
-				reject(new RetrySleepAbortError());
-			},
-			{ once: true },
-		);
-	});
 }
 
 /**
@@ -249,13 +238,11 @@ export async function retryAssistantCall(
 		// provider stream aborts, so callers do not need to care when cancellation happened.
 		try {
 			await sleep(delayMs, signal);
-		} catch (error) {
+		} catch {
+			// The shared sleep only rejects on abort.
 			await callbacks?.onRetryFinished?.(false, attempt, lastRetry.errorMessage);
-			if (error instanceof RetrySleepAbortError) {
-				const { errorMessage: _errorMessage, ...rest } = response;
-				return { ...rest, stopReason: "aborted" };
-			}
-			throw error;
+			const { errorMessage: _errorMessage, ...rest } = response;
+			return { ...rest, stopReason: "aborted" };
 		}
 		await callbacks?.onRetryAttemptStart?.();
 	}

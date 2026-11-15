@@ -16,7 +16,7 @@ import { createEventBus, type EventBus } from "../../../utils/event-bus.ts";
 import type { ExecOptions } from "../../../utils/process/exec.ts";
 import { execCommand } from "../../../utils/process/exec.ts";
 import { type McpServerConfig, McpServerRegistry, mcpNamespace, validateMcpServerConfig } from "../../../shared/view/mcp-servers.ts";
-import { readPiManifest } from "../../../packages/pi-manifest.ts";
+import { readPiManifest, resolveExtensionEntries } from "../../../packages/pi-manifest.ts";
 import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../../../shared/view/source-info.ts";
 import { time } from "../../../utils/process/timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../../../models/routing/virtual-models.ts";
@@ -781,38 +781,6 @@ function isExtensionFile(name: string): boolean {
  *
  * Returns resolved paths or null if no entry points found.
  */
-function resolveExtensionEntries(dir: string): string[] | null {
-	// Check for package.json with "pi" field first
-	const packageJsonPath = path.join(dir, "package.json");
-	if (fs.existsSync(packageJsonPath)) {
-		const manifest = readPiManifest(packageJsonPath);
-		if (manifest?.extensions?.length) {
-			const entries: string[] = [];
-			for (const extPath of manifest.extensions) {
-				const resolvedExtPath = path.resolve(dir, extPath);
-				if (fs.existsSync(resolvedExtPath)) {
-					entries.push(resolvedExtPath);
-				}
-			}
-			if (entries.length > 0) {
-				return entries;
-			}
-		}
-	}
-
-	// Check for index.ts or index.js
-	const indexTs = path.join(dir, "index.ts");
-	const indexJs = path.join(dir, "index.js");
-	if (fs.existsSync(indexTs)) {
-		return [indexTs];
-	}
-	if (fs.existsSync(indexJs)) {
-		return [indexJs];
-	}
-
-	return null;
-}
-
 /**
  * Discover extensions in a directory.
  *

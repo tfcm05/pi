@@ -1,4 +1,4 @@
-import { visibleWidth } from "../utils.ts";
+import { visibleWidth } from "../text/width.ts";
 
 const SYMBOLS: Readonly<Record<string, string>> = {
 	alpha: "α",

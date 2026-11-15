@@ -3,16 +3,12 @@
  * Does not import the controller.
  */
 
-import {
-	crypto,
-	editInExternalEditor,
-	extensionForImageMimeType,
-	fs,
-	os,
-	path,
-	readClipboardImage,
-	readClipboardText,
-} from "./interactive-deps.ts";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { extensionForImageMimeType, readClipboardImage, readClipboardText } from "../../../utils/image/clipboard.ts";
+import { editInExternalEditor } from "../external-editor.ts";
 import {
 	cycleThinkingLevel,
 	invalidateActiveFooter,

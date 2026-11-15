@@ -10,7 +10,6 @@ import {
 	type Credential,
 	type ImageApi,
 	isModelType,
-	lazyStream,
 	type Model,
 	type ModelAuth,
 	type OAuthAuth,
@@ -573,32 +572,29 @@ export function composeModelProvider(
 	if (!apiKey && !oauth) throw new Error(`Provider ${providerId}: no authentication method configured.`);
 
 	const supportsBaseApi = (model: Model<Api>) => base?.getModels().some((entry) => entry.api === model.api) ?? false;
+	// Picks the implementation and calls it. No stream wrapper here: the caller (ModelRuntime or
+	// Models) already runs this inside its own lazy setup, which is what turns a throw into an
+	// error event. Wrapping again only added a pass-through stream per request.
 	const streamWith = (
 		model: Model<Api>,
 		context: TranscriptContext,
 		options: StreamOptions | undefined,
 		simple: boolean,
-	): AssistantMessageEventStream =>
-		lazyStream(
-			model,
-			async () => {
-				if (extension?.streamSimple && model.api === extension.api) {
-					return extension.streamSimple(model, context, options as SimpleStreamOptions);
-				}
-				if (base && supportsBaseApi(model)) {
-					return simple
-						? base.streamSimple(model, context, options as SimpleStreamOptions)
-						: base.stream(model, context, options);
-				}
-				const api = getApiProvider(model.api);
-				if (!api) throw new Error(`No API provider registered for api: ${model.api}`);
-				return simple
-					? api.streamSimple(model, context, options as SimpleStreamOptions)
-					: api.stream(model, context, options);
-			},
-			undefined,
-			options?.signal,
-		);
+	): AssistantMessageEventStream => {
+		if (extension?.streamSimple && model.api === extension.api) {
+			return extension.streamSimple(model, context, options as SimpleStreamOptions);
+		}
+		if (base && supportsBaseApi(model)) {
+			return simple
+				? base.streamSimple(model, context, options as SimpleStreamOptions)
+				: base.stream(model, context, options);
+		}
+		const api = getApiProvider(model.api);
+		if (!api) throw new Error(`No API provider registered for api: ${model.api}`);
+		return simple
+			? api.streamSimple(model, context, options as SimpleStreamOptions)
+			: api.stream(model, context, options);
+	};
 
 	const provider: Provider = {
 		id: providerId,

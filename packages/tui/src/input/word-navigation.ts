@@ -1,4 +1,4 @@
-import { getWordSegmenter, isWhitespaceChar, PUNCTUATION_REGEX } from "../utils.ts";
+import { getWordSegmenter, isWhitespaceChar, PUNCTUATION_REGEX } from "../text/width.ts";
 
 const wordSegmenter = getWordSegmenter();
 

@@ -10,7 +10,7 @@ import {
 	extractKittyImageRows,
 } from "./terminal/kitty-image-lifecycle.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
-import { visibleWidth } from "./utils.ts";
+import { visibleWidth } from "./text/width.ts";
 
 const MAX_RENDER_WRITE_CHARS = 1024 * 1024;
 

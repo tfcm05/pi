@@ -3,13 +3,16 @@ import { existsSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import * as os from "node:os";
 import {
+	centeredVisibleRange,
 	type Component,
 	Container,
 	type Focusable,
 	getKeybindings,
 	Input,
 	markComponentDirty,
+	pageIndex,
 	Spacer,
+	stepIndex,
 	Text,
 	truncateToWidth,
 	visibleWidth,
@@ -465,11 +468,7 @@ class SessionList implements Component, Focusable {
 		}
 
 		// Calculate visible range with scrolling
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.filteredSessions.length - this.maxVisible),
-		);
-		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredSessions.length);
+		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredSessions.length, this.maxVisible);
 
 		// Render visible sessions (one line each with tree structure)
 		for (let i = startIndex; i < endIndex; i++) {
@@ -627,24 +626,24 @@ class SessionList implements Component, Focusable {
 		}
 
 		this.selectionTouched = true;
-		// Up arrow
+		// Up arrow / Page up: this list clamps at both ends instead of wrapping.
 		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
+			this.selectedIndex = stepIndex(this.selectedIndex, this.filteredSessions.length, -1, { edge: "clamp" });
 			this.invalidate();
 		}
 		// Down arrow
 		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + 1);
+			this.selectedIndex = stepIndex(this.selectedIndex, this.filteredSessions.length, 1, { edge: "clamp" });
 			this.invalidate();
 		}
 		// Page up - jump up by maxVisible items
 		else if (kb.matches(keyData, "tui.select.pageUp")) {
-			this.selectedIndex = Math.max(0, this.selectedIndex - this.maxVisible);
+			this.selectedIndex = pageIndex(this.selectedIndex, this.filteredSessions.length, -1, this.maxVisible);
 			this.invalidate();
 		}
 		// Page down - jump down by maxVisible items
 		else if (kb.matches(keyData, "tui.select.pageDown")) {
-			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + this.maxVisible);
+			this.selectedIndex = pageIndex(this.selectedIndex, this.filteredSessions.length, 1, this.maxVisible);
 			this.invalidate();
 		}
 		// Enter

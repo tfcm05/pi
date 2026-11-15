@@ -722,7 +722,8 @@ export function prepareCompaction(
 		return undefined;
 	}
 
-	const projection = buildSessionProjection(pathEntries);
+	const pathById = new Map(pathEntries.map((entry) => [entry.id, entry]));
+	const projection = buildSessionProjection(pathEntries.at(-1)?.id ?? null, pathById);
 	const projectedEntries = projection.entries;
 	const sourceEntries = projectedEntries.map((entry) => entry.sourceEntry);
 	// The newest compaction is projected first. Older compaction entries can still

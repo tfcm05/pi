@@ -22,7 +22,8 @@ import {
 } from "./render/terminal-colors.ts";
 import { getCapabilities, isImageLine, setCellDimensions } from "./terminal/terminal-image.ts";
 import { TranscriptIndex } from "./render/transcript-index.ts";
-import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+import { normalizeTerminalOutput, visibleWidth } from "./text/width.ts";
+import { extractSegments, sliceByColumn, sliceWithWidth } from "./text/truncate.ts";
 
 /**
  * Component interface - all components must implement this

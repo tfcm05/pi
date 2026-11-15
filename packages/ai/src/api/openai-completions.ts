@@ -12,29 +12,7 @@ import type {
 	ChatCompletionToolMessageParam,
 } from "openai/resources/chat/completions.js";
 import { calculateCost, clampThinkingLevel } from "../models.ts";
-import type {
-	AssistantMessage,
-	CacheRetention,
-	ChatTemplateKwargValue,
-	ImageContent,
-	JsonValue,
-	Message,
-	Model,
-	OpenAICompletionsCompat,
-	ProviderEnv,
-	ProviderHeaders,
-	SimpleStreamOptions,
-	StopReason,
-	StreamFunction,
-	StreamOptions,
-	TextContent,
-	ThinkingBudgets,
-	ThinkingContent,
-	ThinkingTokenBudgetField,
-	Tool,
-	ToolCall,
-	ToolResultMessage,
-} from "../types.ts";
+import type { AssistantMessage, CacheRetention, ChatTemplateKwargValue, ImageContent, JsonValue, Message, Model, OpenAICompletionsCompat, ProviderHeaders, SimpleStreamOptions, StopReason, StreamFunction, StreamOptions, TextContent, ThinkingBudgets, ThinkingContent, ThinkingTokenBudgetField, Tool, ToolCall, ToolResultMessage } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/http/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/wire/event-stream.ts";
 import { shortHash } from "../utils/wire/hash.ts";
@@ -45,7 +23,7 @@ import {
 	isOpenRouterModel,
 	type OpenRouterUsageAccounting,
 } from "../utils/catalog/openrouter-cost.ts";
-import { getProviderEnvValue } from "../utils/catalog/provider-env.ts";
+
 import { retryProviderRequest } from "../utils/http/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/wire/sanitize-unicode.ts";
 import { ToolCallArgumentsStream } from "../utils/wire/streaming-json.ts";
@@ -74,20 +52,14 @@ import {
 	thinkingBudgetForLevel,
 } from "./simple-options.ts";
 import { transformMessages } from "./transform-messages.ts";
+import { hasHeader } from "../utils/http/headers.ts";
+import { resolveCacheRetention } from "../utils/cache-retention.ts";
 
 /**
  * Check if conversation messages contain tool calls or tool results.
  * This is needed because Anthropic (via proxy) requires the tools param
  * to be present when messages include tool_calls or tool role messages.
  */
-function hasHeader(headers: ProviderHeaders | undefined, name: string): boolean {
-	if (!headers) return false;
-	const expected = name.toLowerCase();
-	for (const [key, value] of Object.entries(headers)) {
-		if (key.toLowerCase() === expected && value !== null && value.trim().length > 0) return true;
-	}
-	return false;
-}
 
 function getClientApiKey(provider: string, apiKey: string | undefined, headers: ProviderHeaders | undefined): string {
 	if (apiKey) return apiKey;
@@ -297,16 +269,6 @@ type ChatCompletionTextPartWithCacheControl = ChatCompletionContentPartText & {
 type ChatCompletionToolWithCacheControl = OpenAI.Chat.Completions.ChatCompletionTool & {
 	cache_control?: OpenAICompatCacheControl;
 };
-
-function resolveCacheRetention(cacheRetention?: CacheRetention, env?: ProviderEnv): CacheRetention {
-	if (cacheRetention) {
-		return cacheRetention;
-	}
-	if (getProviderEnvValue("PI_CACHE_RETENTION", env) === "long") {
-		return "long";
-	}
-	return "short";
-}
 
 export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptions> = (
 	model: Model<"openai-completions">,

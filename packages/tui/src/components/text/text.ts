@@ -1,6 +1,8 @@
 import { markComponentDirty } from "../../render/render-context.ts";
 import type { Component } from "../../tui.ts";
-import { applyBackgroundToLine, flattenLines, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../../utils.ts";
+import { visibleWidth } from "../../text/width.ts";
+import { flattenLines, wrapTextWithAnsi } from "../../text/wrap.ts";
+import { applyBackgroundToLine, truncateToWidth } from "../../text/truncate.ts";
 
 export type TextOverflow = "wrap" | "clip";
 

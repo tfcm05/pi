@@ -10,7 +10,7 @@ import {
 	renderImage,
 } from "../../terminal/terminal-image.ts";
 import type { Component } from "../../tui.ts";
-import { truncateToWidth } from "../../utils.ts";
+import { truncateToWidth } from "../../text/truncate.ts";
 
 /**
  * Converts base64 image data to base64 PNG data, or returns null if it cannot.

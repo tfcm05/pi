@@ -17,7 +17,7 @@ import { formatPathRelativeToCwdOrAbsolute } from "../../utils/storage/paths.ts"
 import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
 import { resolveToCwd } from "../files/path-utils.ts";
 import type { ReadToolDetails } from "./tool-details.ts";
-import { formatReadLineRange, getTextOutput, renderToolPath, replaceTabs, str } from "./render-utils.ts";
+import { formatReadLineRange, getTextOutput, moreLinesHint, renderToolPath, replaceTabs, str } from "./render-utils.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "../truncate.ts";
 
 interface CompactReadClassification {
@@ -129,9 +129,7 @@ function formatReadResult(
 	const displayLines = lines.slice(0, maxLines);
 	const remaining = lines.length - maxLines;
 	let text = `\n${displayLines.map((line) => (lang ? replaceTabs(line) : theme.fg("toolOutput", replaceTabs(line)))).join("\n")}`;
-	if (remaining > 0) {
-		text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
-	}
+	if (remaining > 0) text += `\n${moreLinesHint(remaining, theme)}`;
 
 	const truncation = result.details?.truncation;
 	if (truncation?.truncated) {

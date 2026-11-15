@@ -59,7 +59,7 @@ function assertEquivalence(manager: SessionManager, ctx: string): void {
 	const entries = manager.getEntries();
 	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 
-	const expected = buildSessionProjection([], manager.getLeafId(), byId);
+	const expected = buildSessionProjection(manager.getLeafId(), byId);
 	const actual = manager.buildSessionProjection();
 	assert.deepEqual(actual, expected, `${ctx}: projection`);
 	assert.deepEqual(manager.buildSessionContext(), {

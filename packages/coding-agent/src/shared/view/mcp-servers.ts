@@ -196,12 +196,6 @@ function checkExposures(entry: Record<string, unknown>): string | undefined {
 const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
 /** Whether a redirect URI can be served by pi's loopback callback server. */
-export function isLoopbackRedirectUri(value: string): boolean {
-	if (!URL.canParse(value)) return false;
-	const url = new URL(value);
-	return url.protocol === "http:" && LOOPBACK_HOSTS.includes(url.hostname) && url.search === "" && url.hash === "";
-}
-
 /** Checks `auth` of an HTTP server, which sends a provider's credential to `url`. Returns an error message. */
 function checkAuth(auth: unknown, url: string): string | undefined {
 	if (auth === undefined) return undefined;

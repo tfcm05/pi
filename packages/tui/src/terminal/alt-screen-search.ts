@@ -2,7 +2,9 @@ import { Input } from "../components/input/input.ts";
 import { markComponentDirty } from "../render/render-context.ts";
 import { getKeybindings } from "../input/keybindings.ts";
 import type { Component, Focusable } from "../tui.ts";
-import { getGraphemeSegmenter, stripTerminalSequences, truncateToWidth, visibleWidth } from "../utils.ts";
+import { stripTerminalSequences } from "../text/ansi.ts";
+import { getGraphemeSegmenter, visibleWidth } from "../text/width.ts";
+import { truncateToWidth } from "../text/truncate.ts";
 
 const segmenter = getGraphemeSegmenter();
 

@@ -1,68 +1,19 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { existsSync, readFileSync, statSync } from "fs";
 import ignore from "ignore";
 import { basename, dirname, join, relative, resolve, sep } from "path";
+import { readDirEntries } from "../utils/storage/dir.ts";
 import { CONFIG_DIR_NAME, getAgentDir } from "../utils/storage/config.ts";
 import { parseFrontmatter } from "../utils/storage/frontmatter.ts";
-import { canonicalizePath, resolvePath } from "../utils/storage/paths.ts";
+import { canonicalizePath, resolvePath, toPosixPath } from "../utils/storage/paths.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "../shared/view/source-info.ts";
+import { addIgnoreRules, type IgnoreMatcher } from "../utils/storage/ignore-rules.ts";
 
 /** Max name length per spec */
 const MAX_NAME_LENGTH = 64;
 
 /** Max description length per spec */
 const MAX_DESCRIPTION_LENGTH = 1024;
-
-const IGNORE_FILE_NAMES = [".gitignore", ".ignore", ".fdignore"];
-
-type IgnoreMatcher = ReturnType<typeof ignore>;
-
-function toPosixPath(p: string): string {
-	return p.split(sep).join("/");
-}
-
-function prefixIgnorePattern(line: string, prefix: string): string | null {
-	const trimmed = line.trim();
-	if (!trimmed) return null;
-	if (trimmed.startsWith("#") && !trimmed.startsWith("\\#")) return null;
-
-	let pattern = line;
-	let negated = false;
-
-	if (pattern.startsWith("!")) {
-		negated = true;
-		pattern = pattern.slice(1);
-	} else if (pattern.startsWith("\\!")) {
-		pattern = pattern.slice(1);
-	}
-
-	if (pattern.startsWith("/")) {
-		pattern = pattern.slice(1);
-	}
-
-	const prefixed = prefix ? `${prefix}${pattern}` : pattern;
-	return negated ? `!${prefixed}` : prefixed;
-}
-
-function addIgnoreRules(ig: IgnoreMatcher, dir: string, rootDir: string): void {
-	const relativeDir = relative(rootDir, dir);
-	const prefix = relativeDir ? `${toPosixPath(relativeDir)}/` : "";
-
-	for (const filename of IGNORE_FILE_NAMES) {
-		const ignorePath = join(dir, filename);
-		if (!existsSync(ignorePath)) continue;
-		try {
-			const content = readFileSync(ignorePath, "utf-8");
-			const patterns = content
-				.split(/\r?\n/)
-				.map((line) => prefixIgnorePattern(line, prefix))
-				.filter((line): line is string => Boolean(line));
-			if (patterns.length > 0) {
-				ig.add(patterns);
-			}
-		} catch {}
-	}
-}
 
 export interface SkillFrontmatter {
 	name?: string;
@@ -189,30 +140,13 @@ function loadSkillsFromDirInternal(
 	addIgnoreRules(ig, dir, root);
 
 	try {
-		const entries = readdirSync(dir, { withFileTypes: true });
+		for (const entry of readDirEntries(dir)) {
+			if (entry.name !== "SKILL.md") continue;
 
-		for (const entry of entries) {
-			if (entry.name !== "SKILL.md") {
-				continue;
-			}
+			const relPath = toPosixPath(relative(root, entry.path));
+			if (!entry.isFile || ig.ignores(relPath)) continue;
 
-			const fullPath = join(dir, entry.name);
-
-			let isFile = entry.isFile();
-			if (entry.isSymbolicLink()) {
-				try {
-					isFile = statSync(fullPath).isFile();
-				} catch {
-					continue;
-				}
-			}
-
-			const relPath = toPosixPath(relative(root, fullPath));
-			if (!isFile || ig.ignores(relPath)) {
-				continue;
-			}
-
-			const result = loadSkillFromFile(fullPath, source);
+			const result = loadSkillFromFile(entry.path, source);
 			if (result.skill) {
 				skills.push(result.skill);
 			}
@@ -220,50 +154,24 @@ function loadSkillsFromDirInternal(
 			return { skills, diagnostics };
 		}
 
-		for (const entry of entries) {
-			if (entry.name.startsWith(".")) {
-				continue;
-			}
-
+		for (const entry of readDirEntries(dir)) {
+			if (entry.name.startsWith(".")) continue;
 			// Skip node_modules to avoid scanning dependencies
-			if (entry.name === "node_modules") {
-				continue;
-			}
+			if (entry.name === "node_modules") continue;
 
-			const fullPath = join(dir, entry.name);
+			const relPath = toPosixPath(relative(root, entry.path));
+			if (ig.ignores(entry.isDirectory ? `${relPath}/` : relPath)) continue;
 
-			// For symlinks, check if they point to a directory and follow them
-			let isDirectory = entry.isDirectory();
-			let isFile = entry.isFile();
-			if (entry.isSymbolicLink()) {
-				try {
-					const stats = statSync(fullPath);
-					isDirectory = stats.isDirectory();
-					isFile = stats.isFile();
-				} catch {
-					// Broken symlink, skip it
-					continue;
-				}
-			}
-
-			const relPath = toPosixPath(relative(root, fullPath));
-			const ignorePath = isDirectory ? `${relPath}/` : relPath;
-			if (ig.ignores(ignorePath)) {
-				continue;
-			}
-
-			if (isDirectory) {
-				const subResult = loadSkillsFromDirInternal(fullPath, source, false, ig, root);
+			if (entry.isDirectory) {
+				const subResult = loadSkillsFromDirInternal(entry.path, source, false, ig, root);
 				skills.push(...subResult.skills);
 				diagnostics.push(...subResult.diagnostics);
 				continue;
 			}
 
-			if (!isFile || !includeRootFiles || !entry.name.endsWith(".md")) {
-				continue;
-			}
+			if (!entry.isFile || !includeRootFiles || !entry.name.endsWith(".md")) continue;
 
-			const result = loadSkillFromFile(fullPath, source);
+			const result = loadSkillFromFile(entry.path, source);
 			if (result.skill) {
 				skills.push(result.skill);
 			}

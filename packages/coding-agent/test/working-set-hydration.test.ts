@@ -100,7 +100,7 @@ test("opening a long session keeps the resident set small and the context honest
 
 		// Stubbing must not change the rebuilt context.
 		const byId = new Map(fullSession.map((e) => [e.id, e]));
-		const expected = buildContextEntries(fullSession as never, fullSession.at(-1)?.id ?? null, byId as never);
+		const expected = buildContextEntries(fullSession.at(-1)?.id ?? null, byId as never);
 		assert.deepEqual(context.map((e) => e.id), expected.map((e) => e.id));
 
 		// Nothing the model reads may be a hollow stub.

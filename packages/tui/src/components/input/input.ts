@@ -11,7 +11,8 @@ import {
 	type TuiMouseEventResult,
 } from "../../tui.ts";
 import { UndoStack } from "../../input/undo-stack.ts";
-import { getGraphemeSegmenter, isWhitespaceChar, sliceByColumn, truncateToWidth, visibleWidth } from "../../utils.ts";
+import { getGraphemeSegmenter, isWhitespaceChar, visibleWidth } from "../../text/width.ts";
+import { sliceByColumn, truncateToWidth } from "../../text/truncate.ts";
 import { findWordBackward, findWordForward } from "../../input/word-navigation.ts";
 
 const segmenter = getGraphemeSegmenter();

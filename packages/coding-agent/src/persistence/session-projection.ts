@@ -211,24 +211,6 @@ export function migrateSessionEntries(entries: FileEntry[]): void {
 	migrateToCurrentVersion(entries);
 }
 
-/** Exported for compaction.test.ts */
-export function parseSessionEntries(content: string): FileEntry[] {
-	const entries: FileEntry[] = [];
-	const lines = content.trim().split("\n");
-
-	for (const line of lines) {
-		if (!line.trim()) continue;
-		try {
-			const entry = JSON.parse(line) as FileEntry;
-			entries.push(entry);
-		} catch {
-			// Skip malformed lines
-		}
-	}
-
-	return entries;
-}
-
 export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		if (entries[i].type === "compaction") {
@@ -319,12 +301,8 @@ export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry 
 }
 
 /** Build provenance-preserving, compaction-aware model context. */
-export function buildSessionProjection(
-	entries: SessionEntry[],
-	leafId?: string | null,
-	byId?: Map<string, SessionEntry>,
-): SessionProjection {
-	const path = resolveSessionPath(entries, leafId, byId);
+export function buildSessionProjection(leafId: string | null, byId: Map<string, SessionEntry>): SessionProjection {
+	const path = resolveSessionPath(leafId, byId);
 	const { thinkingLevel, model } = getSessionContextSettings(path);
 	// Reuse the path already walked above; buildContextEntries() would walk it a second time.
 	const contextEntries = selectContextEntries(path);
@@ -353,12 +331,8 @@ export function buildSessionProjection(
 }
 
 /** Build the finalized model context from the canonical session projection. */
-export function buildSessionContext(
-	entries: SessionEntry[],
-	leafId?: string | null,
-	byId?: Map<string, SessionEntry>,
-): SessionContext {
-	const { messages, thinkingLevel, model } = buildSessionProjection(entries, leafId, byId);
+export function buildSessionContext(leafId: string | null, byId: Map<string, SessionEntry>): SessionContext {
+	const { messages, thinkingLevel, model } = buildSessionProjection(leafId, byId);
 	return { messages, thinkingLevel, model };
 }
 
@@ -436,11 +410,7 @@ export function applyWorkingSetHydrate(
 	leafId: string | null,
 	options?: { shouldStrip?: (id: string) => boolean },
 ): Set<string> {
-	const sessionEntries: SessionEntry[] = [];
-	for (const entry of fileEntries) {
-		if (entry.type !== "session") sessionEntries.push(entry);
-	}
-	const workingSet = buildContextEntries(sessionEntries, leafId, byId);
+	const workingSet = buildContextEntries(leafId, byId);
 	const workingIds = new Set(workingSet.map((e) => e.id));
 	const coldIds = new Set<string>();
 
@@ -482,7 +452,9 @@ export {
 	type WorkingSetLoadResult,
 } from "./session-store.ts";
 
-import { isNeverStripType } from "./session-store.ts";
+import { isNeverStripType, parseSessionEntries } from "./session-store.ts";
+
+export { parseSessionEntries };
 
 export {
 	getDefaultSessionDir,
@@ -499,3 +471,79 @@ export {
 	type SessionListProgress,
 	type SessionFileCandidate,
 } from "./session-discovery.ts";
+
+/**
+ * What a branched session keeps from its parent: the path to the chosen leaf, minus its label entries
+ * (labels are recreated for the new session), plus the label entries themselves.
+ */
+
+/**
+ * Drop label entries from a path and re-chain what remains.
+ *
+ * Labels are real tree entries, so later entries can be children of a label. Removing them means
+ * re-parenting to the last kept entry, and a compaction's `firstKeptEntryId` has to follow a removed
+ * label to whatever now occupies its place.
+ */
+export function rechainPathWithoutLabels(path: readonly SessionEntry[]): SessionEntry[] {
+	const kept: SessionEntry[] = [];
+	const replacementByLabelId = new Map<string, string>();
+	const pendingLabelIds: string[] = [];
+	let parentId: string | null = null;
+
+	for (const entry of path) {
+		if (entry.type === "label") {
+			pendingLabelIds.push(entry.id);
+			continue;
+		}
+		for (const labelId of pendingLabelIds) replacementByLabelId.set(labelId, entry.id);
+		pendingLabelIds.length = 0;
+		kept.push(
+			entry.type === "compaction"
+				? {
+						...entry,
+						parentId,
+						firstKeptEntryId:
+							entry.firstKeptEntryId === entry.id
+								? entry.id
+								: (replacementByLabelId.get(entry.firstKeptEntryId) ?? entry.firstKeptEntryId),
+					}
+				: { ...entry, parentId },
+		);
+		parentId = entry.id;
+	}
+
+	return kept;
+}
+
+export interface LabelToWrite {
+	targetId: string;
+	label: string;
+	timestamp: string;
+}
+
+/**
+ * Recreate label entries after a kept path, each parented to the previous one. `takenIds` is mutated with
+ * the new ids so later allocations cannot collide with them.
+ */
+export function buildLabelEntries(
+	labels: readonly LabelToWrite[],
+	takenIds: { has(id: string): boolean; add(id: string): unknown },
+	startParentId: string | null,
+): LabelEntry[] {
+	const entries: LabelEntry[] = [];
+	let parentId = startParentId;
+	for (const { targetId, label, timestamp } of labels) {
+		const entry: LabelEntry = {
+			type: "label",
+			id: generateId(takenIds),
+			parentId,
+			timestamp,
+			targetId,
+			label,
+		};
+		takenIds.add(entry.id);
+		entries.push(entry);
+		parentId = entry.id;
+	}
+	return entries;
+}

@@ -1,5 +1,7 @@
 import type { ApiKeyAuth, AuthCheck, OAuthAuth } from "pi-ai";
 import {
+	centeredVisibleRange,
+	clampIndex,
 	Container,
 	type Focusable,
 	fuzzyFilter,
@@ -136,7 +138,7 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 					(provider) => `${provider.name} ${provider.id} ${provider.authType} ${provider.method?.name ?? ""}`,
 				)
 			: this.allProviders;
-		this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, Math.max(0, this.filteredProviders.length - 1)));
+		this.selectedIndex = clampIndex(this.selectedIndex, this.filteredProviders.length);
 		this.updateList();
 	}
 
@@ -144,11 +146,7 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 		this.listContainer.clear();
 
 		const maxVisible = 8;
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filteredProviders.length - maxVisible),
-		);
-		const endIndex = Math.min(startIndex + maxVisible, this.filteredProviders.length);
+		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredProviders.length, maxVisible);
 
 		for (let i = startIndex; i < endIndex; i++) {
 			const provider = this.filteredProviders[i];

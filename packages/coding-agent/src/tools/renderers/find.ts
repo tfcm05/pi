@@ -6,12 +6,10 @@
  * definition, so the tool's public shape is unchanged.
  */
 
-import { Text } from "pi-tui";
-import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
 import type { FindToolDetails } from "./tool-details.ts";
-import { getTextOutput, invalidArgText, shortenPath, str } from "./render-utils.ts";
+import { getTextOutput, moreLinesHint, renderToolText, truncationNote, invalidArgText, shortenPath, str } from "./render-utils.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 
 function formatFindCall(args: { pattern: string; path?: string; limit?: number } | undefined, theme: Theme): string {
@@ -47,9 +45,7 @@ function formatFindResult(
 		const displayLines = lines.slice(0, maxLines);
 		const remaining = lines.length - maxLines;
 		text += `\n${displayLines.map((line) => theme.fg("toolOutput", line)).join("\n")}`;
-		if (remaining > 0) {
-			text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
-		}
+		if (remaining > 0) text += `\n${moreLinesHint(remaining, theme)}`;
 	}
 
 	const resultLimit = result.details?.resultLimitReached;
@@ -58,20 +54,16 @@ function formatFindResult(
 		const warnings: string[] = [];
 		if (resultLimit) warnings.push(`${resultLimit} results limit`);
 		if (truncation?.truncated) warnings.push(`${formatSize(truncation.maxBytes ?? DEFAULT_MAX_BYTES)} limit`);
-		text += `\n${theme.fg("warning", `[Truncated: ${warnings.join(", ")}]`)}`;
+		text += truncationNote(warnings, theme);
 	}
 	return text;
 }
 
 export const findRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> = {
 	renderCall(args, theme, context) {
-		const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-		text.setText(formatFindCall(args as any, theme));
-		return text;
+		return renderToolText(context, formatFindCall(args as any, theme));
 	},
 	renderResult(result, options, theme, context) {
-		const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-		text.setText(formatFindResult(result as any, options, theme, context.showImages));
-		return text;
+		return renderToolText(context, formatFindResult(result as any, options, theme, context.showImages));
 	},
 };

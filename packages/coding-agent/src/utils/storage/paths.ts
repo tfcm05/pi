@@ -107,7 +107,12 @@ export function getCwdRelativePath(filePath: string, cwd: string): string | unde
 
 export function formatPathRelativeToCwdOrAbsolute(filePath: string, cwd: string): string {
 	const absolutePath = resolvePath(filePath, cwd);
-	return (getCwdRelativePath(absolutePath, cwd) ?? absolutePath).split(sep).join("/");
+	return toPosixPath(getCwdRelativePath(absolutePath, cwd) ?? absolutePath);
+}
+
+/** Forward slashes everywhere: ignore rules and rendered paths are POSIX. */
+export function toPosixPath(p: string): string {
+	return p.split(sep).join("/");
 }
 
 export function markPathIgnoredByCloudSync(path: string): void {

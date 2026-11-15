@@ -32,7 +32,7 @@ import type {
 	ToolRenderers,
 } from "../../../core/extensions/contract/types.ts";
 import { READ_MCP_RESOURCE_TOOL } from "../../../shared/view/mcp-servers.ts";
-import { formatToolCallWithArgs, getTextOutput, replaceTabs } from "../../../tools/renderers/render-utils.ts";
+import { formatToolCallWithArgs, getTextOutput, moreLinesHint, replaceTabs } from "../../../tools/renderers/render-utils.ts";
 import { formatSize } from "../../../tools/truncate.ts";
 import { keyHint } from "../../../ui-kit/keybinding-hints.ts";
 import { VisualLinePreview } from "../../../ui-kit/visual-truncate.ts";
@@ -316,8 +316,7 @@ export function createMcpToolRenderers(label: string): ToolRenderers {
 						text: styled,
 						maxVisualLines: OUTPUT_PREVIEW_LINES,
 						keep: "start",
-						formatHint: (hidden) =>
-							`${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`,
+						formatHint: (hidden) => moreLinesHint(hidden, theme),
 					}),
 				);
 				const fullOutputPath = (result.details as McpToolDetails | undefined)?.fullOutputPath;

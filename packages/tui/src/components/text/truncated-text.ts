@@ -1,5 +1,6 @@
 import type { Component } from "../../tui.ts";
-import { truncateToWidth, visibleWidth } from "../../utils.ts";
+import { visibleWidth } from "../../text/width.ts";
+import { truncateToWidth } from "../../text/truncate.ts";
 
 /**
  * Text component that truncates to fit viewport width

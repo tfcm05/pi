@@ -2,16 +2,16 @@
  * Display formatting for paths, sources, and the loaded-resource listing.
  */
 
-import {
-	os,
-	path,
-	Spacer,
-	parseGitUrl,
-	getCwdRelativePath,
-	ThemedText,
-	theme,
-} from "./interactive-deps.ts";
-import type { ResourceDiagnostic, SourceInfo, ThemeColor } from "./interactive-deps.ts";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Spacer } from "pi-tui";
+import type { ResourceDiagnostic } from "../../../resources/resource-loader.ts";
+import type { SourceInfo } from "../../../shared/view/source-info.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
+import type { ThemeColor } from "../../../ui-kit/theme/theme.ts";
+import { parseGitUrl } from "../../../utils/git.ts";
+import { getCwdRelativePath } from "../../../utils/storage/paths.ts";
+import { ThemedText } from "../components/render/themed-text.ts";
 import { ExpandableText } from "./interactive-shared.ts";
 import type { InteractiveFormatHost } from "./interactive-host.ts";
 

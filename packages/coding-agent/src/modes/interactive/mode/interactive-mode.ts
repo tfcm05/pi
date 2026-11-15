@@ -7,25 +7,13 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage, ThinkingLevel } from "pi-agent-core";
-import type { AuthEvent, AuthPrompt } from "pi-ai";
-import {
-	type AssistantMessage,
-	type ImageContent,
-	isRetryableAssistantError,
-	type Message,
-	type Model,
-	type Usage,
-} from "pi-ai";
+
+
+import { type AssistantMessage, type Model } from "pi-ai";
 import type {
 	AutocompleteItem,
 	AutocompleteProvider,
-	EditorComponent,
-	Keybinding,
-	KeyId,
 	MarkdownTheme,
-	OverlayHandle,
-	OverlayOptions,
 	SlashCommand,
 	TuiMainScreenRenderState,
 } from "pi-tui";
@@ -34,202 +22,125 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
-	fuzzyFilter,
-	Markdown,
-	matchesKey,
 	Spacer,
 	setCapabilityOverrides,
 	setKeybindings,
-	type Terminal,
 	Text,
 	TranscriptContainer,
 	type TUI,
 	TuiAltScreen,
 	TuiMainScreen,
-	markAlwaysDirty,
-	markComponentDirty,
-	visibleWidth,
 } from "pi-tui";
 import chalk from "chalk";
 import { spawn } from "child_process";
-import {
-	APP_NAME,
-	APP_TITLE,
-	CONFIG_DIR_NAME,
-	detectInstallChange,
-	getAgentDir,
-	getAuthPath,
-	getDebugLogPath,
-	VERSION,
-} from "../../../utils/storage/config.ts";
-import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../../session/agent/agent-session.ts";
-import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../../session/agent/runtime.ts";
-import type { AgentSessionRuntimeDiagnostic } from "../../../session/agent/services.ts";
-import {
-	CACHE_TTL_MS,
-	type CacheMiss,
-	collectCacheMisses,
-	computeCacheWaste,
-	detectCacheMiss,
-} from "../../../models/observability/cache-stats.ts";
-import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../../models/observability/cache-warmer.ts";
-import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../../core/extensions/host/crash-log.ts";
-import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../../shared/settings/defaults.ts";
+import { APP_NAME, APP_TITLE, getAgentDir, VERSION } from "../../../utils/storage/config.ts";
+import { type AgentSession } from "../../../session/agent/agent-session.ts";
+import { type AgentSessionRuntime } from "../../../session/agent/runtime.ts";
+
+
+
+import { takeUnnotifiedCrash } from "../../../core/extensions/host/crash-log.ts";
+
 import type {
 	AutocompleteProviderFactory,
 	EditorFactory,
-	ExtensionCommandContext,
-	ExtensionContext,
 	ExtensionRunner,
-	ExtensionUIContext,
-	ExtensionUIDialogOptions,
-	ExtensionWidgetOptions,
 	MarkdownTransformer,
-	ProjectTrustContext,
-	UserBashEventResult,
 	WorkingIndicatorOptions,
 } from "../../../core/extensions/index.ts";
-import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../../shared/view/footer-data-provider.ts";
-import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../../models/observability/http-dispatcher.ts";
+import { FooterDataProvider } from "../../../shared/view/footer-data-provider.ts";
+
 import { type AppKeybinding, KeybindingsManager } from "../../../settings/keybindings.ts";
-import { createCompactionSummaryMessage, createCustomMessage } from "../../../shared/schema/messages.ts";
-import {
-	defaultModelPerProvider,
-	findExactModelReferenceMatch,
-	resolveModelScopeFromModels,
-} from "../../../models/catalog/model-resolver.ts";
-import { CredentialSynchronizationError } from "../../../models/routing/model-runtime.ts";
+
+
+
 import { DefaultPackageManager } from "../../../packages/package-manager.ts";
 import type { ResourceDiagnostic } from "../../../resources/resource-loader.ts";
-import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../../persistence/session-cwd.ts";
-import {
-	type SessionEntry,
-	SessionManager,
-	sessionEntryToContextMessages,
-	type UsageEntry,
-} from "../../../persistence/session-manager.ts";
+
+import { type SessionEntry } from "../../../persistence/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../../settings/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../../shared/view/slash-commands.ts";
 import type { SourceInfo } from "../../../shared/view/source-info.ts";
-import { withBuiltInRenderers } from "../../../tools/renderers/index.ts";
-import type { TruncationResult } from "../../../tools/truncate.ts";
-import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../../settings/trust-manager.ts";
-import { getUsageCostBreakdown } from "../../../session/usage-totals.ts";
-import { copyToClipboard, readClipboardText } from "../../../utils/image/clipboard.ts";
-import { extensionForImageMimeType, readClipboardImage } from "../../../utils/image/clipboard.ts";
+
+
+
+
+
+
 import { parseGitUrl } from "../../../utils/git.ts";
 import { ensurePngTranscoder } from "../../../utils/image/image-convert.ts";
-import { getCwdRelativePath } from "../../../utils/storage/paths.ts";
-import { killTrackedDetachedChildren } from "../../../utils/process/shell.ts";
-import { createModeCommandActions } from "../../mode-command-actions.ts";
+
+
+
 import { loadAllHighlightLanguages } from "../../../utils/render/syntax-highlight.ts";
-import { ensureTool, type ToolStatus } from "../../../utils/tools-manager.ts";
+import { ensureTool } from "../../../utils/tools-manager.ts";
 import { createChatViewport } from "../view/chat-viewport.ts";
-import { ArminComponent } from "../components/chrome/armin.ts";
+
 import { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
 import { BashExecutionComponent } from "../components/messages/bash-execution.ts";
-import { BranchSummaryMessageComponent } from "../components/messages/branch-summary-message.ts";
-import { CompactionSummaryMessageComponent } from "../components/messages/compaction-summary-message.ts";
+
+
 import { CustomEditor } from "../components/editors/custom-editor.ts";
-import { CustomEntryComponent } from "../components/messages/custom-entry.ts";
-import { CustomMessageComponent } from "../components/messages/custom-message.ts";
-import { DynamicBorder } from "../components/chrome/dynamic-border.ts";
-import { ExtensionEditorComponent } from "../components/editors/extension-editor.ts";
-import { ExtensionInputComponent } from "../components/editors/extension-input.ts";
-import { ExtensionSelectorComponent } from "../components/selectors/extension-selector.ts";
-import { FooterComponent, formatTokens } from "../components/chrome/footer.ts";
-import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "../../../ui-kit/keybinding-hints.ts";
-import { LoginDialogComponent } from "../components/chrome/login-dialog.ts";
+
+
+
+
+
+
+import { FooterComponent } from "../components/chrome/footer.ts";
+import { formatKeyText, keyHint, keyText, rawKeyHint } from "../../../ui-kit/keybinding-hints.ts";
+
 import { createMermaidMarkdownTransformer } from "../components/render/mermaid.ts";
-import { ModelSelectorComponent } from "../components/selectors/model-selector.ts";
-import {
-	type AuthSelectorProvider,
-	formatAuthSelectorProviderType,
-	OAuthSelectorComponent,
-} from "../components/selectors/oauth-selector.ts";
+
+
 import { piLogoLines, piWordmark, supportsPiLogo } from "../components/chrome/pi-logo.ts";
-import { ScopedModelsSelectorComponent } from "../components/selectors/scoped-models-selector.ts";
-import { SessionSelectorComponent } from "../components/selectors/session-selector.ts";
-import { SettingsSelectorComponent } from "../components/selectors/settings-selector.ts";
-import { SkillInvocationMessageComponent } from "../components/messages/skill-invocation-message.ts";
-import {
-	BranchSummaryStatusIndicator,
-	CompactionStatusIndicator,
-	IdleStatus,
-	RetryStatusIndicator,
-	type StatusIndicator,
-	WorkingStatusIndicator,
-} from "../components/chrome/status-indicator.ts";
+
+
+
+
+import { IdleStatus, type StatusIndicator } from "../components/chrome/status-indicator.ts";
 import { ThemedText } from "../components/render/themed-text.ts";
-import { ThinkingSelectorComponent } from "../components/selectors/thinking-selector.ts";
+
 import { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
-import { TreeSelectorComponent } from "../components/selectors/tree-selector.ts";
-import { TrustSelectorComponent } from "../components/selectors/trust-selector.ts";
-import { UserMessageComponent } from "../components/messages/user-message.ts";
-import { UserMessageSelectorComponent } from "../components/messages/user-message-selector.ts";
-import { editInExternalEditor } from "../external-editor.ts";
+
+
+
+
+
 import { refreshModelCatalogs } from "../view/model-catalog-refresh.ts";
 import { getModelSearchText } from "../view/model-search.ts";
-import { type BlockedStatus, ProgramStatusReporter } from "../program-status-reporter.ts";
+import { ProgramStatusReporter } from "../program-status-reporter.ts";
 import { StreamingContentCoalescer } from "../view/streaming-content-coalesce.ts";
 import {
 	DEFAULT_TRANSCRIPT_ROW_MEANS,
 	type TranscriptRowMeans,
 } from "../view/transcript-virtual-above.ts";
 import {
-	getAvailableThemes,
-	getAvailableThemesWithPaths,
 	getEditorTheme,
 	getMarkdownTheme,
-	getThemeByName,
 	onThemeChange,
-	SYSTEM_THEME_NAME,
 	setRegisteredThemes,
-	stopThemeWatcher,
-	Theme,
-	type ThemeColor,
 	theme,
 } from "../../../ui-kit/theme/theme.ts";
 import { InteractiveThemeController } from "../theme-controller.ts";
 import { createInteractiveTui, createInteractiveTuiReference } from "../view/tui-renderer.ts";
 
 import {
-	ANTHROPIC_SUBSCRIPTION_AUTH_WARNING,
-	AUTH_TYPE_ORDER,
 	type ActiveEditor,
 	BuiltInHeader,
-	type CompactionCostNotice,
 	type CompactionQueuedMessage,
-	DEAD_TERMINAL_ERROR_CODES,
 	type EditorSlotDialog,
-	type Expandable,
-	ExpandableText,
-	type ExtensionDialogComponent,
 	type InteractiveModeOptions,
-	type LoginProviderCompletionOption,
-	type RenderSessionItem,
-	type WorkingStatusEditor,
 	createFuzzyAutocompleteItems,
 	formatCrashExtensionHint,
 	formatLoginProviderCompletionDescription,
-	formatResumeCommand,
 	getLoginProviderCompletionOptions,
 	getLoginProviderSearchText,
-	hasDefaultModelProvider,
-	isAnthropicSubscriptionAuthKey,
-	isCompactionCostNotice,
-	isCustomSessionEntry,
-	isDeadTerminalError,
-	isEmbeddedStatus,
-	isExpandable,
-	isUnknownModel,
-	isUsageSessionEntry,
-	quoteIfNeeded,
 } from "./interactive-shared.ts";
 
 import * as hostOps from "./interactive-controller.ts";
 import * as uiHelpers from "./interactive-ui-helpers.ts";
-import type { InteractiveHost } from "./interactive-host.ts";
+
 
 export { createInteractiveTui, createInteractiveTuiReference } from "../view/tui-renderer.ts";
 export type { InteractiveModeOptions } from "./interactive-shared.ts";
