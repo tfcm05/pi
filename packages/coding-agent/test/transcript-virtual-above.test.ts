@@ -7,7 +7,7 @@ import {
 	virtualAboveRows,
 	type TranscriptKindSource,
 	type TranscriptRowMeans,
-} from "../src/modes/interactive/transcript-virtual-above.ts";
+} from "../src/modes/interactive/view/transcript-virtual-above.ts";
 
 const TRUE_ROWS: TranscriptRowMeans = { user: 2, assistant: 10, tool: 4, notice: 1 };
 

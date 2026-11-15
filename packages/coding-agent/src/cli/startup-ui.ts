@@ -6,17 +6,17 @@ import {
 	TuiMainScreen,
 } from "pi-tui";
 import { existsSync } from "fs";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../utils/config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../utils/storage/config.ts";
 import { areExperimentalFeaturesEnabled } from "../modes/interactive/experimental.ts";
 import { KeybindingsManager } from "../settings/keybindings.ts";
 import { DefaultPackageManager, type ResolvedResource } from "../packages/package-manager.ts";
 import { SettingsManager } from "../settings/settings-manager.ts";
-import { ExtensionInputComponent } from "../modes/interactive/components/extension-input.ts";
-import { ExtensionSelectorComponent } from "../modes/interactive/components/extension-selector.ts";
+import { ExtensionInputComponent } from "../modes/interactive/components/editors/extension-input.ts";
+import { ExtensionSelectorComponent } from "../modes/interactive/components/selectors/extension-selector.ts";
 import {
 	FirstTimeSetupComponent,
 	type FirstTimeSetupResult,
-} from "../modes/interactive/components/first-time-setup.ts";
+} from "../modes/interactive/components/chrome/first-time-setup.ts";
 import { SYSTEM_THEME_NAME } from "../ui-kit/theme/system-theme.ts";
 import {
 	getTerminalTheme,

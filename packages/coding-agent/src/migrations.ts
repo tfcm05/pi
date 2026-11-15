@@ -5,9 +5,9 @@
 import chalk from "chalk";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
-import { CONFIG_DIR_NAME, getAgentDir, getBinDir } from "./utils/config.ts";
+import { CONFIG_DIR_NAME, getAgentDir, getBinDir } from "./utils/storage/config.ts";
 import { migrateKeybindingsConfig } from "./settings/keybindings.ts";
-import { stripBom } from "./utils/text.ts";
+import { stripBom } from "./utils/render/text.ts";
 
 /**
  * Migrate legacy oauth.json and settings.json apiKeys to auth.json.

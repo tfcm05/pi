@@ -6,7 +6,7 @@
  * depend on this without closing the persistence triangle.
  */
 
-import type { SessionEntry } from "../shared/session-entry.ts";
+import type { SessionEntry } from "../shared/schema/session-entry.ts";
 
 function buildEntryIndex(entries: SessionEntry[], byId?: Map<string, SessionEntry>): Map<string, SessionEntry> {
 	if (byId) return byId;

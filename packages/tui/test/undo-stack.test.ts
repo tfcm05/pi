@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { UndoStack } from "../src/undo-stack.ts";
+import { UndoStack } from "../src/input/undo-stack.ts";
 
 test("default clone keeps the snapshot after the original changes", () => {
 	const stack = new UndoStack<{ value: string }>();

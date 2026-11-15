@@ -23,10 +23,15 @@
 
 import type { AgentTool } from "pi-agent-core";
 import type { CodemodeJsonSchema, CodemodeTool } from "pi-codemode";
-import { renderToolOutputType, renderToolSample, toCodemodeIdentifier } from "pi-codemode/declarations";
+import {
+	renderToolOutputType,
+	renderToolSample,
+	resolveSchemaRef,
+	toCodemodeIdentifier,
+} from "pi-codemode/declarations";
 import { CODEMODE_SOURCE_GRAMMAR } from "pi-codemode/source";
-import type { ToolDefinition, ToolLoadout, ToolLoadoutChanges, ToolNamespace } from "../../core/extensions/types.ts";
-import { SETTINGS_DEFAULTS } from "../../shared/settings-defaults.ts";
+import type { ToolDefinition, ToolLoadout, ToolLoadoutChanges, ToolNamespace } from "../../core/extensions/contract/types.ts";
+import { SETTINGS_DEFAULTS } from "../../shared/settings/settings-defaults.ts";
 import type { CodemodeMode } from "../../settings/settings-manager.ts";
 import { wrapToolDefinition } from "../../tools/tool-definition-wrapper.ts";
 // The sandbox runtime (execute.ts) is deferred to the first tool call via a dynamic import.
@@ -204,19 +209,45 @@ export function createCodemodeDescription(
 
 /**
  * The field names of an object schema, `{ output, exit_code, full_output_path? }`, with the fields of
- * object-typed fields `depth` levels deep: `{ content, structuredContent?: { results } }`. Undefined
- * for other schemas.
+ * object-typed fields `depth` levels deep: `{ content, structuredContent?: { results } }`, and the
+ * value of `const` fields: `{ action: "start", id }`. Undefined for other schemas. Local `$ref`s resolve
+ * against `root`.
  */
-function describeFields(schema: unknown, depth: number): string | undefined {
-	if (typeof schema !== "object" || schema === null) return undefined;
-	const { type, properties, required } = schema as Record<string, unknown>;
+function describeFields(schema: unknown, root: CodemodeJsonSchema, depth: number): string | undefined {
+	const resolved = followRef(schema, root);
+	if (typeof resolved !== "object" || resolved === null) return undefined;
+	const { type, properties, required } = resolved as Record<string, unknown>;
 	if (type !== "object" || typeof properties !== "object" || properties === null) return undefined;
 	const requiredNames = new Set(Array.isArray(required) ? required : []);
 	const fields = Object.entries(properties).map(([name, field]) => {
-		const nested = depth > 0 ? describeFields(field, depth - 1) : undefined;
+		const constValue = (followRef(field, root) as Record<string, unknown> | null)?.const;
+		const nested =
+			constValue !== undefined
+				? JSON.stringify(constValue)
+				: depth > 0
+					? describeFields(field, root, depth - 1)
+					: undefined;
 		return `${name}${requiredNames.has(name) ? "" : "?"}${nested ? `: ${nested}` : ""}`;
 	});
 	return `{ ${fields.join(", ")} }`;
+}
+
+/**
+ * The subschema the local `$ref` chain of `schema` names in `root`, so MCP output schemas that put their models in
+ * `$defs` still show field names. Remote, missing, and cyclic references stop at the schema holding them.
+ */
+function followRef(schema: unknown, root: CodemodeJsonSchema): unknown {
+	const seen = new Set<unknown>();
+	let current = schema;
+	while (typeof current === "object" && current !== null && !seen.has(current)) {
+		const ref = (current as Record<string, unknown>).$ref;
+		if (typeof ref !== "string") break;
+		const target = resolveSchemaRef(ref, root);
+		if (target === undefined) break;
+		seen.add(current);
+		current = target;
+	}
+	return current;
 }
 
 /**
@@ -226,7 +257,7 @@ function describeFields(schema: unknown, depth: number): string | undefined {
 function describeOutput(schema: CodemodeJsonSchema | undefined): string {
 	const type = renderToolOutputType(schema);
 	if (type === "string") return "a string";
-	const fields = describeFields(schema, 1);
+	const fields = schema === undefined ? undefined : describeFields(schema, schema, 1);
 	return `\`${fields ?? type.replace(/\s+/g, " ")}\``;
 }
 

@@ -8,13 +8,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Container, TuiMainScreen } from "pi-tui";
-import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
-import type { InteractiveEditorHost, InteractiveEventHost } from "../src/modes/interactive/interactive-host.ts";
+import { CustomEditor } from "../src/modes/interactive/components/editors/custom-editor.ts";
+import type { InteractiveEditorHost, InteractiveEventHost } from "../src/modes/interactive/mode/interactive-host.ts";
 import {
 	addMessageToChat,
 	handleEvent,
 	setupKeyHandlers,
-} from "../src/modes/interactive/interactive-controller.ts";
+} from "../src/modes/interactive/mode/interactive-controller.ts";
 import {
 	clearAllQueues,
 	getAllQueuedMessages,
@@ -22,7 +22,7 @@ import {
 	restoreQueuedMessagesToEditor,
 	showStatus,
 	queueCompactionMessage,
-} from "../src/modes/interactive/interactive-ui-helpers.ts";
+} from "../src/modes/interactive/mode/interactive-ui-helpers.ts";
 import { KeybindingsManager } from "../src/settings/keybindings.ts";
 import { getEditorTheme, initTheme } from "../src/ui-kit/theme/theme.ts";
 
@@ -319,7 +319,7 @@ test("editor submit while streaming steers through session.prompt", async () => 
 	};
 
 	// Use the exported submit handler wiring instead of the full setup (which needs more UI).
-	const { setupEditorSubmitHandler } = await import("../src/modes/interactive/interactive-controller.ts");
+	const { setupEditorSubmitHandler } = await import("../src/modes/interactive/mode/interactive-controller.ts");
 	setupEditorSubmitHandler(host);
 	editor.setText("steer me");
 	await editor.onSubmit?.("steer me");

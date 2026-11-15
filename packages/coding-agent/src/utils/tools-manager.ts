@@ -4,8 +4,8 @@ import { arch, platform } from "os";
 import { join } from "path";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
-import { getBinDir, VERSION } from "../utils/config.ts";
-import { isTruthyEnvFlag } from "./env.ts";
+import { getBinDir, VERSION } from "./storage/config.ts";
+import { isTruthyEnvFlag } from "./process/env.ts";
 import { getPiUserAgent } from "./client-identity.ts";
 
 const TOOLS_DIR = getBinDir();

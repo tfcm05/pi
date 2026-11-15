@@ -18,9 +18,9 @@ import type {
 	TranscriptContext,
 	Usage,
 } from "../types.ts";
-import { createAssistantMessageEventStream } from "../utils/event-stream.ts";
-import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
-import { getSystemMessageText } from "../utils/text.ts";
+import { createAssistantMessageEventStream } from "../utils/wire/event-stream.ts";
+import { ToolCallArgumentsStream } from "../utils/wire/streaming-json.ts";
+import { getSystemMessageText } from "../utils/wire/text.ts";
 
 const DEFAULT_API = "faux";
 const DEFAULT_PROVIDER = "faux";

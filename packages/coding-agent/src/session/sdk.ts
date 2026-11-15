@@ -2,18 +2,18 @@ import { join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "pi-agent-core";
 import { clampThinkingLevel, type Message, type Model, type ModelsSimpleStreamOptions } from "pi-ai";
 import { streamSimple } from "pi-ai/compat";
-import { getAgentDir } from "../utils/config.ts";
-import { resolvePath } from "../utils/paths.ts";
-import { AgentSession } from "./agent-session.ts";
-import { formatNoModelsAvailableMessage } from "../models/auth-guidance.ts";
+import { getAgentDir } from "../utils/storage/config.ts";
+import { resolvePath } from "../utils/storage/paths.ts";
+import { AgentSession } from "./agent/agent-session.ts";
+import { formatNoModelsAvailableMessage } from "../models/auth/auth-guidance.ts";
 import { CacheWarmer } from "../models/observability/cache-warmer.ts";
 import { getClientIdentity } from "../utils/client-identity.ts";
-import { DEFAULT_THINKING_LEVEL } from "../shared/defaults.ts";
+import { DEFAULT_THINKING_LEVEL } from "../shared/settings/defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "../core/extensions/index.ts";
-import { createToolNameMatcher } from "../shared/mcp-servers.ts";
-import { convertToLlm } from "../shared/messages.ts";
-import { findInitialModel } from "../models/model-resolver.ts";
-import { ModelRuntime } from "../models/model-runtime.ts";
+import { createToolNameMatcher } from "../shared/view/mcp-servers.ts";
+import { convertToLlm } from "../shared/schema/messages.ts";
+import { findInitialModel } from "../models/catalog/model-resolver.ts";
+import { ModelRuntime } from "../models/routing/model-runtime.ts";
 import type { ResourceLoader } from "../resources/resource-loader.ts";
 import { DefaultResourceLoader } from "../resources/resource-loader.ts";
 import { getDefaultSessionDir, SessionManager } from "../persistence/session-manager.ts";
@@ -24,7 +24,7 @@ import {
 	isToolModifier,
 	SettingsManager,
 } from "../settings/settings-manager.ts";
-import { time } from "../utils/timings.ts";
+import { time } from "../utils/process/timings.ts";
 import {
 	createBashTool,
 	createCodingTools,
@@ -37,7 +37,7 @@ import {
 	createWriteTool,
 	withFileMutationQueue,
 } from "../tools/index.ts";
-import { getBranchSelection } from "../models/virtual-models.ts";
+import { getBranchSelection } from "../models/routing/virtual-models.ts";
 
 // Preserve the pre-0.81 fallback for extensions that construct Agent instances
 // or invoke low-level agent loops without supplying streamFn. Agent core remains

@@ -1,5 +1,5 @@
 import type { AssistantMessage } from "pi-ai";
-import type { SessionEntry } from "../../shared/session-entry.ts";
+import type { SessionEntry } from "../../shared/schema/session-entry.ts";
 
 /**
  * Prompt-cache TTL: idle gaps longer than this are worth mentioning as the

@@ -2,34 +2,34 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "pi-tui";
 import chalk from "chalk";
-import { CONFIG_DIR_NAME, LEGACY_PACKAGE_SCOPES } from "../utils/config.ts";
+import { CONFIG_DIR_NAME, LEGACY_PACKAGE_SCOPES } from "../utils/storage/config.ts";
 import type { Theme } from "../ui-kit/theme/theme.ts";
 import { themeRuntime } from "../ui-kit/theme/theme-runtime.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 
-import { canonicalizePath, isLocalPath, resolvePath } from "../utils/paths.ts";
-import { stripBom } from "../utils/text.ts";
+import { canonicalizePath, isLocalPath, resolvePath } from "../utils/storage/paths.ts";
+import { stripBom } from "../utils/render/text.ts";
 import { createEventBus, type EventBus } from "../utils/event-bus.ts";
 import {
 	clearExtensionCache,
 	createExtensionRuntime,
 	loadExtensionFromFactory,
 	loadExtensionsCached,
-} from "../core/extensions/loader.ts";
+} from "../core/extensions/host/loader.ts";
 import type {
 	Extension,
 	ExtensionFactory,
 	ExtensionRuntime,
 	InlineExtension,
 	LoadExtensionsResult,
-} from "../core/extensions/types.ts";
-import { findGitPaths } from "../shared/footer-data-provider.ts";
+} from "../core/extensions/contract/types.ts";
+import { findGitPaths } from "../shared/view/footer-data-provider.ts";
 import { DefaultPackageManager, type PathMetadata, type ResolvedResource } from "../packages/package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
-import type { SettingsPort } from "../shared/settings-port.ts";
+import type { SettingsPort } from "../shared/settings/settings-port.ts";
 import type { Skill } from "./skills.ts";
 import { loadSkills } from "./skills.ts";
 import {
@@ -38,8 +38,8 @@ import {
 	getSyntheticPathSource,
 	isSyntheticPath,
 	type SourceInfo,
-} from "../shared/source-info.ts";
-import { resetTimings } from "../utils/timings.ts";
+} from "../shared/view/source-info.ts";
+import { resetTimings } from "../utils/process/timings.ts";
 
 export interface ResourceExtensionPaths {
 	skillPaths?: Array<{ path: string; metadata: PathMetadata }>;

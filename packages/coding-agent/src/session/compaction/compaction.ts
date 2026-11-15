@@ -27,13 +27,13 @@ import {
 	estimateMessageTokens,
 	type ContextUsageEstimate,
 	estimateContextTokens as estimateContextTokensAi,
-} from "pi-ai/utils/estimate";
+} from "pi-ai/utils/catalog/estimate";
 import type {
 	CompactionPreparation,
 	CompactionResult,
 	ResolvedCompactionSettings,
-} from "../../shared/compaction-types.ts";
-import { convertToLlm } from "../../shared/messages.ts";
+} from "../../shared/schema/compaction-types.ts";
+import { convertToLlm } from "../../shared/schema/messages.ts";
 import {
 	buildSessionProjection,
 	type CompactionEntry,

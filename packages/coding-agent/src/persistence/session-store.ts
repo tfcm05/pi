@@ -13,8 +13,8 @@ import {
 	writeFileSync,
 } from "fs";
 import { StringDecoder } from "string_decoder";
-import { normalizePath } from "../utils/paths.ts";
-import type { FileEntry, SessionEntry, SessionHeader } from "../shared/session-entry.ts";
+import { normalizePath } from "../utils/storage/paths.ts";
+import type { FileEntry, SessionEntry, SessionHeader } from "../shared/schema/session-entry.ts";
 import { buildContextEntries } from "./session-context-entries.ts";
 
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;

@@ -1,8 +1,8 @@
 import { calculateCost } from "../models.ts";
 import type { ClassifierApi, ClassifierModel, ClassifierOptions, ProviderHeaders, Usage } from "../types.ts";
-import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
+import { headersToRecord, providerHeadersToRecord } from "../utils/http/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
+import { retryProviderRequest } from "../utils/http/provider-retry.ts";
 
 /** An HTTP failure in the shape `retryProviderRequest` and `normalizeProviderError` understand. */
 export interface ClassifierHttpError extends Error {

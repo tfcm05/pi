@@ -6,19 +6,19 @@
  */
 
 
-import type { AgentSessionRuntimeDiagnostic } from "./shared/diagnostics.ts";
-import { isTruthyEnvFlag } from "./utils/env.ts";
+import type { AgentSessionRuntimeDiagnostic } from "./shared/view/diagnostics.ts";
+import { isTruthyEnvFlag } from "./utils/process/env.ts";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "pi-ai";
 import { setCapabilityOverrides } from "pi-tui";
 import chalk from "chalk";
-import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
+import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/input/args.ts";
 import {
 	type AuthCheckResult,
 	checkProviderAuth,
 	createAuthCheckModelRuntime,
 	getProviderCredential,
-} from "./cli/auth-check.ts";
+} from "./cli/commands/auth-check.ts";
 import {
 	type AuthCommand,
 	AuthCommandError,
@@ -28,39 +28,41 @@ import {
 	parseAuthCommand,
 	printAuthCommandHelp,
 	validateAuthCommandArgs,
-} from "./cli/auth-command.ts";
-import { resolveCredentialForPrint } from "./cli/credential-print.ts";
-import { processFileArguments } from "./cli/file-processor.ts";
-import { buildInitialMessage } from "./cli/initial-message.ts";
-import { listModels } from "./cli/list-models.ts";
-import { createProjectTrustContext, resolveProjectTrustedWithExtensions } from "./cli/project-trust.ts";
-import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./utils/config.ts";
-import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./session/agent-session-runtime.ts";
+} from "./cli/commands/auth-command.ts";
+import { resolveCredentialForPrint } from "./cli/commands/credential-print.ts";
+import { processFileArguments } from "./cli/input/file-processor.ts";
+import { buildInitialMessage } from "./cli/input/initial-message.ts";
+import { listModels } from "./cli/commands/list-models.ts";
+import { createProjectTrustContext, resolveProjectTrustedWithExtensions } from "./cli/commands/project-trust.ts";
+import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./utils/storage/config.ts";
+import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./session/agent/runtime.ts";
 import {
 	createAgentSessionServices,
-} from "./session/agent-session-services.ts";
-import { formatNoModelsAvailableMessage } from "./models/auth-guidance.ts";
-import { AuthStorage, ReadOnlyAuthStorage } from "./models/auth-storage.ts";
-import type { InlineExtension } from "./core/extensions/types.ts";
+} from "./session/agent/services.ts";
+import { formatNoModelsAvailableMessage } from "./models/auth/auth-guidance.ts";
+import { AuthStorage, ReadOnlyAuthStorage } from "./models/auth/auth-storage.ts";
+import type { InlineExtension } from "./core/extensions/contract/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./models/observability/http-dispatcher.ts";
-import { resolveCliModel, resolveModelScope, type ScopedModel } from "./models/model-resolver.ts";
-import { ModelRuntime } from "./models/model-runtime.ts";
-import { restoreStdout, takeOverStdout } from "./utils/output-guard.ts";
+import { resolveCliModel, resolveModelScope, type ScopedModel } from "./models/catalog/model-resolver.ts";
+import { ModelRuntime } from "./models/routing/model-runtime.ts";
+import { restoreStdout, takeOverStdout } from "./utils/storage/output-guard.ts";
 import { type AppMode } from "./settings/project-trust.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "./session/sdk.ts";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdIssue,
+	getMissingSessionCwdOptions,
+	type MissingSessionCwdChoice,
 	MissingSessionCwdError,
 	type SessionCwdIssue,
 } from "./persistence/session-cwd.ts";
 import { assertValidSessionId, SessionManager } from "./persistence/session-manager.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./settings/settings-diagnostics.ts";
 import { SettingsManager } from "./settings/settings-manager.ts";
-import { printTimings, resetTimings, time } from "./utils/timings.ts";
+import { printTimings, resetTimings, time } from "./utils/process/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./settings/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
-import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
+import { loadMcpCommand } from "./extensions/mcp/transport/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 type ThemeApi = typeof import("./ui-kit/theme/theme.ts");
 let themeApi: ThemeApi | undefined;
@@ -73,7 +75,7 @@ async function ensureThemeApi(): Promise<ThemeApi> {
 function stopThemeWatcher(): void {
 	themeApi?.stopThemeWatcher();
 }
-import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
+import { isLocalPath, normalizePath, resolvePath } from "./utils/storage/paths.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
 
@@ -413,7 +415,7 @@ export async function createSessionManager(
 
 	if (parsed.resume) {
 		try {
-			const { selectSession } = await import("./cli/session-picker.ts");
+			const { selectSession } = await import("./cli/commands/session-picker.ts");
 			const selectedPath = await selectSession(
 				(onProgress, signal) => SessionManager.list(cwd, sessionDir, onProgress, signal),
 				(onProgress, signal) => SessionManager.listAll(sessionDir, onProgress, signal),
@@ -560,12 +562,13 @@ function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | u
 async function promptForMissingSessionCwd(
 	issue: SessionCwdIssue,
 	settingsManager: SettingsManager,
-): Promise<string | undefined> {
+): Promise<MissingSessionCwdChoice | undefined> {
 	const { showStartupSelector } = await import("./cli/startup-ui.ts");
-	return showStartupSelector(settingsManager, formatMissingSessionCwdPrompt(issue), [
-		{ label: "Continue", value: issue.fallbackCwd },
-		{ label: "Cancel", value: undefined },
-	]);
+	return showStartupSelector(
+		settingsManager,
+		formatMissingSessionCwdPrompt(issue),
+		getMissingSessionCwdOptions(issue),
+	);
 }
 
 export interface MainOptions {
@@ -575,7 +578,7 @@ export interface MainOptions {
 export async function main(args: string[], options?: MainOptions) {
 
 	if (isTruthyEnvFlag(process.env.PI_PERF_PROBE)) {
-		const { installPerfProbePrinter } = await import("./utils/perf-probe.ts");
+		const { installPerfProbePrinter } = await import("./utils/process/perf-probe.ts");
 		installPerfProbePrinter();
 	}
 	resetTimings();
@@ -597,7 +600,7 @@ export async function main(args: string[], options?: MainOptions) {
 		cleanupManagedInstall,
 		handleConfigCommand,
 		handlePackageCommand,
-	} = await import("./cli/package-command.ts");
+	} = await import("./cli/commands/package-command.ts");
 	cleanupManagedInstall();
 
 	let cwd: string;
@@ -699,11 +702,19 @@ export async function main(args: string[], options?: MainOptions) {
 	const missingSessionCwdIssue = getMissingSessionCwdIssue(sessionManager, cwd);
 	if (missingSessionCwdIssue) {
 		if (appMode === "interactive") {
-			const selectedCwd = await promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager);
-			if (!selectedCwd) {
-				process.exit(0);
+			const sessionFile = missingSessionCwdIssue.sessionFile!;
+			const choice = await promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager);
+			switch (choice) {
+				case "continue":
+					sessionManager = SessionManager.open(sessionFile, sessionDir, missingSessionCwdIssue.fallbackCwd);
+					break;
+				// Fork like `--session <id>` from another project, so the choice sticks without rewriting history.
+				case "fork":
+					sessionManager = forkSessionOrExit(sessionFile, missingSessionCwdIssue.fallbackCwd, sessionDir);
+					break;
+				case undefined:
+					process.exit(0);
 			}
-			sessionManager = SessionManager.open(missingSessionCwdIssue.sessionFile!, sessionDir, selectedCwd);
 		} else {
 			console.error(chalk.red(new MissingSessionCwdError(missingSessionCwdIssue).message));
 			process.exit(1);
@@ -957,8 +968,8 @@ export async function main(args: string[], options?: MainOptions) {
 		const { runRpcMode } = await import("./modes/rpc/rpc-mode.ts");
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
-		const { InteractiveMode } = await import("./modes/interactive/interactive-mode.ts");
-		const controller = await import("./modes/interactive/interactive-controller.ts");
+		const { InteractiveMode } = await import("./modes/interactive/mode/interactive-mode.ts");
+		const controller = await import("./modes/interactive/mode/interactive-controller.ts");
 		const interactiveMode = new InteractiveMode(runtime, {
 			migratedProviders,
 			startupDiagnostics,

@@ -1,7 +1,7 @@
 import { registerBunOAuthFlows } from "pi-ai/bun-oauth";
 // Bun loads .wasm imports as files: embedded in compiled executables, evaluating to a readable path.
 import quickjsWasmPath from "quickjs-wasi/quickjs.wasm";
-import { APP_NAME, setEmbeddedQuickJSWasmPath } from "../utils/config.ts";
+import { APP_NAME, setEmbeddedQuickJSWasmPath } from "../utils/storage/config.ts";
 
 process.title = APP_NAME;
 process.emitWarning = (() => {}) as typeof process.emitWarning;

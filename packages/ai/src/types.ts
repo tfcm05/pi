@@ -17,8 +17,8 @@ import type {
 	ThinkingLevel,
 	ThinkingLevelMap,
 } from "./providers/model-schema.ts";
-import type { AssistantMessageDiagnostic } from "./utils/diagnostics.ts";
-import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
+import type { AssistantMessageDiagnostic } from "./utils/wire/diagnostics.ts";
+import type { AssistantMessageEventStream } from "./utils/wire/event-stream.ts";
 import type { ClientIdentity } from "./utils/identity.ts";
 
 export type {
@@ -46,7 +46,7 @@ export type {
 	ThinkingLevel,
 	ThinkingLevelMap,
 } from "./providers/model-schema.ts";
-export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
+export type { AssistantMessageEventStream } from "./utils/wire/event-stream.ts";
 
 export type KnownApi = "openai-completions" | "openai-responses" | "anthropic-messages";
 

@@ -1,5 +1,5 @@
-import { APP_NAME, CONFIG_DIR_NAME } from "../utils/config.ts";
-import { SETTINGS_DEFAULTS } from "../shared/settings-defaults.ts";
+import { APP_NAME, CONFIG_DIR_NAME } from "../utils/storage/config.ts";
+import { SETTINGS_DEFAULTS } from "../shared/settings/settings-defaults.ts";
 import type { DefaultProjectTrust } from "./settings-manager.ts";
 import {
 	getProjectTrustOptions,

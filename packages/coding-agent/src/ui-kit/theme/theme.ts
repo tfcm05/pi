@@ -24,7 +24,7 @@ import {
 } from "pi-tui";
 import type { TerminalTheme, ThemeAppearance } from "./theme-appearance.ts";
 import chalk from "chalk";
-import { getCustomThemesDir, getThemesDir } from "../../utils/config.ts";
+import { getCustomThemesDir, getThemesDir } from "../../utils/storage/config.ts";
 import { readGlobalTheme, setGlobalTheme } from "./theme-global.ts";
 /** Structural theme provenance; compatible with core ThemeSourceInfo without importing core. */
 export interface ThemeSourceInfo {
@@ -34,9 +34,9 @@ export interface ThemeSourceInfo {
 	origin: "package" | "top-level";
 	baseDir?: string;
 }
-import { closeWatcher, watchWithErrorHandler } from "../../utils/fs-watch.ts";
-import { highlight, supportsLanguage } from "../../utils/syntax-highlight.ts";
-import { stripBom } from "../../utils/text.ts";
+import { closeWatcher, watchWithErrorHandler } from "../../utils/storage/fs-watch.ts";
+import { highlight, supportsLanguage } from "../../utils/render/syntax-highlight.ts";
+import { stripBom } from "../../utils/render/text.ts";
 import { generateSystemThemeColors, SYSTEM_THEME_NAME, terminalAppearance } from "./system-theme.ts";
 import {
 	type ResolvedThemeColorValues,

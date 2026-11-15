@@ -14,7 +14,7 @@ import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
-} from "../../shared/messages.ts";
+} from "../../shared/schema/messages.ts";
 import type { ReadonlySessionManager, SessionEntry } from "../../persistence/session-manager.ts";
 import { completeSummarization, estimateTokens, getSummarizationFailure } from "./compaction.ts";
 import {

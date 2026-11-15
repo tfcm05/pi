@@ -10,8 +10,8 @@ import { Text } from "pi-tui";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
-import type { GrepToolDetails } from "../tool-details.ts";
-import { getTextOutput, invalidArgText, shortenPath, str } from "../render-utils.ts";
+import type { GrepToolDetails } from "./tool-details.ts";
+import { getTextOutput, invalidArgText, shortenPath, str } from "./render-utils.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 
 function formatGrepCall(

@@ -3,12 +3,12 @@ import {
 	AltScreenSearchIndex,
 	type AltScreenSearchMatch,
 	getAltScreenSearchMatchKey,
-} from "./alt-screen-search.ts";
-import { componentParent, linkComponentParent } from "./component-tree.ts";
-import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
-import { ScrollView } from "./components/scroll-view.ts";
-import { getKeybindings } from "./keybindings.ts";
-import { isKeyRelease } from "./keys.ts";
+} from "./terminal/alt-screen-search.ts";
+import { componentParent, linkComponentParent } from "./render/component-tree.ts";
+import { AltScreenFlashContainer } from "./components/feedback/alt-screen-flash.ts";
+import { ScrollView } from "./components/layout/scroll-view.ts";
+import { getKeybindings } from "./input/keybindings.ts";
+import { isKeyRelease } from "./input/keys.ts";
 import {
 	getLayoutBoxesAt,
 	getScrollbarGeometry,
@@ -20,21 +20,21 @@ import {
 	realignScrollViewContent,
 	renderLayoutFrame,
 	type ScrollbarGeometry,
-} from "./layout.ts";
-import { getLayoutNode } from "./layout-node.ts";
-import type { Terminal } from "./terminal.ts";
+} from "./render/layout.ts";
+import { getLayoutNode } from "./render/layout-node.ts";
+import type { Terminal } from "./terminal/terminal.ts";
 import {
 	deleteAllKittyPlacements,
 	getCapabilities,
 	getKittyImagePlacementRows,
 	type ImageProtocol,
 	isImageLine,
-} from "./terminal-image.ts";
+} from "./terminal/terminal-image.ts";
 import {
 	type CachedKittyImage,
 	deleteKittyImagesForProtocol,
 	prepareKittyScreen,
-} from "./kitty-image-lifecycle.ts";
+} from "./terminal/kitty-image-lifecycle.ts";
 import {
 	type Component,
 	Container,
@@ -62,7 +62,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "./utils.ts";
-import { WheelScrollAccelerator, type WheelScrollLines } from "./wheel-scroll.ts";
+import { WheelScrollAccelerator, type WheelScrollLines } from "./input/wheel-scroll.ts";
 
 const ENTER_ALT_SCREEN = "\x1b[?1049h";
 const EXIT_ALT_SCREEN = "\x1b[?1049l";

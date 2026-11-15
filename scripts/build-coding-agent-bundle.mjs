@@ -169,8 +169,8 @@ const mainResult = await build({
 // Bedrock / AWS lazy API was removed from this fork; anchor lazy sidecars on the
 // OAuth loader chunk that still ships with the main split bundle.
 const oauthLoaderOutput = findContainingOutput(mainResult.metafile, "packages/ai/dist/auth/oauth/load.js");
-const imageResizeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/image-resize.js");
-const configOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/config.js");
+const imageResizeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/image/image-resize.js");
+const configOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/storage/config.js");
 const themeRuntimeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/ui-kit/theme/theme-runtime.js");
 const lazyOutDir = dirname(oauthLoaderOutput);
 

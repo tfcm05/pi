@@ -31,11 +31,11 @@ import type {
 	TranscriptContext,
 	Usage,
 } from "../types.ts";
-import type { AssistantMessageEventStream } from "../utils/event-stream.ts";
-import { shortHash } from "../utils/hash.ts";
-import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
-import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
-import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
+import type { AssistantMessageEventStream } from "../utils/wire/event-stream.ts";
+import { shortHash } from "../utils/wire/hash.ts";
+import { sanitizeSurrogates } from "../utils/wire/sanitize-unicode.ts";
+import { ToolCallArgumentsStream } from "../utils/wire/streaming-json.ts";
+import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/wire/text.ts";
 import { resolveTranscript, resolveTranscriptTools, type TranscriptToolSupport } from "../utils/transcript.ts";
 import {
 	appendGrammarToolInputJsonDelta,

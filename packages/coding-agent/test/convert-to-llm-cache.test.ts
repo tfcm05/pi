@@ -13,8 +13,8 @@ import {
 	createCustomMessage,
 	invalidateConvertToLlmCacheForMessage,
 	type BashExecutionMessage,
-} from "../src/shared/messages.ts";
-import { perfProbe, resetPerfProbe } from "../src/utils/perf-probe.ts";
+} from "../src/shared/schema/messages.ts";
+import { perfProbe, resetPerfProbe } from "../src/utils/process/perf-probe.ts";
 
 const USAGE: Usage = {
 	input: 1,

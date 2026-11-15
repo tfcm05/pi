@@ -3,7 +3,7 @@
  * Must not import `theme.ts` in any form, including its type.
  */
 
-import { LEGACY_PACKAGE_SCOPES } from "../../utils/config.ts";
+import { LEGACY_PACKAGE_SCOPES } from "../../utils/storage/config.ts";
 // Use globalThis to share theme across module loaders (node + jiti in dev mode).
 // Published extensions may still read a scoped key from a peer copy. The unscoped
 // key is the one this process writes. Retired scopes are absent from LEGACY_PACKAGE_SCOPES.

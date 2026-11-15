@@ -11,7 +11,7 @@ import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { CodeHighlighter, getLanguageFromPath, highlightCode } from "../../ui-kit/theme/theme-highlight.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
-import { normalizeDisplayText, renderToolPath, replaceTabs, str } from "../render-utils.ts";
+import { normalizeDisplayText, renderToolPath, replaceTabs, str } from "./render-utils.ts";
 
 type WriteHighlightCache = {
 	rawPath: string | null;

@@ -35,21 +35,21 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "../types.ts";
-import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
-import { AssistantMessageEventStream } from "../utils/event-stream.ts";
-import { shortHash } from "../utils/hash.ts";
-import { headersToRecord } from "../utils/headers.ts";
+import { formatProviderError, normalizeProviderError } from "../utils/http/error-body.ts";
+import { AssistantMessageEventStream } from "../utils/wire/event-stream.ts";
+import { shortHash } from "../utils/wire/hash.ts";
+import { headersToRecord } from "../utils/http/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import {
 	applyOpenRouterReportedCost,
 	isOpenRouterModel,
 	type OpenRouterUsageAccounting,
-} from "../utils/openrouter-cost.ts";
-import { getProviderEnvValue } from "../utils/provider-env.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
-import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
-import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
-import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
+} from "../utils/catalog/openrouter-cost.ts";
+import { getProviderEnvValue } from "../utils/catalog/provider-env.ts";
+import { retryProviderRequest } from "../utils/http/provider-retry.ts";
+import { sanitizeSurrogates } from "../utils/wire/sanitize-unicode.ts";
+import { ToolCallArgumentsStream } from "../utils/wire/streaming-json.ts";
+import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/wire/text.ts";
 import {
 	getDeclaredTools,
 	resolveTranscript,

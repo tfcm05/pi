@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
-import { BlockTokenCache, isSelfContainedParagraph } from "../src/components/markdown-block-cache.ts";
+import { Markdown, type MarkdownTheme } from "../src/components/text/markdown.ts";
+import { BlockTokenCache, isSelfContainedParagraph } from "../src/components/text/markdown-block-cache.ts";
 
 /** Identity theme: assertions are about layout and structure, never color. */
 const identity = (text: string): string => text;

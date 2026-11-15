@@ -6,7 +6,7 @@ import type {
 	ClassifierQuestion,
 	ClassifierResult,
 } from "../types.ts";
-import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
+import { formatProviderError, normalizeProviderError } from "../utils/http/error-body.ts";
 import {
 	type ClassifierHttpError,
 	isRecord,

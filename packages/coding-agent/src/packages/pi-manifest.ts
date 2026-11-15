@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { stripBom } from "../utils/text.ts";
+import { stripBom } from "../utils/render/text.ts";
 
 export interface PiManifest {
 	extensions?: string[];

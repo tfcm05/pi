@@ -35,17 +35,17 @@ import { join, resolve } from "node:path";
 import { createMcpToolName } from "pi-mcp";
 import type { SelectItem } from "pi-tui";
 import type { TSchema } from "typebox";
-import { getAgentDir } from "../../utils/config.ts";
+import { getAgentDir } from "../../utils/storage/config.ts";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionFactory,
 	ToolDefinition,
-} from "../../core/extensions/types.ts";
-import { mcpNamespace } from "../../shared/mcp-servers.ts";
-import type { ModelRegistry } from "../../models/model-registry.ts";
-import { openBrowser } from "../../utils/open-browser.ts";
+} from "../../core/extensions/contract/types.ts";
+import { mcpNamespace } from "../../shared/view/mcp-servers.ts";
+import type { ModelRegistry } from "../../models/catalog/model-registry.ts";
+import { openBrowser } from "../../utils/process/open-browser.ts";
 import { CODEMODE_TOOL_NAME } from "../codemode/tool.ts";
 import { TOOL_SEARCH_TOOL_NAME } from "../tool-search/tool.ts";
 import {
@@ -57,20 +57,21 @@ import {
 	type McpServerEntry,
 	updateMcpServerConfig,
 } from "./config.ts";
-import type { McpOAuthCredentialStore, McpSignInPrompt } from "./oauth.ts";
+import type { McpOAuthCredentialStore, McpSignInPrompt } from "./surface/oauth.ts";
 import {
 	createMcpResourceToolDefinitions,
 	LIST_MCP_RESOURCE_TEMPLATES_TOOL,
 	LIST_MCP_RESOURCES_TOOL,
 	READ_MCP_RESOURCE_TOOL,
-} from "./resources.ts";
-import { loadMcpRuntime } from "./runtime.lazy.ts";
-import type * as McpRuntime from "./runtime.ts";
-import type { McpServerConnection, McpServerLog, McpTransportFactory } from "./runtime.ts";
-import { createMcpToolDefinition, createMcpToolRenderers, type McpToolDetails } from "./tools.ts";
-import type { McpMenu, McpUi } from "./ui.ts";
+} from "./surface/resources.ts";
+import { loadMcpRuntime } from "./transport/runtime.lazy.ts";
+import type * as McpRuntime from "./transport/runtime.ts";
+import type { McpServerConnection, McpServerLog, McpTransportFactory } from "./transport/runtime.ts";
+import { createMcpToolDefinition, createMcpToolRenderers, type McpToolDetails } from "./surface/tools.ts";
+import type { McpMenu, McpUi } from "./surface/ui.ts";
+import { sliceHead } from "../../tools/truncate.ts";
 
-export type { McpTransportFactory } from "./runtime.ts";
+export type { McpTransportFactory } from "./transport/runtime.ts";
 
 export interface McpExtensionOptions {
 	/** Defaults to reading `mcp.json` from the agent directory and the trusted project. */
@@ -178,7 +179,7 @@ function serversSectionIntro(reaches: ReadonlySet<string>): string {
 
 function truncate(text: string, max: number): string {
 	if (text.length <= max) return text;
-	return max <= 1 ? "" : `${text.slice(0, max - 1).trimEnd()}…`;
+	return max <= 1 ? "" : `${sliceHead(text, max - 1).trimEnd()}…`;
 }
 
 /** What the `mcp_servers` section needs of a server. */
@@ -1090,7 +1091,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const { signal } = session;
 			let failure: string | undefined;
 			if (ctx.mode === "tui") {
-				await (await import("./ui.ts")).showMcpManager(ctx, async (ui) => {
+				await (await import("./surface/ui.ts")).showMcpManager(ctx, async (ui) => {
 					failure = await signInWithUi(ui, server);
 				});
 			} else {
@@ -1289,7 +1290,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			handler: async (args, ctx) => {
 				const [action, name, ...extra] = args.trim().split(/\s+/).filter(Boolean);
 				if (action === undefined) {
-					if (ctx.mode === "tui") await (await import("./ui.ts")).showMcpManager(ctx, (ui) => manage(ui, ctx));
+					if (ctx.mode === "tui") await (await import("./surface/ui.ts")).showMcpManager(ctx, (ui) => manage(ui, ctx));
 					else {
 						await pending;
 						ctx.ui.notify(formatStatus(), "info");

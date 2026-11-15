@@ -10,7 +10,7 @@ import {
 } from "pi-telemetry";
 import type { LazyStreamObserver } from "./api/lazy.ts";
 import type { Api, Model } from "./types.ts";
-import { ownedSlice } from "./utils/text.ts";
+import { ownedSlice } from "./utils/wire/text.ts";
 
 const provider = { type: "string", description: "Provider identifier.", required: true } as const;
 const model = { type: "string", description: "Requested model identifier.", required: true } as const;

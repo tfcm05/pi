@@ -9,7 +9,7 @@ export {
 	createBashTool,
 	createBashToolDefinition,
 	createLocalBashOperations,
-} from "./bash.ts";
+} from "./bash/bash.ts";
 export {
 	createEditTool,
 	createEditToolDefinition,
@@ -17,8 +17,8 @@ export {
 	type EditToolDetails,
 	type EditToolInput,
 	type EditToolOptions,
-} from "./edit.ts";
-export { withFileMutationQueue } from "./file-mutation-queue.ts";
+} from "./files/edit.ts";
+export { withFileMutationQueue } from "./files/file-mutation-queue.ts";
 export {
 	createFindTool,
 	createFindToolDefinition,
@@ -26,7 +26,7 @@ export {
 	type FindToolDetails,
 	type FindToolInput,
 	type FindToolOptions,
-} from "./find.ts";
+} from "./files/find.ts";
 export {
 	createGrepTool,
 	createGrepToolDefinition,
@@ -34,7 +34,7 @@ export {
 	type GrepToolDetails,
 	type GrepToolInput,
 	type GrepToolOptions,
-} from "./grep.ts";
+} from "./files/grep.ts";
 export {
 	createLsTool,
 	createLsToolDefinition,
@@ -42,7 +42,7 @@ export {
 	type LsToolDetails,
 	type LsToolInput,
 	type LsToolOptions,
-} from "./ls.ts";
+} from "./files/ls.ts";
 export {
 	createReadTool,
 	createReadToolDefinition,
@@ -50,7 +50,7 @@ export {
 	type ReadToolDetails,
 	type ReadToolInput,
 	type ReadToolOptions,
-} from "./read.ts";
+} from "./files/read.ts";
 export {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -67,17 +67,17 @@ export {
 	type WriteOperations,
 	type WriteToolInput,
 	type WriteToolOptions,
-} from "./write.ts";
+} from "./files/write.ts";
 
 import type { AgentTool } from "pi-agent-core";
 import type { ToolDefinition } from "./tool-protocol.ts";
-import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash.ts";
-import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./edit.ts";
-import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./find.ts";
-import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
-import { createLsTool, createLsToolDefinition, type LsToolOptions } from "./ls.ts";
-import { createReadTool, createReadToolDefinition, type ReadToolOptions } from "./read.ts";
-import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
+import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash/bash.ts";
+import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./files/edit.ts";
+import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./files/find.ts";
+import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./files/grep.ts";
+import { createLsTool, createLsToolDefinition, type LsToolOptions } from "./files/ls.ts";
+import { createReadTool, createReadToolDefinition, type ReadToolOptions } from "./files/read.ts";
+import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } from "./files/write.ts";
 
 export type Tool = AgentTool<any>;
 export type ToolDef = ToolDefinition<any, any>;

@@ -1,10 +1,10 @@
 import type { Usage } from "pi-ai";
-import type { SessionEntry } from "../shared/session-entry.ts";
-import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/usage-totals.ts";
+import type { SessionEntry } from "../shared/schema/session-entry.ts";
+import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/view/usage-totals.ts";
 
 // Aggregation primitives live in shared/ so persistence can maintain footer stats
 // without a persistence→session layer edge. Re-exported here for existing callers.
-export { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/usage-totals.ts";
+export { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/view/usage-totals.ts";
 
 /** Sum of two usages, keeping the optional token splits when either side reports them. */
 export function combineUsage(first: Usage, second: Usage): Usage {

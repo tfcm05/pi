@@ -5,8 +5,8 @@
  * (runtimeHost.session), which matches InteractiveMode.session.
  */
 
-import type { AgentSessionRuntime } from "../session/agent-session-runtime.ts";
-import type { ExtensionCommandContextActions } from "../core/extensions/types.ts";
+import type { AgentSessionRuntime } from "../session/agent/runtime.ts";
+import type { ExtensionCommandContextActions } from "../core/extensions/contract/types.ts";
 
 export function createModeCommandActions(
 	runtimeHost: AgentSessionRuntime,

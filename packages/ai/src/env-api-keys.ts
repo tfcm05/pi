@@ -1,5 +1,5 @@
 import type { ProviderEnv } from "./types.ts";
-import { getProviderEnvValue } from "./utils/provider-env.ts";
+import { getProviderEnvValue } from "./utils/catalog/provider-env.ts";
 
 export const ANTHROPIC_AUTH_TOKEN_ENV = "ANTHROPIC_AUTH_TOKEN";
 export const ANTHROPIC_OAUTH_TOKEN_ENV = "ANTHROPIC_OAUTH_TOKEN";

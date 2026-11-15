@@ -13,8 +13,8 @@ import {
 } from "pi-ai";
 import { randomUUID } from "crypto";
 import { join } from "path";
-import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../utils/config.ts";
-import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../utils/storage/config.ts";
+import { normalizePath, resolvePath } from "../utils/storage/paths.ts";
 import { buildContextEntries, resolveSessionPath, selectContextEntries } from "./session-context-entries.ts";
 import { getDefaultSessionDirPath } from "./session-paths.ts";
 import {
@@ -23,7 +23,7 @@ import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
-} from "../shared/messages.ts";
+} from "../shared/schema/messages.ts";
 import type {
 	BranchSummaryEntry,
 	CompactionEntry,
@@ -41,7 +41,7 @@ import type {
 	SessionMessageEntry,
 	ThinkingLevelChangeEntry,
 	UsageEntry,
-} from "../shared/session-entry.ts";
+} from "../shared/schema/session-entry.ts";
 export const CURRENT_SESSION_VERSION = 3;
 
 /** Session entry types and in-memory projection helpers (disk IO lives in session-store / session-discovery). */
@@ -70,7 +70,7 @@ export type {
 	SessionMessageEntry,
 	ThinkingLevelChangeEntry,
 	UsageEntry,
-} from "../shared/session-entry.ts";
+} from "../shared/schema/session-entry.ts";
 
 /** Tree node for getTree() - defensive copy of session structure */
 export interface SessionTreeNode {

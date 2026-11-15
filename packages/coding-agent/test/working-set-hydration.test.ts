@@ -14,7 +14,7 @@ import {
 	loadWorkingSetFromFile,
 	sessionIndexPath,
 } from "../src/persistence/session-manager.ts";
-import type { SessionEntry } from "../src/shared/session-entry.ts";
+import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 const BLOB = "x".repeat(4096);

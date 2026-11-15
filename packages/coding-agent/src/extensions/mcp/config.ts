@@ -31,14 +31,14 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CONFIG_DIR_NAME } from "../../utils/config.ts";
+import { CONFIG_DIR_NAME } from "../../utils/storage/config.ts";
 import {
 	type McpExposure,
 	type McpServerConfig,
 	mcpNamespace,
 	validateMcpServerConfig,
-} from "../../shared/mcp-servers.ts";
-import { stripBom } from "../../utils/text.ts";
+} from "../../shared/view/mcp-servers.ts";
+import { stripBom } from "../../utils/render/text.ts";
 
 export type {
 	McpExposure,
@@ -46,8 +46,8 @@ export type {
 	McpOAuthConfig,
 	McpServerConfig,
 	McpStdioServerConfig,
-} from "../../shared/mcp-servers.ts";
-export { getMcpToolExposure } from "../../shared/mcp-servers.ts";
+} from "../../shared/view/mcp-servers.ts";
+export { getMcpToolExposure } from "../../shared/view/mcp-servers.ts";
 
 export interface McpServerEntry {
 	name: string;

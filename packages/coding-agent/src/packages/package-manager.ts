@@ -36,7 +36,7 @@ import type { Readable } from "node:stream";
 import ignore from "ignore";
 import { minimatch } from "minimatch";
 import { gt, maxSatisfying, rcompare, satisfies, valid, validRange } from "semver";
-import { CONFIG_DIR_NAME } from "../utils/config.ts";
+import { CONFIG_DIR_NAME } from "../utils/storage/config.ts";
 import { type ChildProcess, type ChildProcessByStdio, spawn, spawnSync } from "node:child_process";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import {
@@ -45,14 +45,14 @@ import {
 	markPathIgnoredByCloudSync,
 	normalizePath,
 	resolvePath,
-} from "../utils/paths.ts";
-import { stripBom } from "../utils/text.ts";
-import { isTruthyEnvFlag } from "../utils/env.ts";
-import { isStdoutTakenOver } from "../utils/output-guard.ts";
+} from "../utils/storage/paths.ts";
+import { stripBom } from "../utils/render/text.ts";
+import { isTruthyEnvFlag } from "../utils/process/env.ts";
+import { isStdoutTakenOver } from "../utils/storage/output-guard.ts";
 import { type PiManifest, type PiManifestResourceField, readPiManifest } from "./pi-manifest.ts";
-import type { SettingsPort } from "../shared/settings-port.ts";
-import type { PackageSource } from "../shared/settings-schema.ts";
-import { BUILTIN_PATH_PREFIX, type SourceScope, type SourcePathMetadata } from "../shared/source-info.ts";
+import type { SettingsPort } from "../shared/settings/settings-port.ts";
+import type { PackageSource } from "../shared/settings/settings-schema.ts";
+import { BUILTIN_PATH_PREFIX, type SourceScope, type SourcePathMetadata } from "../shared/view/source-info.ts";
 
 const NETWORK_TIMEOUT_MS = 10000;
 const UPDATE_CHECK_CONCURRENCY = 4;
@@ -85,8 +85,19 @@ export interface ResolvedPaths {
 
 export type MissingSourceAction = "install" | "skip" | "error";
 
+/** Whether PI_OFFLINE is set; package installs and updates then skip all network access. */
+export function isOfflineModeEnabled(): boolean {
+	return isTruthyEnvFlag(process.env.PI_OFFLINE);
+}
+
 export interface ProgressEvent {
-	type: "start" | "progress" | "complete" | "error";
+	/**
+	 * `start` is followed by exactly one `complete` or `error` for the same source.
+	 * `progress` carries an intermediate message or warning.
+	 * `result` reports an outcome outside that pairing, e.g. one changed package
+	 * after update(): `npm:foo 1.2.0 -> 1.3.0`.
+	 */
+	type: "start" | "progress" | "complete" | "error" | "result";
 	action: "install" | "remove" | "update" | "clone" | "pull";
 	source: string;
 	message?: string;
@@ -160,6 +171,17 @@ interface ConfiguredUpdateSource {
 
 interface NpmUpdateTarget extends ConfiguredUpdateSource {
 	parsed: NpmSource;
+	/** Version installed before the update; undefined when it was not installed. */
+	installedVersion?: string;
+}
+
+/** A configured package whose installed npm version or git commit changed during update(). */
+interface UpdatedPackage extends ConfiguredUpdateSource {
+	type: "npm" | "git";
+	/** npm version or git commit before the update; undefined if it was not installed. */
+	from?: string;
+	/** npm version or git commit after the update. */
+	to?: string;
 }
 
 interface GitUpdateTarget extends ConfiguredUpdateSource {
@@ -1094,7 +1116,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async updateConfiguredSources(sources: ConfiguredUpdateSource[]): Promise<void> {
-		if (isTruthyEnvFlag(process.env.PI_OFFLINE) || sources.length === 0) {
+		if (isOfflineModeEnabled() || sources.length === 0) {
 			return;
 		}
 
@@ -1114,10 +1136,14 @@ export class DefaultPackageManager implements PackageManager {
 			}
 		}
 
-		const npmCheckTasks = npmCandidates.map((entry) => async () => ({
-			entry,
-			shouldUpdate: await this.shouldUpdateNpmSource(entry.parsed, entry.scope),
-		}));
+		const npmCheckTasks = npmCandidates.map((entry) => async () => {
+			const installedPath = this.getManagedNpmInstallPath(entry.parsed, entry.scope);
+			const installedVersion = existsSync(installedPath) ? this.getInstalledNpmVersion(installedPath) : undefined;
+			return {
+				entry: { ...entry, installedVersion },
+				shouldUpdate: await this.shouldUpdateNpmSource(entry.parsed, entry.scope),
+			};
+		});
 		const npmCheckResults = await this.runWithConcurrency(npmCheckTasks, UPDATE_CHECK_CONCURRENCY);
 		const userNpmUpdates: NpmUpdateTarget[] = [];
 		const projectNpmUpdates: NpmUpdateTarget[] = [];
@@ -1139,17 +1165,69 @@ export class DefaultPackageManager implements PackageManager {
 		if (projectNpmUpdates.length > 0) {
 			tasks.push(this.updateNpmBatch(projectNpmUpdates, "project"));
 		}
+		const gitUpdates: UpdatedPackage[] = [];
 		if (gitCandidates.length > 0) {
 			const gitTasks = gitCandidates.map(
 				(entry) => async () =>
 					this.withProgress("update", entry.source, `Updating ${entry.source}...`, async () => {
+						const targetDir = this.getGitInstallPath(entry.parsed, entry.scope);
+						const from = await this.getGitHead(targetDir);
 						await this.updateGit(entry.parsed, entry.scope);
+						const to = await this.getGitHead(targetDir);
+						if (from !== to) {
+							gitUpdates.push({ source: entry.source, type: "git", scope: entry.scope, from, to });
+						}
 					}),
 			);
 			tasks.push(this.runWithConcurrency(gitTasks, GIT_UPDATE_CONCURRENCY).then(() => {}));
 		}
 
 		await Promise.all(tasks);
+
+		const updated: UpdatedPackage[] = [];
+		for (const { entry } of npmCheckResults) {
+			if (entry.scope !== "user" && entry.scope !== "project") continue;
+			const candidate = [...userNpmUpdates, ...projectNpmUpdates].find(
+				(target) => target.source === entry.source && target.scope === entry.scope,
+			);
+			if (!candidate) continue;
+			const installedPath = this.getManagedNpmInstallPath(entry.parsed, entry.scope);
+			const to = existsSync(installedPath) ? this.getInstalledNpmVersion(installedPath) : undefined;
+			if (to !== entry.installedVersion) {
+				updated.push({ source: entry.source, type: "npm", scope: entry.scope, from: entry.installedVersion, to });
+			}
+		}
+		// Keep git results in configured order, independent of completion order.
+		for (const entry of gitCandidates) {
+			const update = gitUpdates.find((u) => u.source === entry.source && u.scope === entry.scope);
+			if (update) updated.push(update);
+		}
+
+		// Report each changed package, e.g. "npm:foo 1.2.0 -> 1.3.0".
+		for (const pkg of updated) {
+			const format = (value: string | undefined) =>
+				value === undefined ? "(none)" : pkg.type === "git" ? value.slice(0, 7) : value;
+			const scope = pkg.scope === "project" ? " (project)" : "";
+			this.emitProgress({
+				type: "result",
+				action: "update",
+				source: pkg.source,
+				message: `${pkg.source}${scope} ${format(pkg.from)} -> ${format(pkg.to)}`,
+			});
+		}
+	}
+
+	private async getGitHead(targetDir: string): Promise<string | undefined> {
+		if (!existsSync(targetDir)) return undefined;
+		try {
+			const head = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
+				cwd: targetDir,
+				timeoutMs: NETWORK_TIMEOUT_MS,
+			});
+			return head.trim() || undefined;
+		} catch {
+			return undefined;
+		}
 	}
 
 	private async shouldUpdateNpmSource(source: NpmSource, scope: InstalledSourceScope): Promise<boolean> {
@@ -1189,7 +1267,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	async checkForAvailableUpdates(): Promise<PackageUpdate[]> {
-		if (isTruthyEnvFlag(process.env.PI_OFFLINE)) {
+		if (isOfflineModeEnabled()) {
 			return [];
 		}
 
@@ -1274,7 +1352,7 @@ export class DefaultPackageManager implements PackageManager {
 			}
 
 			const installMissing = async (): Promise<boolean> => {
-				if (isTruthyEnvFlag(process.env.PI_OFFLINE)) return false;
+				if (isOfflineModeEnabled()) return false;
 				if (!onMissing) {
 					await this.installParsedSource(parsed, resolvedScope);
 					return true;
@@ -1306,7 +1384,7 @@ export class DefaultPackageManager implements PackageManager {
 				if (!existsSync(installedPath)) {
 					const installed = await installMissing();
 					if (!installed) continue;
-				} else if (resolvedScope === "temporary" && !parsed.pinned && !isTruthyEnvFlag(process.env.PI_OFFLINE)) {
+				} else if (resolvedScope === "temporary" && !parsed.pinned && !isOfflineModeEnabled()) {
 					await this.refreshTemporaryGitSource(parsed, resolvedSource);
 				}
 				metadata.baseDir = installedPath;
@@ -1487,7 +1565,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async npmHasAvailableUpdate(source: NpmSource, installedPath: string): Promise<boolean> {
-		if (isTruthyEnvFlag(process.env.PI_OFFLINE)) {
+		if (isOfflineModeEnabled()) {
 			return false;
 		}
 
@@ -1538,7 +1616,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async gitHasAvailableUpdate(installedPath: string): Promise<boolean> {
-		if (isTruthyEnvFlag(process.env.PI_OFFLINE)) {
+		if (isOfflineModeEnabled()) {
 			return false;
 		}
 
@@ -1992,7 +2070,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async refreshTemporaryGitSource(source: GitSource, sourceStr: string): Promise<void> {
-		if (isTruthyEnvFlag(process.env.PI_OFFLINE)) {
+		if (isOfflineModeEnabled()) {
 			return;
 		}
 		try {

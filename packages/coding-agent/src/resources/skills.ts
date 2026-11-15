@@ -1,11 +1,11 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import ignore from "ignore";
 import { basename, dirname, join, relative, resolve, sep } from "path";
-import { CONFIG_DIR_NAME, getAgentDir } from "../utils/config.ts";
-import { parseFrontmatter } from "../utils/frontmatter.ts";
-import { canonicalizePath, resolvePath } from "../utils/paths.ts";
+import { CONFIG_DIR_NAME, getAgentDir } from "../utils/storage/config.ts";
+import { parseFrontmatter } from "../utils/storage/frontmatter.ts";
+import { canonicalizePath, resolvePath } from "../utils/storage/paths.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
-import { createSyntheticSourceInfo, type SourceInfo } from "../shared/source-info.ts";
+import { createSyntheticSourceInfo, type SourceInfo } from "../shared/view/source-info.ts";
 
 /** Max name length per spec */
 const MAX_NAME_LENGTH = 64;

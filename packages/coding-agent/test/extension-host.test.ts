@@ -10,16 +10,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Type } from "typebox";
-import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
-import { ExtensionRunner } from "../src/core/extensions/runner.ts";
+import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/host/loader.ts";
+import { ExtensionRunner } from "../src/core/extensions/host/runner.ts";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionUIContext,
-} from "../src/core/extensions/types.ts";
+} from "../src/core/extensions/contract/types.ts";
 import { SessionManager } from "../src/persistence/session-manager.ts";
-import { ModelRegistry } from "../src/models/model-registry.ts";
+import { ModelRegistry } from "../src/models/catalog/model-registry.ts";
 import { createEventBus } from "../src/utils/event-bus.ts";
 import type { ThinkingLevel } from "pi-agent-core";
 import { getThemeByName } from "../src/ui-kit/theme/theme.ts";

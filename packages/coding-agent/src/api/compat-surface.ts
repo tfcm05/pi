@@ -8,7 +8,7 @@
 
 export {
 	parseArgs,
-} from "../cli/args.ts";
+} from "../cli/input/args.ts";
 
 export {
 	calculateContextTokens,
@@ -68,15 +68,15 @@ export {
 
 export {
 	convertToLlm,
-} from "../shared/messages.ts";
+} from "../shared/schema/messages.ts";
 
 export {
 	resolveCliModel,
-} from "../models/model-resolver.ts";
+} from "../models/catalog/model-resolver.ts";
 
 export {
 	ModelRuntime,
-} from "../models/model-runtime.ts";
+} from "../models/routing/model-runtime.ts";
 
 export type {
 	ResourceLoader,
@@ -96,7 +96,7 @@ export {
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionRuntime,
 	createAgentSessionServices,
-} from "../session/agent-session-runtime.ts";
+} from "../session/agent/runtime.ts";
 
 export {
 	type ProjectedSessionEntry,
@@ -171,11 +171,11 @@ export {
 
 export {
 	parseFrontmatter,
-} from "../utils/frontmatter.ts";
+} from "../utils/storage/frontmatter.ts";
 
 export type {
 	Args,
-} from "../cli/args.ts";
+} from "../cli/input/args.ts";
 
 export {
 	type AgentSessionConfig,
@@ -185,11 +185,11 @@ export {
 	type PromptOptions,
 	parseSkillBlock,
 	type SessionStats,
-} from "../session/agent-session.ts";
+} from "../session/agent/agent-session.ts";
 
 export {
 	readStoredCredential,
-} from "../models/auth-storage.ts";
+} from "../models/auth/auth-storage.ts";
 
 export type {
 	CacheWarmingDecision,
@@ -347,11 +347,11 @@ export {
 
 export type {
 	ReadonlyFooterDataProvider,
-} from "../shared/footer-data-provider.ts";
+} from "../shared/view/footer-data-provider.ts";
 
 export type {
 	RegisteredMcpServer,
-} from "../shared/mcp-servers.ts";
+} from "../shared/view/mcp-servers.ts";
 
 export {
 	type ModelScopeDiagnostic,
@@ -359,14 +359,14 @@ export {
 	type ResolveModelScopeResult,
 	resolveModelScopeWithDiagnostics,
 	type ScopedModel,
-} from "../models/model-resolver.ts";
+} from "../models/catalog/model-resolver.ts";
 
 export {
 	type CreateModelRuntimeOptions,
 	CredentialSynchronizationError,
 	type CredentialSynchronizationOperation,
 	type ModelRuntimeAuthOverrides,
-} from "../models/model-runtime.ts";
+} from "../models/routing/model-runtime.ts";
 
 export type {
 	PackageManager,
@@ -405,7 +405,7 @@ export type {
 	AgentSessionRuntimeDiagnostic,
 	CreateAgentSessionRuntimeResult,
 	CreateAgentSessionServicesOptions,
-} from "../session/agent-session-runtime.ts";
+} from "../session/agent/runtime.ts";
 
 export {
 	type BranchSummaryEntry,
@@ -460,13 +460,13 @@ export {
 
 export {
 	createSyntheticSourceInfo,
-} from "../shared/source-info.ts";
+} from "../shared/view/source-info.ts";
 
 export {
 	type EditDiffResult,
 	generateDiffString,
 	generateUnifiedPatch,
-} from "../tools/edit-diff.ts";
+} from "../tools/files/edit-diff.ts";
 
 export {
 	type BashSpawnContext,
@@ -509,7 +509,7 @@ export {
 
 export {
 	formatReadLineRange,
-} from "../tools/render-utils.ts";
+} from "../tools/renderers/render-utils.ts";
 
 export {
 	hasTrustRequiringProjectResources,
@@ -525,7 +525,7 @@ export {
 	VIRTUAL_MODEL_STATE_ENTRY,
 	type VirtualModelDefinition,
 	type VirtualModelStateData,
-} from "../models/virtual-models.ts";
+} from "../models/routing/virtual-models.ts";
 
 export type {
 	CodemodeExtensionOptions,
@@ -608,26 +608,26 @@ export {
 
 export {
 	copyToClipboard,
-} from "../utils/clipboard.ts";
+} from "../utils/image/clipboard.ts";
 
 export {
 	stripFrontmatter,
-} from "../utils/frontmatter.ts";
+} from "../utils/storage/frontmatter.ts";
 
 export {
 	convertToPng,
-} from "../utils/image-convert.ts";
+} from "../utils/image/image-convert.ts";
 
 export {
 	formatDimensionNote,
 	type ResizedImage,
 	resizeImage,
-} from "../utils/image-resize.ts";
+} from "../utils/image/image-resize.ts";
 
 export {
 	detectSupportedImageMimeTypeFromFile,
-} from "../utils/mime.ts";
+} from "../utils/image/mime.ts";
 
 export {
 	getShellConfig,
-} from "../utils/shell.ts";
+} from "../utils/process/shell.ts";

@@ -3,25 +3,25 @@
  */
 
 import { performance } from "node:perf_hooks";
-import { componentParent, linkComponentParent } from "./component-tree.ts";
-import { isKeyRelease, matchesKey } from "./keys.ts";
+import { componentParent, linkComponentParent } from "./render/component-tree.ts";
+import { isKeyRelease, matchesKey } from "./input/keys.ts";
 import {
 	bindRenderContext,
 	cachedComponentLines,
 	getRenderingContext,
 	markComponentDirty,
 	RenderContext,
-} from "./render-context.ts";
-import type { Terminal } from "./terminal.ts";
+} from "./render/render-context.ts";
+import type { Terminal } from "./terminal/terminal.ts";
 import {
 	parseOscColorResponse,
 	parseTerminalColorSchemeReport,
 	type RgbColor,
 	type TerminalColorScheme,
 	type TerminalColors,
-} from "./terminal-colors.ts";
-import { getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
-import { TranscriptIndex } from "./transcript-index.ts";
+} from "./render/terminal-colors.ts";
+import { getCapabilities, isImageLine, setCellDimensions } from "./terminal/terminal-image.ts";
+import { TranscriptIndex } from "./render/transcript-index.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 
 /**

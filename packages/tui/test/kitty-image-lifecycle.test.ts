@@ -16,9 +16,9 @@ import {
 	extractKittyImageRows,
 	parseKittyImageHeader,
 	prepareKittyScreen,
-} from "../src/kitty-image-lifecycle.ts";
+} from "../src/terminal/kitty-image-lifecycle.ts";
 
-import { registerKittyImageMetadata } from "../src/terminal-image.ts";
+import { registerKittyImageMetadata } from "../src/terminal/terminal-image.ts";
 
 /** A placement whose metadata is registered, like renderImage() does before emitting a line. */
 function registeredPlacement(id: number, rows = 1): string {

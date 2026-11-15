@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { setExtensionHostProvider } from "./core/extensions/virtual-modules.ts";
-import { setupCli } from "./cli/setup.ts";
+import { setExtensionHostProvider } from "./core/extensions/host/virtual-modules.ts";
+import { setupCli } from "./cli/commands/setup.ts";
 import { main } from "./main.ts";
 
 // Root entry duty: the extension loader asks this provider when an extension first resolves

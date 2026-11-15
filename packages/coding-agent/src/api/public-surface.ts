@@ -8,12 +8,12 @@ export {
 	getAgentDir,
 	getPackageDir,
 	VERSION,
-} from "../utils/config.ts";
+} from "../utils/storage/config.ts";
 
 export {
 	AgentSession,
 	type AgentSessionEvent,
-} from "../session/agent-session.ts";
+} from "../session/agent/agent-session.ts";
 
 export type {
 	ExtensionAPI,
@@ -21,7 +21,7 @@ export type {
 
 export {
 	ModelRegistry,
-} from "../models/model-registry.ts";
+} from "../models/catalog/model-registry.ts";
 
 export {
 	type CreateAgentSessionOptions,

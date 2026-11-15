@@ -5,12 +5,12 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
-import { CONFIG_DIR_NAME, getAgentDir } from "../utils/config.ts";
-import { normalizePath, resolvePath } from "../utils/paths.ts";
-import { stripBom } from "../utils/text.ts";
+import { CONFIG_DIR_NAME, getAgentDir } from "../utils/storage/config.ts";
+import { normalizePath, resolvePath } from "../utils/storage/paths.ts";
+import { stripBom } from "../utils/render/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "../models/observability/http-dispatcher.ts";
-import { SETTINGS_DEFAULTS } from "../shared/settings-defaults.ts";
-import type { ResolvedCompactionSettings } from "../shared/compaction-types.ts";
+import { SETTINGS_DEFAULTS } from "../shared/settings/settings-defaults.ts";
+import type { ResolvedCompactionSettings } from "../shared/schema/compaction-types.ts";
 import type {
 	CacheWarmingMode,
 	CompactionModelOverride,
@@ -24,7 +24,7 @@ import type {
 	TransportSetting,
 	TuiMode,
 	WarningSettings,
-} from "../shared/settings-schema.ts";
+} from "../shared/settings/settings-schema.ts";
 
 export type {
 	BranchSummarySettings,
@@ -48,7 +48,7 @@ export type {
 	TransportSetting,
 	TuiMode,
 	WarningSettings,
-} from "../shared/settings-schema.ts";
+} from "../shared/settings/settings-schema.ts";
 /** Cache-warming profile. "idle" also warms between agent runs. */
 export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const satisfies readonly CacheWarmingMode[];
 

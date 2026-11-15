@@ -17,7 +17,8 @@ import { createScanner, LanguageVariant, SyntaxKind as K } from "typescript/unst
 const repo = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
 const pkg = path.join(repo, "packages/coding-agent");
 const modeDir = path.join(pkg, "src/modes/interactive");
-const outFile = path.join(modeDir, "interactive-host.ts");
+const modeSplitDir = path.join(modeDir, "mode");
+const outFile = path.join(modeSplitDir, "interactive-host.ts");
 
 const checkMode = process.argv.includes("--check");
 // Reports stay write-mode-only; the check verdict is a single stdout/stderr line at the end.
@@ -67,7 +68,7 @@ try {
 	}
 }
 
-const emitted = path.join(dtsDir, "packages/coding-agent/src/modes/interactive");
+const emitted = path.join(dtsDir, "packages/coding-agent/src/modes/interactive/mode");
 if (!fs.existsSync(path.join(emitted, "interactive-mode.d.ts"))) {
 	throw new Error(`declaration emit produced no interactive-mode.d.ts under ${emitted}`);
 }
@@ -621,7 +622,7 @@ function scanHostMembersInRange(text, rangeStart, rangeEnd, fileLabel) {
 
 function listInteractiveModuleFiles() {
 	return fs
-		.readdirSync(modeDir)
+		.readdirSync(modeSplitDir)
 		.filter((name) => name.startsWith("interactive-") && name.endsWith(".ts") && name !== "interactive-host.ts")
 		.sort();
 }
@@ -654,7 +655,7 @@ function buildFunctionIndex(moduleFiles) {
 	const exported = new Map();
 	const all = new Map();
 	for (const basename of moduleFiles) {
-		const text = fs.readFileSync(path.join(modeDir, basename), "utf8");
+		const text = fs.readFileSync(path.join(modeSplitDir, basename), "utf8");
 		const exp = new Set();
 		const every = new Set();
 		const re = /^(export\s+)?(async\s+)?function\s+([A-Za-z_$][\w$]*)/gm;
@@ -1019,7 +1020,7 @@ const fnEdges = new Map();
 const unresolvedCallees = [];
 
 for (const basename of interactiveModules) {
-	const filePath = path.join(modeDir, basename);
+	const filePath = path.join(modeSplitDir, basename);
 	const text = fs.readFileSync(filePath, "utf8");
 	const imports = parseModuleImports(text);
 	const fns = findExportedHostFunctions(text, basename);
@@ -1052,7 +1053,7 @@ const { pickSet } = computeModulePickSets(sliceFiles, allHostFns, needs, moduleH
 const sliceProvExamples = new Map();
 
 const sliceTypes = SLICES.map(([file, typeName]) => {
-	const filePath = path.join(modeDir, file);
+	const filePath = path.join(modeSplitDir, file);
 	const directKeys = hostMembersUsed(filePath);
 	const directSet = new Set(directKeys);
 	const closureSet = moduleClosureForFile(file, pickSet, emittedMembers);

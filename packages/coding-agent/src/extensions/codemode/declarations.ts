@@ -7,8 +7,8 @@
 
 import type { AgentTool } from "pi-agent-core";
 import type { CodemodeJsonSchema, CodemodeTool } from "pi-codemode";
-import type { ModelRegistry } from "../../models/model-registry.ts";
-import type { ToolNamespace } from "../../core/extensions/types.ts";
+import type { ModelRegistry } from "../../models/catalog/model-registry.ts";
+import type { ToolNamespace } from "../../core/extensions/contract/types.ts";
 import type { CodemodeMode } from "../../settings/settings-manager.ts";
 
 export const CODEMODE_TOOL_NAME = "codemode";

@@ -11,8 +11,8 @@ import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import { VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
 import { theme } from "../../ui-kit/theme/theme-access.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
-import type { BashToolDetails } from "../tool-details.ts";
-import { getTextOutput, invalidArgText, startToolTimer, str, toolTimerText } from "../render-utils.ts";
+import type { BashToolDetails } from "./tool-details.ts";
+import { getTextOutput, invalidArgText, startToolTimer, str, toolTimerText } from "./render-utils.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 
 const BASH_PREVIEW_LINES = 5;

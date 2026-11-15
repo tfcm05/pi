@@ -2,7 +2,7 @@
  * Syntax highlight helpers for tool renderers.
  * Uses theme-access (cold-path safe) instead of importing theme.ts.
  */
-import { getHighlightLanguageCount, highlight, supportsLanguage } from "../../utils/syntax-highlight.ts";
+import { getHighlightLanguageCount, highlight, supportsLanguage } from "../../utils/render/syntax-highlight.ts";
 import { theme, type Theme } from "./theme-access.ts";
 import { readGlobalTheme } from "./theme-global.ts";
 
@@ -92,6 +92,10 @@ export function getLanguageFromPath(filePath: string): string | undefined {
 		java: "java",
 		kt: "kotlin",
 		swift: "swift",
+		dart: "dart",
+		groovy: "groovy",
+		gradle: "groovy",
+		nix: "nix",
 		c: "c",
 		h: "c",
 		cpp: "cpp",

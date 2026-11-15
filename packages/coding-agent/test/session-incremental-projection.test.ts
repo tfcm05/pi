@@ -12,7 +12,7 @@ import { test } from "node:test";
 import type { AssistantMessage, Usage, UserMessage } from "pi-ai";
 import { SessionManager } from "../src/persistence/session-manager.ts";
 import { buildEntryIdsByMessage, buildSessionProjection } from "../src/persistence/session-projection.ts";
-import { createUsageTotals, addUsageToTotals } from "../src/shared/usage-totals.ts";
+import { createUsageTotals, addUsageToTotals } from "../src/shared/view/usage-totals.ts";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 const BLOB = "x".repeat(4096);

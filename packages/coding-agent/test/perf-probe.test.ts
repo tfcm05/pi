@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssistantMessage, Usage, UserMessage } from "pi-ai";
 import { SessionManager } from "../src/persistence/session-manager.ts";
-import { convertToLlm } from "../src/shared/messages.ts";
-import { getOrCreatePerfProbe, perfProbe, resetPerfProbe } from "../src/utils/perf-probe.ts";
+import { convertToLlm } from "../src/shared/schema/messages.ts";
+import { getOrCreatePerfProbe, perfProbe, resetPerfProbe } from "../src/utils/process/perf-probe.ts";
 
 
 const USAGE: Usage = {

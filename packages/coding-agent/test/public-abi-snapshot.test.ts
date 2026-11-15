@@ -14,19 +14,19 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import type { ExtensionAPI } from "../src/core/extensions/types.ts";
-import { ModelRegistry } from "../src/models/model-registry.ts";
-import { AgentSession, type AgentSessionEvent } from "../src/session/agent-session.ts";
+import type { ExtensionAPI } from "../src/core/extensions/contract/types.ts";
+import { ModelRegistry } from "../src/models/catalog/model-registry.ts";
+import { AgentSession, type AgentSessionEvent } from "../src/session/agent/agent-session.ts";
 import type {
 	CreateAgentSessionOptions,
 	CreateAgentSessionResult,
 } from "../src/session/sdk.ts";
 import { createAgentSession, createCodingTools } from "../src/session/sdk.ts";
-import { CONFIG_DIR_NAME, getAgentDir, getPackageDir, VERSION } from "../src/utils/config.ts";
+import { CONFIG_DIR_NAME, getAgentDir, getPackageDir, VERSION } from "../src/utils/storage/config.ts";
 import type { Tool } from "../src/tools/index.ts";
 import type { Agent } from "pi-agent-core";
 import type { Api, Model } from "pi-ai";
-import type { LoadExtensionsResult } from "../src/core/extensions/types.ts";
+import type { LoadExtensionsResult } from "../src/core/extensions/contract/types.ts";
 import type { ToolsOptions } from "../src/tools/index.ts";
 
 // --- type-level assertion helpers -------------------------------------------

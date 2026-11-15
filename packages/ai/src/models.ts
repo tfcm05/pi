@@ -56,7 +56,7 @@ import type {
 	Usage,
 } from "./types.ts";
 import { MODEL_THINKING_LEVELS } from "./providers/model-schema.ts";
-import { operationSignal, raceWithAbortSignal } from "./utils/abort.ts";
+import { operationSignal, raceWithAbortSignal } from "./utils/http/abort.ts";
 import { type ClientIdentity, getOpenCodeSessionHeaders, mergeClientIdentity } from "./utils/identity.ts";
 import {
 	assertChatModel,
@@ -67,12 +67,12 @@ import {
 	getModelType,
 	imageErrorResult,
 	isModelType,
-} from "./utils/model-operations.ts";
+} from "./utils/catalog/model-operations.ts";
 import { normalizeContext } from "./utils/transcript.ts";
 
 export { ModelsError, type ModelsErrorCode } from "./auth/resolve.ts";
 export { AI_TELEMETRY_SCHEMA } from "./telemetry.ts";
-export { getModelType, isModelType } from "./utils/model-operations.ts";
+export { getModelType, isModelType } from "./utils/catalog/model-operations.ts";
 
 export interface ModelsPublication {
 	/** Provider-selected persisted catalog. Omit to leave storage unchanged; null deletes it. */

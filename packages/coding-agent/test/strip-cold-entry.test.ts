@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { stripColdEntry } from "../src/persistence/session-manager.ts";
-import type { SessionEntry, SessionMessageEntry } from "../src/shared/session-entry.ts";
+import type { SessionEntry, SessionMessageEntry } from "../src/shared/schema/session-entry.ts";
 
 const messageEntry = (message: Record<string, unknown>): SessionEntry =>
 	({ type: "message", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message }) as SessionEntry;

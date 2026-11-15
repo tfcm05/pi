@@ -9,8 +9,8 @@ import {
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { compile } from "pi-schema";
-import { getAgentDir } from "../utils/config.ts";
-import { stripBom } from "../utils/text.ts";
+import { getAgentDir } from "../utils/storage/config.ts";
+import { stripBom } from "../utils/render/text.ts";
 import { KeybindingValueSchema } from "./key-id-schema.ts";
 
 const APP_KEYBINDINGS = {

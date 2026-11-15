@@ -1,6 +1,6 @@
 import type { WriteStream } from "node:fs";
 import { open } from "node:fs/promises";
-import { createOutputFileStream } from "../utils/output-files.ts";
+import { createOutputFileStream } from "../utils/storage/output-files.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
 
 export interface OutputAccumulatorOptions {

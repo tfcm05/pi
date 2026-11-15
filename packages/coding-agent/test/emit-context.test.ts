@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { UserMessage } from "pi-ai";
-import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
-import { ExtensionRunner } from "../src/core/extensions/runner.ts";
-import { ModelRegistry } from "../src/models/model-registry.ts";
+import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/host/loader.ts";
+import { ExtensionRunner } from "../src/core/extensions/host/runner.ts";
+import { ModelRegistry } from "../src/models/catalog/model-registry.ts";
 import { SessionManager } from "../src/persistence/session-manager.ts";
 import { createEventBus } from "../src/utils/event-bus.ts";
 

@@ -1,14 +1,14 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getRenderingContext, setRenderingContext } from "./render-context.ts";
-import { isImageLine } from "./terminal-image.ts";
+import { getRenderingContext, setRenderingContext } from "./render/render-context.ts";
+import { isImageLine } from "./terminal/terminal-image.ts";
 import {
 	collectKittyImageIds,
 	deleteKittyImagesByIds,
 	extractKittyImageIds,
 	extractKittyImageRows,
-} from "./kitty-image-lifecycle.ts";
+} from "./terminal/kitty-image-lifecycle.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { visibleWidth } from "./utils.ts";
 

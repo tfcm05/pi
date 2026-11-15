@@ -1,4 +1,4 @@
-import type { AgentSessionRuntimeDiagnostic } from "../shared/diagnostics.ts";
+import type { AgentSessionRuntimeDiagnostic } from "../shared/view/diagnostics.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 
 export function collectSettingsDiagnostics(settingsManager: SettingsManager): AgentSessionRuntimeDiagnostic[] {

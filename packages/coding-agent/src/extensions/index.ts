@@ -1,4 +1,4 @@
-import type { InlineExtension } from "../core/extensions/types.ts";
+import type { InlineExtension } from "../core/extensions/contract/types.ts";
 import codemodeExtension from "./codemode/index.ts";
 import mcpExtension from "./mcp/index.ts";
 import toolSearchExtension from "./tool-search/index.ts";

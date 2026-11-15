@@ -5,9 +5,9 @@ import { readdir, stat } from "fs/promises";
 import type { Stats } from "fs";
 import { join } from "path";
 import { createInterface } from "readline";
-import { getAgentDir as getDefaultAgentDir } from "../utils/config.ts";
-import { normalizePath, resolvePath } from "../utils/paths.ts";
-import type { FileEntry, SessionHeader, SessionMessageEntry } from "../shared/session-entry.ts";
+import { getAgentDir as getDefaultAgentDir } from "../utils/storage/config.ts";
+import { normalizePath, resolvePath } from "../utils/storage/paths.ts";
+import type { FileEntry, SessionHeader, SessionMessageEntry } from "../shared/schema/session-entry.ts";
 import { getDefaultSessionDirPath } from "./session-paths.ts";
 import { readSessionHeaderForDiscovery } from "./session-store.ts";
 

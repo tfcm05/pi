@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { APP_NAME } from "./utils/config.ts";
+import { APP_NAME } from "./utils/storage/config.ts";
 import { configureHttpDispatcher } from "./models/observability/http-dispatcher.ts";
 import { main } from "./main.ts";
-import { setExtensionHostProvider } from "./core/extensions/virtual-modules.ts";
+import { setExtensionHostProvider } from "./core/extensions/host/virtual-modules.ts";
 
 // Root entry duty (see cli.ts): bind the extension host namespace lazily via api/.
 setExtensionHostProvider(() => import("./api/extension-entry.ts"));

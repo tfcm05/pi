@@ -2,14 +2,14 @@
  * Extension system for lifecycle events and custom tools.
  */
 
-export type { SlashCommandInfo, SlashCommandSource } from "../../shared/slash-commands.ts";
-export type { SourceInfo } from "../../shared/source-info.ts";
+export type { SlashCommandInfo, SlashCommandSource } from "../../shared/view/slash-commands.ts";
+export type { SourceInfo } from "../../shared/view/source-info.ts";
 export {
 	createExtensionRuntime,
 	discoverAndLoadExtensions,
 	loadExtensionFromFactory,
 	loadExtensions,
-} from "./loader.ts";
+} from "./host/loader.ts";
 export type {
 	ExtensionErrorListener,
 	ForkHandler,
@@ -17,8 +17,8 @@ export type {
 	NewSessionHandler,
 	ShutdownHandler,
 	SwitchSessionHandler,
-} from "./runner.ts";
-export { ExtensionRunner } from "./runner.ts";
+} from "./host/runner.ts";
+export { ExtensionRunner } from "./host/runner.ts";
 export type {
 	AfterProviderResponseEvent,
 	AgentActivityOutcome,
@@ -209,7 +209,7 @@ export type {
 	WorkingIndicatorOptions,
 	WriteToolCallEvent,
 	WriteToolResultEvent,
-} from "./types.ts";
+} from "./contract/types.ts";
 // Type guards
 export {
 	defineTool,
@@ -221,5 +221,5 @@ export {
 	isReadToolResult,
 	isToolCallEventType,
 	isWriteToolResult,
-} from "./extension-values.ts";
-export { wrapRegisteredTool, wrapRegisteredTools } from "./wrapper.ts";
+} from "./contract/extension-values.ts";
+export { wrapRegisteredTool, wrapRegisteredTools } from "./host/wrapper.ts";

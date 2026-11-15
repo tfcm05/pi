@@ -8,7 +8,7 @@ export {
 	type AutocompleteSuggestions,
 	CombinedAutocompleteProvider,
 	type SlashCommand,
-} from "./autocomplete.ts";
+} from "./input/autocomplete.ts";
 // Colors and styling
 export {
 	backgroundAnsi,
@@ -35,51 +35,51 @@ export {
 	type TerminalColorMode,
 	type TextAttributes,
 	type TextStyle,
-} from "./colors.ts";
+} from "./render/colors.ts";
 // Components
-export { Box } from "./components/box.ts";
-export { CancellableLoader } from "./components/cancellable-loader.ts";
-export { Editor, type EditorOptions, type EditorTheme } from "./components/editor.ts";
-export { HStack } from "./components/h-stack.ts";
+export { Box } from "./components/layout/box.ts";
+export { CancellableLoader } from "./components/feedback/cancellable-loader.ts";
+export { Editor, type EditorOptions, type EditorTheme } from "./components/input/editor.ts";
+export { HStack } from "./components/layout/h-stack.ts";
 export {
 	Image,
 	type ImageOptions,
 	type ImageTheme,
 	type ImageTranscoder,
 	setImageTranscoder,
-} from "./components/image.ts";
-export { Input } from "./components/input.ts";
-export { Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
-export { type DefaultTextStyle, Markdown, type MarkdownOptions, type MarkdownTheme } from "./components/markdown.ts";
-export { MouseRegion, type MouseRegionHandler } from "./components/mouse-region.ts";
+} from "./components/media/image.ts";
+export { Input } from "./components/input/input.ts";
+export { Loader, type LoaderIndicatorOptions } from "./components/feedback/loader.ts";
+export { type DefaultTextStyle, Markdown, type MarkdownOptions, type MarkdownTheme } from "./components/text/markdown.ts";
+export { MouseRegion, type MouseRegionHandler } from "./components/layout/mouse-region.ts";
 export {
 	ScrollView,
 	type ScrollViewOptions,
 	type ScrollViewScrollbar,
 	type ScrollViewScrollToOptions,
-} from "./components/scroll-view.ts";
+} from "./components/layout/scroll-view.ts";
 export {
 	type SelectItem,
 	SelectList,
 	type SelectListLayoutOptions,
 	type SelectListTheme,
 	type SelectListTruncatePrimaryContext,
-} from "./components/select-list.ts";
-export { type SettingItem, SettingsList, type SettingsListTheme } from "./components/settings-list.ts";
-export { Spacer } from "./components/spacer.ts";
-export { Text, type TextOptions, type TextOverflow } from "./components/text.ts";
-export { TruncatedText } from "./components/truncated-text.ts";
+} from "./components/lists/select-list.ts";
+export { type SettingItem, SettingsList, type SettingsListTheme } from "./components/lists/settings-list.ts";
+export { Spacer } from "./components/layout/spacer.ts";
+export { Text, type TextOptions, type TextOverflow } from "./components/text/text.ts";
+export { TruncatedText } from "./components/text/truncated-text.ts";
 export {
 	type StackChild,
 	type StackEntry,
 	type StackEntryOptions,
 	type StackOptions,
 	VStack,
-} from "./components/v-stack.ts";
+} from "./components/layout/v-stack.ts";
 // Editor component interface (for custom editors)
-export type { EditorComponent } from "./editor-component.ts";
+export type { EditorComponent } from "./input/editor-component.ts";
 // Fuzzy matching
-export { type FuzzyMatch, fuzzyFilter, fuzzyMatch } from "./fuzzy.ts";
+export { type FuzzyMatch, fuzzyFilter, fuzzyMatch } from "./input/fuzzy.ts";
 // Keybindings
 export {
 	getKeybindings,
@@ -93,7 +93,7 @@ export {
 	KeybindingsManager,
 	setKeybindings,
 	TUI_KEYBINDINGS,
-} from "./keybindings.ts";
+} from "./input/keybindings.ts";
 // Keyboard input handling
 export {
 	decodeKittyPrintable,
@@ -106,32 +106,32 @@ export {
 	matchesKey,
 	parseKey,
 	setKittyProtocolActive,
-} from "./keys.ts";
+} from "./input/keys.ts";
 // LaTeX rendering (lazy chunk; ensureLatexLoaded / first Markdown with latex kicks it)
 export {
 	type RenderLatexOptions,
 	ensureLatexLoaded,
 	getRenderLatex,
 	renderLatex,
-} from "./latex.lazy.ts";
+} from "./render/latex.lazy.ts";
 // Native platform integration
-export { getNativeClipboard, type NativeClipboard } from "./native-platform.ts";
-export { oklabToOkhslLightness } from "./oklab.ts";
+export { getNativeClipboard, type NativeClipboard } from "./terminal/native-platform.ts";
+export { oklabToOkhslLightness } from "./render/oklab.ts";
 // Program status reporting (OSC 7501)
-export { formatProgramStatus, type ProgramStatus } from "./program-status.ts";
-export { componentParent, linkComponentParent } from "./component-tree.ts";
-export { markAlwaysDirty, markComponentDirty } from "./render-context.ts";
+export { formatProgramStatus, type ProgramStatus } from "./terminal/program-status.ts";
+export { componentParent, linkComponentParent } from "./render/component-tree.ts";
+export { markAlwaysDirty, markComponentDirty } from "./render/render-context.ts";
 // Input buffering for batch splitting
-export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "./stdin-buffer.ts";
+export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "./terminal/stdin-buffer.ts";
 // Terminal interface and implementations
-export { isAppleTerminalSession, ProcessTerminal, type Terminal } from "./terminal.ts";
+export { isAppleTerminalSession, ProcessTerminal, type Terminal } from "./terminal/terminal.ts";
 // Terminal colors
 export {
 	parseTerminalColorSchemeReport,
 	type RgbColor,
 	type TerminalColorScheme,
 	type TerminalColors,
-} from "./terminal-colors.ts";
+} from "./render/terminal-colors.ts";
 // Terminal image support
 export {
 	allocateImageId,
@@ -161,7 +161,7 @@ export {
 	setCapabilityOverrides,
 	setCellDimensions,
 	type TerminalCapabilities,
-} from "./terminal-image.ts";
+} from "./terminal/terminal-image.ts";
 export {
 	type Component,
 	Container,
@@ -202,4 +202,4 @@ export {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "./utils.ts";
-export type { WheelScrollLines } from "./wheel-scroll.ts";
+export type { WheelScrollLines } from "./input/wheel-scroll.ts";

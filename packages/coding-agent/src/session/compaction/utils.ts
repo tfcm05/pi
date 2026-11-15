@@ -4,7 +4,8 @@
 
 import type { AgentMessage } from "pi-agent-core";
 import { contentText, type Message } from "pi-ai";
-import type { FileOperations } from "../../shared/compaction-types.ts";
+import type { FileOperations } from "../../shared/schema/compaction-types.ts";
+import { sliceHead } from "../../tools/truncate.ts";
 export type { FileOperations };
 
 // ============================================================================
@@ -96,7 +97,7 @@ const TOOL_RESULT_MAX_CHARS = 2000;
 function truncateForSummary(text: string, maxChars: number): string {
 	if (text.length <= maxChars) return text;
 	const truncatedChars = text.length - maxChars;
-	return `${text.slice(0, maxChars)}\n\n[... ${truncatedChars} more characters truncated]`;
+	return `${sliceHead(text, maxChars)}\n\n[... ${truncatedChars} more characters truncated]`;
 }
 
 /**

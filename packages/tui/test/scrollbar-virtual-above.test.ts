@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ScrollView, Text } from "../src/index.ts";
-import { getScrollbarGeometry, type LayoutBox, type LayoutRect } from "../src/layout.ts";
+import { getScrollbarGeometry, type LayoutBox, type LayoutRect } from "../src/render/layout.ts";
 
 function geometry(mounted: number, track: number, scrollTop: number, above?: number) {
 	const scrollView = new ScrollView(new Text(""), { scrollbar: "always" });

@@ -13,9 +13,9 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { AgentSession } from "../src/session/agent-session.ts";
-import { AgentSession as AgentSessionClass } from "../src/session/agent-session.ts";
-import { session_refreshToolRegistry } from "../src/session/agent-session-tools.ts";
+import type { AgentSession } from "../src/session/agent/agent-session.ts";
+import { AgentSession as AgentSessionClass } from "../src/session/agent/agent-session.ts";
+import { session_refreshToolRegistry } from "../src/session/agent/tools.ts";
 
 /**
  * A session-shaped object carrying only the fields `session_refreshToolRegistry` touches. Built

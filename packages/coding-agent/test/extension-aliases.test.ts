@@ -9,11 +9,11 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as host from "../src/api/extension-entry.ts";
 import * as rootContract from "../src/index.ts";
-import { getAliases } from "../src/core/extensions/loader.ts";
-import { VIRTUAL_MODULES, bindCodingAgentModule } from "../src/core/extensions/virtual-modules.ts";
+import { getAliases } from "../src/core/extensions/host/loader.ts";
+import { VIRTUAL_MODULES, bindCodingAgentModule } from "../src/core/extensions/host/virtual-modules.ts";
 import { HOST_PROVIDED_EXTENSION_PACKAGES } from "../src/resources/resource-loader.ts";
 import { THEME_KEYS } from "../src/ui-kit/theme/theme-global.ts";
-import { LEGACY_PACKAGE_SCOPES } from "../src/utils/config.ts";
+import { LEGACY_PACKAGE_SCOPES } from "../src/utils/storage/config.ts";
 
 bindCodingAgentModule(host);
 

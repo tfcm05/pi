@@ -11,8 +11,8 @@
  * `setActiveTools()`; the MCP extension activates it when MCP tools are only reachable from scripts.
  */
 
-import type { ExtensionAPI, ExtensionFactory } from "../../core/extensions/types.ts";
-import { SETTINGS_DEFAULTS } from "../../shared/settings-defaults.ts";
+import type { ExtensionAPI, ExtensionFactory } from "../../core/extensions/contract/types.ts";
+import { SETTINGS_DEFAULTS } from "../../shared/settings/settings-defaults.ts";
 import type { CodemodeMode } from "../../settings/settings-manager.ts";
 import { createCodemodeToolDefinition } from "./tool.ts";
 

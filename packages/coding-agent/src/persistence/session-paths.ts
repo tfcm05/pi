@@ -7,8 +7,8 @@
  */
 
 import { join } from "path";
-import { getAgentDir as getDefaultAgentDir } from "../utils/config.ts";
-import { resolvePath } from "../utils/paths.ts";
+import { getAgentDir as getDefaultAgentDir } from "../utils/storage/config.ts";
+import { resolvePath } from "../utils/storage/paths.ts";
 
 /**
  * Compute the default session directory for a cwd.

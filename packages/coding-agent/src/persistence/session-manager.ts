@@ -32,8 +32,8 @@ import { readdir, stat } from "fs/promises";
 import { basename, join, resolve } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
-import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../utils/config.ts";
-import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../utils/storage/config.ts";
+import { normalizePath, resolvePath } from "../utils/storage/paths.ts";
 import {
 	advanceCacheScanPrev,
 	collectCacheMisses,
@@ -42,14 +42,14 @@ import {
 	type CacheScanPrev,
 	type ModelPriceSource,
 } from "../models/observability/cache-stats.ts";
-import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/usage-totals.ts";
+import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/view/usage-totals.ts";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
-} from "../shared/messages.ts";
+} from "../shared/schema/messages.ts";
 import {
 	CURRENT_SESSION_VERSION,
 	applyWorkingSetHydrate,

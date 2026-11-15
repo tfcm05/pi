@@ -7,8 +7,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ModelRegistry } from "../src/models/model-registry.ts";
-import { ModelRuntime } from "../src/models/model-runtime.ts";
+import { ModelRegistry } from "../src/models/catalog/model-registry.ts";
+import { ModelRuntime } from "../src/models/routing/model-runtime.ts";
 
 async function makeRegistry(): Promise<ModelRegistry> {
 	const runtime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
