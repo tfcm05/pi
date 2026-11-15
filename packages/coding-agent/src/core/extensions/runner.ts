@@ -11,13 +11,14 @@ import {
 	type ProviderHeaders,
 } from "pi-ai";
 import type { KeyId } from "pi-tui";
-import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
+import type { Theme } from "../../ui-kit/theme/theme.ts";
+import { theme } from "../../ui-kit/theme/theme-access.ts";
 import type { CacheWarmingAction } from "../cache-warmer.ts";
 import type { ResourceDiagnostic } from "../diagnostics.ts";
-import type { KeybindingsConfig } from "../keybindings.ts";
+import type { KeybindingsConfig } from "../../settings/keybindings.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
-import type { SessionManager } from "../session-manager.ts";
+import type { SessionManager } from "../../persistence/session-manager.ts";
 import {
 	type BuildSystemPromptOptions,
 	buildSystemPrompt,

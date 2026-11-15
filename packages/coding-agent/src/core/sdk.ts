@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "pi-agent-core";
-import type { ModelsSimpleStreamOptions } from "pi-ai";
-import { clampThinkingLevel, type Message, type Model, streamSimple } from "pi-ai/compat";
+import { clampThinkingLevel, type Message, type Model, type ModelsSimpleStreamOptions } from "pi-ai";
+import { streamSimple } from "pi-ai/compat";
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession } from "./agent-session.ts";
@@ -14,16 +14,16 @@ import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
-import type { ResourceLoader } from "./resource-loader.ts";
-import { DefaultResourceLoader } from "./resource-loader.ts";
-import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
+import type { ResourceLoader } from "../resources/resource-loader.ts";
+import { DefaultResourceLoader } from "../resources/resource-loader.ts";
+import { getDefaultSessionDir, SessionManager } from "../persistence/session-manager.ts";
 import {
 	applyToolModifiers,
 	DEFAULT_TOOL_NAMES,
 	getToolListError,
 	isToolModifier,
 	SettingsManager,
-} from "./settings-manager.ts";
+} from "../settings/settings-manager.ts";
 import { time } from "./timings.ts";
 import {
 	createBashTool,
@@ -36,7 +36,7 @@ import {
 	createReadTool,
 	createWriteTool,
 	withFileMutationQueue,
-} from "./tools/index.ts";
+} from "../tools/index.ts";
 import { getBranchSelection } from "./virtual-models.ts";
 
 // Preserve the pre-0.81 fallback for extensions that construct Agent instances
@@ -127,9 +127,9 @@ export type {
 	SlashCommandSource,
 	ToolDefinition,
 } from "./extensions/index.ts";
-export type { PromptTemplate } from "./prompt-templates.ts";
+export type { PromptTemplate } from "../resources/prompt-templates.ts";
 export type { Skill } from "./skills.ts";
-export type { Tool } from "./tools/index.ts";
+export type { Tool } from "../tools/index.ts";
 
 export {
 	withFileMutationQueue,

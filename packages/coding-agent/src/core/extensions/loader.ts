@@ -59,8 +59,9 @@ function getVirtualModules(): Promise<Record<string, unknown>> {
 	virtualModulesPromise ??= (async () => {
 		const virtual = await import("./virtual-modules.ts");
 		// Bind after virtual-modules finished evaluating — never statically
-		// import index from virtual-modules (index re-exports this loader).
-		const host = await import("../../index.ts");
+		// import the entry from virtual-modules (it re-exports this loader).
+		// Bind the superset: extensions see root contract ∪ long tail.
+		const host = await import("../../api/extension-entry.ts");
 		virtual.bindCodingAgentModule(host);
 		return virtual.VIRTUAL_MODULES;
 	})();
@@ -89,7 +90,11 @@ export function getAliases(): Record<string, string> {
 
 function buildAliases(): Record<string, string> {
 	const __dirname = path.dirname(fileURLToPath(import.meta.url));
-	const packageIndex = path.resolve(__dirname, "../..", "index.js");
+	// Extensions get the superset (root contract ∪ long tail), never the thin root:
+	// a symbol missing from the committed root must not break an extension at
+	// runtime. Same policy as pi-ai below.
+	const packageExtensionEntry = path.resolve(__dirname, "../../api/extension-entry.js");
+	const packageCompatSurface = path.resolve(__dirname, "../../api/compat-surface.js");
 
 	const typeboxEntry = require.resolve("typebox");
 	const typeboxCompileEntry = require.resolve("typebox/compile");
@@ -104,7 +109,10 @@ function buildAliases(): Record<string, string> {
 		return fileURLToPath(import.meta.resolve(specifier));
 	};
 
-	const piCodingAgentEntry = packageIndex;
+	// Extensions resolve the root to the superset entry, and "/compat" keeps
+	// working as a deep import into the long tail only.
+	const piCodingAgentEntry = packageExtensionEntry;
+	const piCodingAgentCompatEntry = packageCompatSurface;
 	const piAgentCoreEntry = resolveWorkspaceOrImport("agent/dist/index.js", "pi-agent-core");
 	const piTuiEntry = resolveWorkspaceOrImport("tui/dist/index.js", "pi-tui");
 	// Extensions resolve the pi-ai root to the compat entrypoint (a strict
@@ -120,6 +128,7 @@ function buildAliases(): Record<string, string> {
 
 	_aliases = {
 		"pi-coding-agent": piCodingAgentEntry,
+		"pi-coding-agent/compat": piCodingAgentCompatEntry,
 		"pi-agent-core": piAgentCoreEntry,
 		"pi-tui": piTuiEntry,
 		"pi-ai/providers/all": piAiProvidersEntry,
@@ -129,6 +138,7 @@ function buildAliases(): Record<string, string> {
 		"pi-ai": piAiCompatEntry,
 		// Compat for extensions still importing the pre-unscoped fork package names.
 		"@earendil-works/pi-coding-agent": piCodingAgentEntry,
+		"@earendil-works/pi-coding-agent/compat": piCodingAgentCompatEntry,
 		"@earendil-works/pi-agent-core": piAgentCoreEntry,
 		"@earendil-works/pi-tui": piTuiEntry,
 		"@earendil-works/pi-ai/providers/all": piAiProvidersEntry,

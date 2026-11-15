@@ -12,7 +12,7 @@ import type {
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists } from "./session-cwd.ts";
-import { SessionManager } from "./session-manager.ts";
+import { SessionManager } from "../persistence/session-manager.ts";
 
 /**
  * Result returned by runtime creation.
@@ -440,8 +440,6 @@ export async function createAgentSessionRuntime(
 export {
 	type AgentSessionRuntimeDiagnostic,
 	type AgentSessionServices,
-	type CreateAgentSessionFromServicesOptions,
 	type CreateAgentSessionServicesOptions,
-	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "./agent-session-services.ts";

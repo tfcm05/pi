@@ -9,10 +9,11 @@
 
 import { Container, Spacer, Text } from "pi-tui";
 import type { ToolDefinition } from "../../core/extensions/types.ts";
-import { getTextOutput, replaceTabs, startToolTimer, str, toolTimerText } from "../../core/tools/render-utils.ts";
-import { keyHint } from "../../modes/interactive/components/keybinding-hints.ts";
-import { VisualLinePreview } from "../../modes/interactive/components/visual-truncate.ts";
-import { highlightCode, type Theme } from "../../modes/interactive/theme/theme.ts";
+import { getTextOutput, replaceTabs, startToolTimer, str, toolTimerText } from "../../tools/render-utils.ts";
+import { keyHint } from "../../ui-kit/keybinding-hints.ts";
+import { VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
+import type { Theme } from "../../ui-kit/theme/theme.ts";
+import { highlightCode } from "../../ui-kit/theme/theme-highlight.ts";
 import type { CodemodeNestedCall, CodemodeToolDetails } from "./tool.ts";
 
 const CODE_PREVIEW_LINES = 10;

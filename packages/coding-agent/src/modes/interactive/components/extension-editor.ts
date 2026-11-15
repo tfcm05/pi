@@ -13,7 +13,7 @@ import {
 	Text,
 	type TUI,
 } from "pi-tui";
-import type { KeybindingsManager } from "../../../core/keybindings.ts";
+import type { KeybindingsManager } from "../../../settings/keybindings.ts";
 import { editInExternalEditor } from "../external-editor.ts";
 import { getEditorTheme, theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";

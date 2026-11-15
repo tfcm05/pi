@@ -1,5 +1,5 @@
 import type { AgentSessionRuntimeDiagnostic } from "./agent-session-services.ts";
-import type { SettingsManager } from "./settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 
 export function collectSettingsDiagnostics(settingsManager: SettingsManager): AgentSessionRuntimeDiagnostic[] {
 	return settingsManager.drainErrors().map(({ scope, path, error }) => ({

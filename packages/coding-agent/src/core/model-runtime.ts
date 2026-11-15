@@ -70,7 +70,8 @@ import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { ModelConfig } from "./model-config.ts";
-import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
+import { InMemoryModelsStore } from "pi-ai";
+import { FileModelsStore } from "../models/models-store.ts";
 import {
 	type AuthStatus,
 	type CompatibilityRequestConfig,
@@ -221,7 +222,7 @@ export class ModelRuntime implements Models {
 			options.modelsStore ??
 			(modelsPath
 				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
-				: new InMemoryCodingAgentModelsStore());
+				: new InMemoryModelsStore());
 		const providers = builtinProviderCatalog.builtinProviders();
 		const runtime = new ModelRuntime(
 			credentials,

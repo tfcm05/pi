@@ -17,8 +17,8 @@ import {
 	visibleWidth,
 } from "pi-tui";
 import { CONFIG_DIR_NAME } from "../../../config.ts";
-import type { PathMetadata, ResolvedPaths, ResolvedResource } from "../../../core/package-manager.ts";
-import type { PackageSource, SettingsManager } from "../../../core/settings-manager.ts";
+import type { PathMetadata, ResolvedPaths, ResolvedResource } from "../../../packages/package-manager.ts";
+import type { PackageSource, SettingsManager } from "../../../settings/settings-manager.ts";
 import { BUILTIN_PATH_PREFIX } from "../../../core/source-info.ts";
 import { canonicalizePath, isLocalPath, resolvePath } from "../../../utils/paths.ts";
 import { theme } from "../theme/theme.ts";

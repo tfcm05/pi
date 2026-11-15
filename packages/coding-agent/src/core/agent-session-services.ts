@@ -10,10 +10,10 @@ import {
 	type DefaultResourceLoaderOptions,
 	type ResourceLoader,
 	type ResourceLoaderReloadOptions,
-} from "./resource-loader.ts";
+} from "../resources/resource-loader.ts";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./sdk.ts";
-import type { SessionManager } from "./session-manager.ts";
-import { SettingsManager } from "./settings-manager.ts";
+import type { SessionManager } from "../persistence/session-manager.ts";
+import { SettingsManager } from "../settings/settings-manager.ts";
 
 /**
  * Non-fatal issues collected while creating services or sessions.
@@ -205,11 +205,8 @@ export async function createAgentSessionServices(
 }
 
 /**
- * Create an AgentSession from previously created services.
- *
- * This keeps session creation separate from service creation so callers can
- * resolve model, thinking, tools, and other session inputs against the target
- * cwd before constructing the session.
+ * Internal helper: create an AgentSession from previously created services.
+ * Prefer createAgentSession at the package boundary.
  */
 export async function createAgentSessionFromServices(
 	options: CreateAgentSessionFromServicesOptions,

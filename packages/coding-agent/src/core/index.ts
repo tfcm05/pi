@@ -20,9 +20,7 @@ export {
 export {
 	type AgentSessionRuntimeDiagnostic,
 	type AgentSessionServices,
-	type CreateAgentSessionFromServicesOptions,
 	type CreateAgentSessionServicesOptions,
-	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "./agent-session-services.ts";
 export { type BashExecutorOptions, type BashResult, executeBashWithOperations } from "./bash-executor.ts";

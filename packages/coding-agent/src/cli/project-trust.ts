@@ -1,8 +1,7 @@
 import chalk from "chalk";
 import type { ProjectTrustContext } from "../core/extensions/types.ts";
 import type { AppMode } from "../core/project-trust.ts";
-import type { SettingsManager } from "../core/settings-manager.ts";
-import { showStartupInput, showStartupSelector } from "./startup-ui.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 
 export function createProjectTrustContext(options: {
 	cwd: string;
@@ -22,6 +21,7 @@ export function createProjectTrustContext(options: {
 				if (options.mode !== "interactive") {
 					return undefined;
 				}
+				const { showStartupSelector } = await import("./startup-ui.ts");
 				return showStartupSelector(
 					options.settingsManager,
 					title,
@@ -35,6 +35,7 @@ export function createProjectTrustContext(options: {
 				if (options.mode !== "interactive") {
 					return false;
 				}
+				const { showStartupSelector } = await import("./startup-ui.ts");
 				return (
 					(await showStartupSelector(options.settingsManager, `${title}\n${message}`, [
 						{ label: "Yes", value: true },
@@ -49,6 +50,7 @@ export function createProjectTrustContext(options: {
 				if (options.mode !== "interactive") {
 					return undefined;
 				}
+				const { showStartupInput } = await import("./startup-ui.ts");
 				return showStartupInput(options.settingsManager, title, placeholder);
 			},
 			notify: (message, type = "info") => {

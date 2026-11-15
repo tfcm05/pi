@@ -1,7 +1,5 @@
 # Development Rules
 
-本仓是本地精简 fork，不是上游 earendil-works/pi。
-
 ## Conversational Style
 
 - Keep answers short and concise

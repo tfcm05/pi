@@ -62,7 +62,7 @@ import { loadMcpRuntime } from "./runtime.lazy.ts";
 import type * as McpRuntime from "./runtime.ts";
 import type { McpServerConnection, McpServerLog, McpTransportFactory } from "./runtime.ts";
 import { createMcpToolDefinition, createMcpToolName, createMcpToolRenderers, type McpToolDetails } from "./tools.ts";
-import { type McpMenu, type McpUi, showMcpManager } from "./ui.ts";
+import type { McpMenu, McpUi } from "./ui.ts";
 
 export type { McpTransportFactory } from "./runtime.ts";
 
@@ -1084,7 +1084,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const { signal } = session;
 			let failure: string | undefined;
 			if (ctx.mode === "tui") {
-				await showMcpManager(ctx, async (ui) => {
+				await (await import("./ui.ts")).showMcpManager(ctx, async (ui) => {
 					failure = await signInWithUi(ui, server);
 				});
 			} else {
@@ -1283,7 +1283,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			handler: async (args, ctx) => {
 				const [action, name, ...extra] = args.trim().split(/\s+/).filter(Boolean);
 				if (action === undefined) {
-					if (ctx.mode === "tui") await showMcpManager(ctx, (ui) => manage(ui, ctx));
+					if (ctx.mode === "tui") await (await import("./ui.ts")).showMcpManager(ctx, (ui) => manage(ui, ctx));
 					else {
 						await pending;
 						ctx.ui.notify(formatStatus(), "info");

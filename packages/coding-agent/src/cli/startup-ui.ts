@@ -8,16 +8,16 @@ import {
 import { existsSync } from "fs";
 import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../config.ts";
 import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
-import { KeybindingsManager } from "../core/keybindings.ts";
-import { DefaultPackageManager, type ResolvedResource } from "../core/package-manager.ts";
-import { SettingsManager } from "../core/settings-manager.ts";
+import { KeybindingsManager } from "../settings/keybindings.ts";
+import { DefaultPackageManager, type ResolvedResource } from "../packages/package-manager.ts";
+import { SettingsManager } from "../settings/settings-manager.ts";
 import { ExtensionInputComponent } from "../modes/interactive/components/extension-input.ts";
 import { ExtensionSelectorComponent } from "../modes/interactive/components/extension-selector.ts";
 import {
 	FirstTimeSetupComponent,
 	type FirstTimeSetupResult,
 } from "../modes/interactive/components/first-time-setup.ts";
-import { SYSTEM_THEME_NAME } from "../modes/interactive/theme/system-theme.ts";
+import { SYSTEM_THEME_NAME } from "../ui-kit/theme/system-theme.ts";
 import {
 	getTerminalTheme,
 	initTheme,
@@ -28,8 +28,8 @@ import {
 	setTerminalColors,
 	setTheme,
 	type Theme,
-} from "../modes/interactive/theme/theme.ts";
-import { requestTerminalColors } from "../modes/interactive/theme/theme-controller.ts";
+} from "../ui-kit/theme/theme.ts";
+import { requestTerminalColors } from "../modes/interactive/theme-controller.ts";
 
 const OFFICIAL_PACKAGE_NAME = "pi-coding-agent";
 const OFFICIAL_APP_NAME = "pi";

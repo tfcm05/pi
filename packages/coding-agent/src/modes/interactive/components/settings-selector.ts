@@ -23,7 +23,7 @@ import {
 	type QuietStartup,
 	type TuiMode,
 	type WarningSettings,
-} from "../../../core/settings-manager.ts";
+} from "../../../settings/settings-manager.ts";
 import {
 	getSettingsListTheme,
 	parseAutoThemeSetting,

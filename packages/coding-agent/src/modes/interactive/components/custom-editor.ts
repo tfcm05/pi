@@ -7,7 +7,7 @@ import {
 	type TUI,
 	visibleWidth,
 } from "pi-tui";
-import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
+import type { AppKeybinding, KeybindingsManager } from "../../../settings/keybindings.ts";
 import type { StatusIndicator } from "./status-indicator.ts";
 
 export type CustomEditorOptions = EditorOptions & {

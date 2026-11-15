@@ -1,5 +1,5 @@
-import type { Usage } from "pi-ai/compat";
-import type { SessionEntry } from "./session-manager.ts";
+import type { Usage } from "pi-ai";
+import type { SessionEntry } from "../persistence/session-manager.ts";
 
 export interface UsageTotals {
 	input: number;

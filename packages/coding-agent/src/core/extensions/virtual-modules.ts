@@ -11,7 +11,7 @@ import * as bundledTypeboxValue from "typebox/value";
 /**
  * Host `pi-coding-agent` namespace for extensions.
  *
- * Do **not** statically import `../../index.ts` here: index re-exports loader
+ * Do **not** statically import `../../api/extension-entry.ts` here: it re-exports loader
  * (`discoverAndLoadExtensions`, …), and loader lazily imports this file for
  * `VIRTUAL_MODULES`. A static index import recreates
  * virtual-modules → index → loader → virtual-modules, which under jiti
@@ -19,8 +19,11 @@ import * as bundledTypeboxValue from "typebox/value";
  * `Maximum call stack size exceeded` when extensions resolve
  * `@earendil-works/pi-coding-agent`.
  *
+ * The bound namespace is the superset entry (root contract ∪ long tail), so the
+ * committed keep.json can never strand an extension at runtime.
+ *
  * `bindCodingAgentModule` is called from `getVirtualModules()` after both sides
- * have finished evaluating, using the already-loaded host index.
+ * have finished evaluating, using the already-loaded host entry.
  */
 let bundledPiCodingAgent: object | undefined;
 
@@ -74,6 +77,18 @@ Object.defineProperty(VIRTUAL_MODULES, "pi-coding-agent", {
 	get: codingAgentModule,
 });
 Object.defineProperty(VIRTUAL_MODULES, "@earendil-works/pi-coding-agent", {
+	enumerable: true,
+	configurable: true,
+	get: codingAgentModule,
+});
+// The root is a superset of the old surface, so "/compat" resolves to the same
+// namespace. Values stay identical so `instanceof` and class identity hold.
+Object.defineProperty(VIRTUAL_MODULES, "pi-coding-agent/compat", {
+	enumerable: true,
+	configurable: true,
+	get: codingAgentModule,
+});
+Object.defineProperty(VIRTUAL_MODULES, "@earendil-works/pi-coding-agent/compat", {
 	enumerable: true,
 	configurable: true,
 	get: codingAgentModule,

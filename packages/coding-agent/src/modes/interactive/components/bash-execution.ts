@@ -8,7 +8,7 @@ import {
 	DEFAULT_MAX_LINES,
 	type TruncationResult,
 	truncateTail,
-} from "../../../core/tools/truncate.ts";
+} from "../../../tools/truncate.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { DeferredDisplay } from "../streaming-content-coalesce.ts";
 import { theme } from "../theme/theme.ts";

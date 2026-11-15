@@ -1,18 +1,9 @@
 /**
- * Sleep helper that respects abort signal.
+ * Optional AbortSignal wrapper around pi-ai sleep (call sites may omit signal).
+ * Rejects with signal.reason when aborted — same semantics as pi-ai.
  */
+import { sleep as sleepWithSignal } from "pi-ai/utils/sleep";
+
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-	return new Promise((resolve, reject) => {
-		if (signal?.aborted) {
-			reject(new Error("Aborted"));
-			return;
-		}
-
-		const timeout = setTimeout(resolve, ms);
-
-		signal?.addEventListener("abort", () => {
-			clearTimeout(timeout);
-			reject(new Error("Aborted"));
-		});
-	});
+	return sleepWithSignal(ms, signal ?? new AbortController().signal);
 }

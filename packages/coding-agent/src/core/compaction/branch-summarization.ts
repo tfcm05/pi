@@ -8,14 +8,14 @@
 import type { AgentMessage, StreamFn } from "pi-agent-core";
 import type { RetryCallbacks, RetryPolicy } from "pi-ai";
 import { contentText, normalizeContext } from "pi-ai";
-import type { Model, SimpleStreamOptions, Usage } from "pi-ai/compat";
+import type { Model, SimpleStreamOptions, Usage } from "pi-ai";
 import {
 	convertToLlm,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "../messages.ts";
-import type { ReadonlySessionManager, SessionEntry } from "../session-manager.ts";
+import type { ReadonlySessionManager, SessionEntry } from "../../persistence/session-manager.ts";
 import { completeSummarization, estimateTokens, getSummarizationFailure } from "./compaction.ts";
 import {
 	computeFileLists,

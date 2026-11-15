@@ -2,8 +2,8 @@ import type { Terminal, WheelScrollLines } from "pi-tui";
 import { ProcessTerminal, type TUI, TuiAltScreen, TuiMainScreen } from "pi-tui";
 import { copyToClipboard } from "../../utils/clipboard.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
-import { keyDisplayText } from "./components/keybinding-hints.ts";
-import { theme } from "./theme/theme.ts";
+import { keyDisplayText } from "../../ui-kit/keybinding-hints.ts";
+import { theme } from "../../ui-kit/theme/theme.ts";
 
 export interface InteractiveTuiOptions {
 	readonly tuiMode: "regular" | "fullscreen";

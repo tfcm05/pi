@@ -171,6 +171,7 @@ const mainResult = await build({
 const oauthLoaderOutput = findContainingOutput(mainResult.metafile, "packages/ai/dist/auth/oauth/load.js");
 const imageResizeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/image-resize.js");
 const configOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/config.js");
+const themeRuntimeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/ui-kit/theme/theme-runtime.js");
 const lazyOutDir = dirname(oauthLoaderOutput);
 
 // These implementations are reached through variable-specifier imports or a
@@ -180,6 +181,12 @@ const lazyEntryPoints = {
 	anthropic: join(aiDistDir, "auth", "oauth", "anthropic.js"),
 	"image-resize-worker": join(codingAgentDistDir, "utils", "image-resize-worker.js"),
 	"openai-chatgpt": join(aiDistDir, "auth", "oauth", "openai-chatgpt.js"),
+	// theme.ts: reached through theme-runtime.ts, which resolves "./theme.js" at
+	// runtime so print/rpc never evaluate chalk / cli-highlight. A variable
+	// specifier cannot be followed by the bundler, so ship the implementation as
+	// its own file beside the chunk that requires it. Without this sidecar the
+	// require throws MODULE_NOT_FOUND and every theme.json load fails.
+	theme: join(codingAgentDistDir, "ui-kit", "theme", "theme.js"),
 };
 
 // Every OAuth flow loaded through importOAuthModule() must have a lazy entry,
@@ -230,6 +237,17 @@ if (dirname(imageResizeOutput) !== dirname(imageResizeWorkerOutput)) {
 // getCodemodeWorkerUrl() in config.ts resolves the worker next to its own chunk.
 if (dirname(configOutput) !== lazyOutDir) {
 	throw new Error("config.ts and the codemode worker were emitted into different directories");
+}
+// theme-runtime.ts resolves "./theme.js" relative to import.meta.url, so the
+// sidecar must land in the same directory as the chunk carrying it.
+if (dirname(themeRuntimeOutput) !== lazyOutDir) {
+	throw new Error(
+		`theme-runtime.ts (${relative(repoRoot, dirname(themeRuntimeOutput))}) and the theme sidecar (${relative(repoRoot, lazyOutDir)}) must share a directory`,
+	);
+}
+const themeSidecar = resolve(lazyOutDir, "theme.js");
+if (!existsSync(themeSidecar)) {
+	throw new Error("Theme implementation sidecar was not emitted; theme loading would fail at runtime");
 }
 
 const metafiles = [mainResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
