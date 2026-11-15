@@ -123,6 +123,8 @@ export {
 	mountContextUiWindow,
 	onTranscriptScroll,
 	loadOlderContextUi,
+	onTranscriptScrollbarDragEnd,
+	recalibrateTranscriptFromLayout,
 	addCacheWarmingUsage,
 	addCompactionCostNotice,
 	countDroppedThinkingBlocks,

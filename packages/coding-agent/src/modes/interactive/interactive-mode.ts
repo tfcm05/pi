@@ -173,6 +173,10 @@ import { getModelSearchText } from "./model-search.ts";
 import { type BlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
 import { StreamingContentCoalescer } from "./streaming-content-coalesce.ts";
 import {
+	DEFAULT_TRANSCRIPT_ROW_MEANS,
+	type TranscriptRowMeans,
+} from "./transcript-virtual-above.ts";
+import {
 	getAvailableThemes,
 	getAvailableThemesWithPaths,
 	getEditorTheme,
@@ -247,6 +251,10 @@ export class InteractiveMode {
 	contextUiEntries: SessionEntry[] = [];
 	contextUiStart = 0;
 	contextUiLoadingOlder = false;
+	contextUiRowMeans: TranscriptRowMeans = { ...DEFAULT_TRANSCRIPT_ROW_MEANS };
+	transcriptVirtualAbove = 0;
+	contextUiMeasuredWidth = 0;
+	unsubscribeTranscriptDragEnd: (() => void) | undefined;
 	static readonly CONTEXT_UI_INITIAL_ENTRIES = 48;
 	static readonly CONTEXT_UI_PAGE_ENTRIES = 24;
 	static readonly CONTEXT_UI_SCROLL_LOAD_LINES = 8;
@@ -749,10 +757,16 @@ export class InteractiveMode {
 			scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
 		});
 		this.transcriptScrollView = viewport.transcript;
+		viewport.transcript.virtualAbove = () => this.transcriptVirtualAbove;
+		viewport.transcript.onContentLayout = () => hostOps.recalibrateTranscriptFromLayout(this);
 		this.fullscreenLayoutRoot = viewport.root;
 		this.unsubscribeTranscriptScroll?.();
 		this.unsubscribeTranscriptScroll = viewport.transcript.onScroll((scrollTop: number) => {
 			hostOps.onTranscriptScroll(this, scrollTop);
+		});
+		this.unsubscribeTranscriptDragEnd?.();
+		this.unsubscribeTranscriptDragEnd = viewport.transcript.onScrollbarDragEnd(() => {
+			hostOps.onTranscriptScrollbarDragEnd(this);
 		});
 		this.mountInteractiveTui(this.renderer, [
 			this.documentContainer,

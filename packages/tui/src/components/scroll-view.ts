@@ -87,15 +87,53 @@ export class ScrollView extends Container {
 		return this.currentScrollbar;
 	}
 
+	/** Unmounted prefix height in rows. Scrollbar geometry only — nothing is inserted into the child. */
+	virtualAbove?: () => number;
+
+	/** Fired after {@link updateLayout} stores the mounted content height. */
+	onContentLayout?: (contentHeight: number) => void;
+
+	/** Same rows {@link getScrollbarGeometry} and drag mapping subtract. Non-finite or negative is zero. */
+	get virtualAboveRows(): number {
+		const above = this.virtualAbove?.() ?? 0;
+		if (!Number.isFinite(above) || above <= 0) return 0;
+		return above;
+	}
+
 	get isScrollbarVisible(): boolean {
 		if (this.scrollbar === "always") return this.currentViewportHeight > 0;
 		return (
-			this.scrollbar === "auto" && this.contentHeightField > this.currentViewportHeight && this.transientScrollbarVisible
+			this.scrollbar === "auto" &&
+			this.contentHeightField + this.virtualAboveRows > this.currentViewportHeight &&
+			this.transientScrollbarVisible
 		);
 	}
 
 	get isScrollbarActive(): boolean {
 		return this.scrollbarActive;
+	}
+
+	private scrollbarDragging = false;
+	private scrollbarDragEndListeners: Array<() => void> = [];
+
+	get isScrollbarDragging(): boolean {
+		return this.scrollbarDragging;
+	}
+
+	/** While true, callers should not prepend content; the end listeners run once on release. */
+	setScrollbarDragging(dragging: boolean): void {
+		if (dragging === this.scrollbarDragging) return;
+		this.scrollbarDragging = dragging;
+		if (dragging) return;
+		for (const listener of this.scrollbarDragEndListeners) listener();
+	}
+
+	onScrollbarDragEnd(listener: () => void): () => void {
+		this.scrollbarDragEndListeners.push(listener);
+		return () => {
+			const index = this.scrollbarDragEndListeners.indexOf(listener);
+			if (index >= 0) this.scrollbarDragEndListeners.splice(index, 1);
+		};
 	}
 
 	setScrollbar(scrollbar: ScrollViewScrollbar): void {
@@ -111,7 +149,7 @@ export class ScrollView extends Container {
 	}
 
 	private markScrollbarActivity(): void {
-		if (this.scrollbar !== "auto" || this.contentHeightField <= this.currentViewportHeight) return;
+		if (this.scrollbar !== "auto" || this.contentHeightField + this.virtualAboveRows <= this.currentViewportHeight) return;
 		this.transientScrollbarVisible = true;
 		if (this.scrollbarHideTimer) {
 			clearTimeout(this.scrollbarHideTimer);
@@ -228,7 +266,8 @@ export class ScrollView extends Container {
 		if (this.followEnd && this.currentScrollTop === maxScrollTop && !this.followSuppressedAtEnd) {
 			this.followingEnd = true;
 		}
-		if (this.contentHeightField <= this.currentViewportHeight) this.hideTransientScrollbar();
+		if (this.contentHeightField + this.virtualAboveRows <= this.currentViewportHeight) this.hideTransientScrollbar();
+		this.onContentLayout?.(this.contentHeightField);
 	}
 
 	override addChild(_component: Component): void {

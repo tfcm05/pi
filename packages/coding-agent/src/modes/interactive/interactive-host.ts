@@ -30,6 +30,7 @@ import type { ActiveEditor, CompactionQueuedMessage, EditorSlotDialog, Interacti
 import type { ProgramStatusReporter } from "./program-status-reporter.ts";
 import type { StreamingContentCoalescer } from "./streaming-content-coalesce.ts";
 import type { InteractiveThemeController } from "./theme-controller.ts";
+import type { TranscriptRowMeans } from "./transcript-virtual-above.ts";
 import type { AssistantMessage } from "pi-ai";
 import type * as TuiLayouts from "pi-tui";
 import type { AutocompleteProvider, Component, Container, MarkdownTheme, Spacer, TUI, TuiAltScreen, TuiMainScreen, TuiMainScreenRenderState } from "pi-tui";
@@ -68,6 +69,10 @@ readonly agent: Agent;
 	contextUiEntries: SessionEntry[];
 
 	contextUiLoadingOlder: boolean;
+
+	contextUiMeasuredWidth: number;
+
+	contextUiRowMeans: TranscriptRowMeans;
 
 	contextUiStart: number;
 
@@ -234,9 +239,13 @@ readonly settingsManager: SettingsManager;
 
 	transcriptScrollView: TuiLayouts.ScrollView | undefined;
 
+	transcriptVirtualAbove: number;
+
 	ui: TUI;
 
 	unsubscribe?: () => void;
+
+	unsubscribeTranscriptDragEnd: (() => void) | undefined;
 
 	unsubscribeTranscriptScroll: (() => void) | undefined;
 
@@ -385,6 +394,8 @@ export type InteractiveRenderHost = Pick<
 	| "compactionQueuedMessages"
 	| "contextUiEntries"
 	| "contextUiLoadingOlder"
+	| "contextUiMeasuredWidth"
+	| "contextUiRowMeans"
 	| "contextUiStart"
 	| "customFooter"
 	| "customHeader"
@@ -424,6 +435,7 @@ export type InteractiveRenderHost = Pick<
 	| "streamingMessage"
 	| "toolOutputExpanded"
 	| "transcriptScrollView"
+	| "transcriptVirtualAbove"
 	| "ui"
 	| "welcomeComponents"
 	| "workingIndicatorOptions"
@@ -444,6 +456,8 @@ export type InteractiveLifecycleHost = Pick<
 	| "compactionQueuedMessages"
 	| "contextUiEntries"
 	| "contextUiLoadingOlder"
+	| "contextUiMeasuredWidth"
+	| "contextUiRowMeans"
 	| "contextUiStart"
 	| "customFooter"
 	| "customHeader"
@@ -501,6 +515,7 @@ export type InteractiveLifecycleHost = Pick<
 	| "themeController"
 	| "toolOutputExpanded"
 	| "transcriptScrollView"
+	| "transcriptVirtualAbove"
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
@@ -527,6 +542,8 @@ export type InteractiveSelectorsHost = Pick<
 	| "compactionQueuedMessages"
 	| "contextUiEntries"
 	| "contextUiLoadingOlder"
+	| "contextUiMeasuredWidth"
+	| "contextUiRowMeans"
 	| "contextUiStart"
 	| "customFooter"
 	| "customHeader"
@@ -585,6 +602,7 @@ export type InteractiveSelectorsHost = Pick<
 	| "themeController"
 	| "toolOutputExpanded"
 	| "transcriptScrollView"
+	| "transcriptVirtualAbove"
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
@@ -610,6 +628,8 @@ export type InteractiveEventHost = Pick<
 	| "compactionQueuedMessages"
 	| "contextUiEntries"
 	| "contextUiLoadingOlder"
+	| "contextUiMeasuredWidth"
+	| "contextUiRowMeans"
 	| "contextUiStart"
 	| "customFooter"
 	| "customHeader"
@@ -670,6 +690,7 @@ export type InteractiveEventHost = Pick<
 	| "themeController"
 	| "toolOutputExpanded"
 	| "transcriptScrollView"
+	| "transcriptVirtualAbove"
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
@@ -697,6 +718,8 @@ export type InteractiveCommandsHost = Pick<
 	| "compactionQueuedMessages"
 	| "contextUiEntries"
 	| "contextUiLoadingOlder"
+	| "contextUiMeasuredWidth"
+	| "contextUiRowMeans"
 	| "contextUiStart"
 	| "customFooter"
 	| "customHeader"
@@ -759,6 +782,7 @@ export type InteractiveCommandsHost = Pick<
 	| "themeController"
 	| "toolOutputExpanded"
 	| "transcriptScrollView"
+	| "transcriptVirtualAbove"
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
@@ -786,6 +810,8 @@ export type InteractiveEditorHost = Pick<
 	| "compactionQueuedMessages"
 	| "contextUiEntries"
 	| "contextUiLoadingOlder"
+	| "contextUiMeasuredWidth"
+	| "contextUiRowMeans"
 	| "contextUiStart"
 	| "customFooter"
 	| "customHeader"
@@ -849,6 +875,7 @@ export type InteractiveEditorHost = Pick<
 	| "themeController"
 	| "toolOutputExpanded"
 	| "transcriptScrollView"
+	| "transcriptVirtualAbove"
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"

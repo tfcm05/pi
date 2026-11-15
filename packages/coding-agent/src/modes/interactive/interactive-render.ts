@@ -58,6 +58,7 @@ import {
 } from "./interactive-status.ts";
 import * as uiHelpers from "./interactive-ui-helpers.ts";
 import type { InteractiveRenderHost } from "./interactive-host.ts";
+import { calibrateRowMeans, virtualAboveRows } from "./transcript-virtual-above.ts";
 
 
 /** Provider and cancellation errors are not a sign that host install was replaced mid-session. */
@@ -441,6 +442,7 @@ export function syncContextUiState(host: InteractiveRenderHost, entries: Session
 	host.contextUiStart = mountedFromStart
 		? 0
 		: Math.max(0, entries.length - 48);
+	syncTranscriptVirtualAbove(host);
 }
 
 /** First paint / rebuild: mount only the recent context window. */
@@ -454,10 +456,54 @@ export function mountContextUiWindow(host: InteractiveRenderHost, options: { upd
 		);
 		host.chatContainer.insertChild(1, new Spacer(1));
 	}
+	syncTranscriptVirtualAbove(host);
 }
 
+function syncTranscriptVirtualAbove(host: InteractiveRenderHost): void {
+	host.transcriptVirtualAbove =
+		host.contextUiStart <= 0
+			? 0
+			: virtualAboveRows(host.contextUiEntries, host.contextUiStart, host.contextUiRowMeans);
+}
+
+/** Remeasure mounted rows when the terminal width changes; otherwise republish the estimate. */
+export function recalibrateTranscriptFromLayout(host: InteractiveRenderHost): void {
+	const terminalWidth = Math.max(1, host.ui.terminal.columns);
+	const contentWidth = host.transcriptScrollView?.getContentWidth(terminalWidth) ?? terminalWidth;
+	if (contentWidth === host.contextUiMeasuredWidth) {
+		syncTranscriptVirtualAbove(host);
+		return;
+	}
+	const mounted = host.contextUiEntries.slice(host.contextUiStart);
+	if (mounted.length === 0) {
+		host.transcriptVirtualAbove = 0;
+		return;
+	}
+	const hint = host.contextUiStart > 0 && host.chatContainer.children.length >= 2 ? 2 : 0;
+	let rows = 0;
+	for (let i = hint; i < host.chatContainer.children.length; i++) {
+		const child = host.chatContainer.children[i];
+		if (!child) break;
+		rows += child.render(contentWidth).length;
+	}
+	if (rows <= 0) {
+		syncTranscriptVirtualAbove(host);
+		return;
+	}
+	host.contextUiRowMeans = calibrateRowMeans(host.contextUiRowMeans, mounted, rows);
+	host.contextUiMeasuredWidth = contentWidth;
+	syncTranscriptVirtualAbove(host);
+}
 export function onTranscriptScroll(host: InteractiveRenderHost, scrollTop: number): void {
+	if (host.transcriptScrollView?.isScrollbarDragging) return;
 	if (scrollTop > 8) return;
+	void loadOlderContextUi(host);
+}
+
+/** Prepend once the thumb is released at the top, after drag suppressed the scroll listener. */
+export function onTranscriptScrollbarDragEnd(host: InteractiveRenderHost): void {
+	const scrollTop = host.transcriptScrollView?.scrollTop;
+	if (scrollTop === undefined || scrollTop > 8) return;
 	void loadOlderContextUi(host);
 }
 
@@ -503,11 +549,19 @@ export function loadOlderContextUi(host: InteractiveRenderHost): void {
 		const terminalWidth = Math.max(1, host.ui.terminal.columns);
 		const contentWidth = sv?.getContentWidth(terminalWidth) ?? terminalWidth;
 		let prefixHeight = 0;
+		let entryRows = 0;
 		for (let i = 0; i < prefixCount + hintCount; i++) {
 			const child = host.chatContainer.children[i];
 			if (!child) break;
-			prefixHeight += child.render(contentWidth).length;
+			const height = child.render(contentWidth).length;
+			prefixHeight += height;
+			if (i >= hintCount) entryRows += height;
 		}
+		if (entryRows > 0) {
+			host.contextUiRowMeans = calibrateRowMeans(host.contextUiRowMeans, prefixEntries, entryRows);
+		}
+		host.contextUiMeasuredWidth = contentWidth;
+		syncTranscriptVirtualAbove(host);
 
 		// contentHeightField only updates in updateLayout; bump it before scrollTo
 		// so the anchor is not clamped to the pre-prepend maxScrollTop.

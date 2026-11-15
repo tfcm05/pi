@@ -1046,8 +1046,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	): void {
 		const maxThumbOffset = geometry.trackHeight - geometry.thumbHeight;
 		const thumbOffset = Math.max(0, Math.min(maxThumbOffset, pointerY - geometry.trackTop - grabOffset));
-		const scrollTop = maxThumbOffset === 0 ? 0 : Math.round((thumbOffset / maxThumbOffset) * geometry.maxScrollTop);
-		scrollView.scrollTo(scrollTop);
+		const virtualTop = maxThumbOffset === 0 ? 0 : Math.round((thumbOffset / maxThumbOffset) * geometry.maxScrollTop);
+		scrollView.scrollTo(virtualTop - scrollView.virtualAboveRows);
 	}
 
 	private handleScrollbarMouseEvent(event: SgrMouseEvent): boolean {
@@ -1084,6 +1084,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.pressedUrl = undefined;
 		this.selectionDragged = false;
 		this.setScrollbarHover(target.scrollView);
+		target.scrollView.setScrollbarDragging(true);
 		const onThumb =
 			event.y >= target.geometry.thumbTop && event.y < target.geometry.thumbTop + target.geometry.thumbHeight;
 		const grabOffset = onThumb ? event.y - target.geometry.thumbTop : Math.floor(target.geometry.thumbHeight / 2);
@@ -1096,7 +1097,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private stopScrollbarDrag(): void {
+		const scrollView = this.scrollbarDrag?.scrollView;
 		this.scrollbarDrag = undefined;
+		scrollView?.setScrollbarDragging(false);
 	}
 
 	private getScrollSelectionPoint(scrollView: ScrollView, x: number, y: number): SelectionPoint | undefined {
