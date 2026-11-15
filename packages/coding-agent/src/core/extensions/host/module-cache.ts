@@ -1,0 +1,538 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import { stripTypeScriptTypes } from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { getAgentDir } from "../../../utils/storage/config.ts";
+
+/*
+ * Extension module cache.
+ *
+ * npm extension packages ship TypeScript sources (pi-extmgr alone is 99 files).
+ * Loading them through jiti costs ~0.9 s because jiti resolves every
+ * extensionless import by probing candidate paths: one `pi` start performs
+ * ~88k stat calls for ~11k unique paths.
+ *
+ * This module transpiles a package's module graph once into a plain ESM mirror
+ * under the agent cache directory, so later loads are ordinary `import()` calls
+ * Node resolves natively (~60 ms for the whole of pi-extmgr). Every unsupported
+ * construct falls back to jiti, so a package either benefits from the cache or
+ * keeps working exactly as before.
+ *
+ * Runtimes that embed the host modules (bundled CLI, compiled binary) hand pi
+ * libraries to extensions through virtual modules instead of node_modules. The
+ * cached mirror reproduces that with generated shims that re-export the very
+ * same host objects, so an extension still sees one pi-tui / one pi-ai instance.
+ */
+
+const CACHE_FORMAT = 2;
+const ENTRY_MARKER = ".ok";
+const TRANSPILE_EXTENSIONS = new Set([".ts", ".mts"]);
+const COPY_EXTENSIONS = new Set([".js", ".mjs"]);
+const MODULE_EXTENSIONS = new Set([...TRANSPILE_EXTENSIONS, ...COPY_EXTENSIONS, ".tsx", ".cts", ".cjs"]);
+const TRANSPILE_EXTENSION = /\.(ts|mts)$/i;
+const STATIC_SPECIFIER = /(\bfrom\s*|\bimport\s*)(["'])([^"'\n]+)\2/g;
+const DYNAMIC_SPECIFIER = /\bimport\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
+const VIRTUAL_GLOBAL = "__PI_EXTENSION_VIRTUAL_MODULES__";
+const VIRTUAL_DIR = "__pi_virtual__";
+const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const MAX_MODULES = 5000;
+const STALE_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
+
+export interface ExtensionModuleCacheOptions {
+	aliases?: Record<string, string>;
+	virtualModules?: Record<string, unknown>;
+	cacheRoot?: string;
+	onDiagnostic?: (message: string) => void;
+}
+
+/** Cached graph could not represent a package faithfully; the caller must fall back to jiti. */
+class CacheUnsupported extends Error {}
+
+/**
+ * Load an extension package through the module cache.
+ * Returns the module namespace, or undefined when the cache cannot represent it.
+ */
+export async function importExtensionModuleWithCache(
+	entryPath: string,
+	options: ExtensionModuleCacheOptions = {},
+): Promise<unknown | undefined> {
+	if (process.env.PI_EXTENSION_CACHE === "0") return undefined;
+	if (!fs.existsSync(entryPath)) {
+		options.onDiagnostic?.(`extension module cache skipped for ${entryPath}: entry does not exist`);
+		return undefined;
+	}
+
+	try {
+		const entryFile = fs.realpathSync(entryPath);
+		const { root, standalone } = resolveCacheRoot(entryFile);
+		const entryRel = toPosix(path.relative(root, entryFile));
+		const host: HostModules = { aliases: options.aliases ?? {}, virtualModules: options.virtualModules ?? {} };
+		if (Object.keys(host.virtualModules).length > 0) {
+			// Generated shims read the host instances from here; object identity is
+			// what keeps extensions sharing the runtime's single pi-tui / pi-ai.
+			(globalThis as Record<string, unknown>)[VIRTUAL_GLOBAL] = host.virtualModules;
+		}
+		const cacheRoot = options.cacheRoot ?? path.join(getAgentDir(), "cache", "extensions");
+		const cacheDir = path.join(cacheRoot, cacheKey(root, entryRel, host, standalone));
+		const cachedEntry = path.join(cacheDir, toCachedPath(entryRel));
+		if (!fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) {
+			buildCache({ root, entryRel, host, cacheDir, standalone });
+		}
+		return await import(pathToFileURL(cachedEntry).href);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		options.onDiagnostic?.(`extension module cache skipped for ${entryPath}: ${reason}`);
+		return undefined;
+	}
+}
+
+interface HostModules {
+	aliases: Record<string, string>;
+	virtualModules: Record<string, unknown>;
+}
+
+interface CacheRequest {
+	root: string;
+	entryRel: string;
+	host: HostModules;
+	cacheDir: string;
+	/** The entry is a loose module file with no package.json above it. */
+	standalone: boolean;
+}
+
+/** Export names of a host module, or an empty list when the namespace cannot be read. */
+function exportNames(namespace: unknown): string[] {
+	if (namespace === null || typeof namespace !== "object") return [];
+	try {
+		return Object.keys(namespace).sort();
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Directory that scopes the module graph. A package scopes by its manifest; a
+ * loose extension file has no manifest, so its own directory scopes it and the
+ * import graph alone decides which files belong together.
+ */
+function resolveCacheRoot(file: string): { root: string; standalone: boolean } {
+	const start = path.dirname(file);
+	let dir = start;
+	while (true) {
+		if (fs.existsSync(path.join(dir, "package.json"))) return { root: dir, standalone: false };
+		const parent = path.dirname(dir);
+		if (parent === dir) return { root: start, standalone: true };
+		dir = parent;
+	}
+}
+
+function cacheKey(root: string, entryRel: string, host: HostModules, standalone: boolean): string {
+	// A standalone entry is keyed by its own graph: walking the parent directory
+	// would tie two unrelated loose extensions to each other's edits.
+	const files = (standalone ? graphFiles(root, entryRel) : listPackageModules(root)).map((rel) => {
+		const stat = fs.statSync(path.join(root, rel));
+		return [rel, Math.floor(stat.mtimeMs), stat.size];
+	});
+	const identity = readPackageIdentity(root, entryRel);
+	const payload = JSON.stringify({
+		format: CACHE_FORMAT,
+		entry: entryRel,
+		package: [identity.name, identity.version],
+		node: process.versions.node.split(".")[0],
+		aliases: host.aliases,
+		// Shim files re-export exactly these names, so any API change rebuilds.
+		virtualModules: Object.entries(host.virtualModules)
+			.map(([key, namespace]) => [key, exportNames(namespace)])
+			.sort(([a], [b]) => String(a).localeCompare(String(b))),
+		files,
+	});
+	const digest = crypto.createHash("sha256").update(payload).digest("hex").slice(0, 16);
+	return `${identity.slug}-${digest}`;
+}
+
+/** Files reachable from the entry through relative imports, without transpiling them. */
+function graphFiles(root: string, entryRel: string): string[] {
+	const seen = new Set<string>();
+	const pending = [entryRel];
+	while (pending.length > 0) {
+		const rel = pending.pop() as string;
+		if (seen.has(rel)) continue;
+		if (seen.size > MAX_MODULES) throw new CacheUnsupported(`${root} has too many modules to cache`);
+		seen.add(rel);
+		const file = path.join(root, rel);
+		let source: string;
+		try {
+			source = fs.readFileSync(file, "utf8");
+		} catch {
+			continue;
+		}
+		for (const match of source.matchAll(new RegExp(STATIC_SPECIFIER.source, "g"))) {
+			const specifier = match[3];
+			if (!specifier.startsWith(".") && !specifier.startsWith("/")) continue;
+			const resolved = resolveModuleFile(path.dirname(file), specifier);
+			if (!resolved) continue;
+			const targetRel = toPosix(path.relative(root, resolved));
+			if (targetRel.startsWith("..") || path.isAbsolute(targetRel)) continue;
+			pending.push(targetRel);
+		}
+	}
+	return [...seen].sort();
+}
+
+function readPackageIdentity(root: string, entryRel: string): { slug: string; name: string; version: string } {
+	if (!fs.existsSync(path.join(root, "package.json"))) {
+		// A loose extension file is its own identity; the entry name is the slug.
+		const name = path.basename(entryRel, path.extname(entryRel));
+		const slug = name.replace(/[^a-z0-9.-]+/gi, "_").replace(/^_+|_+$/g, "");
+		return { slug: slug || "extension", name, version: "0" };
+	}
+	let name = path.basename(root);
+	let version = "0";
+	try {
+		const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as {
+			name?: string;
+			version?: string;
+		};
+		name = manifest.name ?? name;
+		version = manifest.version ?? version;
+	} catch {
+		// Fallbacks still invalidate on any file change through the mtime list.
+	}
+	const slug = name.replace(/[^a-z0-9.-]+/gi, "_").replace(/^_+|_+$/g, "");
+	return { slug: slug || "extension", name, version };
+}
+
+function listPackageModules(root: string): string[] {
+	const out: string[] = [];
+	const walk = (dir: string): void => {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			if (entry.name === "node_modules" || entry.name === ".git") continue;
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) {
+				walk(full);
+				continue;
+			}
+			if (entry.isSymbolicLink()) continue;
+			if (!MODULE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+			out.push(toPosix(path.relative(root, full)));
+			if (out.length > MAX_MODULES) throw new CacheUnsupported(`${root} has too many modules to cache`);
+		}
+	};
+	walk(root);
+	return out.sort();
+}
+
+/** Drop cache entries for older versions of the same package so updates do not accumulate. */
+function pruneStaleCaches(cacheDir: string, slug: string): void {
+	const parent = path.dirname(cacheDir);
+	let entries: string[];
+	try {
+		entries = fs.readdirSync(parent);
+	} catch {
+		return;
+	}
+	const cutoff = Date.now() - STALE_CACHE_MS;
+	for (const entry of entries) {
+		if (!entry.startsWith(`${slug}-`) || entry === path.basename(cacheDir)) continue;
+		const candidate = path.join(parent, entry);
+		try {
+			if (fs.lstatSync(candidate).mtimeMs < cutoff) fs.rmSync(candidate, { recursive: true, force: true });
+		} catch {
+			// Another process may be using it; skipping is always safe.
+		}
+	}
+}
+
+function buildCache(request: CacheRequest): void {
+	const { root, entryRel, host, cacheDir } = request;
+	if (fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) return;
+	// Transpile before touching the filesystem: an unsupported package must not
+	// leave a half-built cache directory behind.
+	const bareDependencies = new Map<string, string>();
+	const modules = transpiledGraph(root, entryRel, host, bareDependencies);
+	fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
+	const tempDir = `${cacheDir}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+	fs.rmSync(tempDir, { recursive: true, force: true });
+	try {
+		for (const [rel, code] of modules) {
+			const target = path.join(tempDir, toCachedPath(rel));
+			fs.mkdirSync(path.dirname(target), { recursive: true });
+			fs.writeFileSync(target, code);
+		}
+		for (const [shimRel, code] of virtualShims(host)) {
+			const target = path.join(tempDir, shimRel);
+			fs.mkdirSync(path.dirname(target), { recursive: true });
+			fs.writeFileSync(target, code);
+		}
+		fs.writeFileSync(path.join(tempDir, "package.json"), `${JSON.stringify({ type: "module" }, null, "\t")}\n`);
+		linkDependencies(tempDir, bareDependencies);
+		fs.writeFileSync(path.join(tempDir, ENTRY_MARKER), `${JSON.stringify({ format: CACHE_FORMAT })}\n`);
+		pruneStaleCaches(cacheDir, readPackageIdentity(root, entryRel).slug);
+		try {
+			fs.renameSync(tempDir, cacheDir);
+		} catch {
+			// A concurrent pi process published the same cache entry first.
+			fs.rmSync(tempDir, { recursive: true, force: true });
+		}
+	} catch (error) {
+		fs.rmSync(tempDir, { recursive: true, force: true });
+		throw error;
+	}
+}
+
+/** Deterministic cache directory name for one host module; index keeps distinct keys apart. */
+function virtualShimPath(specifier: string, host: HostModules): string | undefined {
+	const keys = Object.keys(host.virtualModules);
+	const index = keys.indexOf(specifier);
+	if (index < 0) return undefined;
+	return `${VIRTUAL_DIR}/${index}-${specifier.replace(/[^a-z0-9]+/gi, "_")}.js`;
+}
+
+/** Shim modules that re-export host instances, so cached extensions keep the runtime's singleton. */
+function virtualShims(host: HostModules): Array<[string, string]> {
+	const shims: Array<[string, string]> = [];
+	for (const specifier of Object.keys(host.virtualModules)) {
+		const shimRel = virtualShimPath(specifier, host);
+		if (!shimRel) continue;
+		shims.push([shimRel, shimSource(specifier, host.virtualModules[specifier])]);
+	}
+	return shims;
+}
+
+function shimSource(specifier: string, namespace: unknown): string {
+	const lines = [`const host = globalThis.${VIRTUAL_GLOBAL}[${JSON.stringify(specifier)}];`];
+	const names = exportNames(namespace).filter((name) => name !== "default");
+	const renamed: string[] = [];
+	for (const [index, name] of names.entries()) {
+		if (IDENTIFIER.test(name)) {
+			lines.push(`export const ${name} = host[${JSON.stringify(name)}];`);
+			continue;
+		}
+		lines.push(`const __export${index} = host[${JSON.stringify(name)}];`);
+		renamed.push(`__export${index} as ${JSON.stringify(name)}`);
+	}
+	if (renamed.length > 0) lines.push(`export { ${renamed.join(", ")} };`);
+	if (exportNames(namespace).includes("default")) lines.push("export default host.default;");
+	lines.push("");
+	return lines.join("\n");
+}
+
+/** Relative specifier from one cached module directory to another, POSIX separators. */
+function relativeSpecifier(fromDir: string, target: string): string {
+	const relative = toPosix(path.relative(fromDir, target));
+	return relative.startsWith(".") ? relative : `./${relative}`;
+}
+
+/** Cached modules resolve bare specifiers through links to the packages they actually import. */
+function linkDependencies(cacheDir: string, bareDependencies: Map<string, string>): void {
+	if (bareDependencies.size === 0) return;
+	const nodeModules = path.join(cacheDir, "node_modules");
+	fs.mkdirSync(nodeModules, { recursive: true });
+	for (const [name, directory] of bareDependencies) {
+		const target = path.join(nodeModules, name);
+		fs.mkdirSync(path.dirname(target), { recursive: true });
+		if (!fs.existsSync(target)) fs.symlinkSync(directory, target, "dir");
+	}
+}
+
+/** Package name a bare specifier belongs to: "@scope/name" or "name". */
+function packageNameOf(specifier: string): string | undefined {
+	const parts = specifier.split("/");
+	if (specifier.startsWith("@")) return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : undefined;
+	return parts[0]?.length ? parts[0] : undefined;
+}
+
+/**
+ * Resolve one bare specifier the way the installed package would (pnpm keeps most
+ * dependencies in the shared store rather than in the package's own node_modules),
+ * then link that directory into the cache so Node resolves it natively too.
+ */
+function locateBareDependency(importer: string, specifier: string): { name: string; directory: string } | undefined {
+	const name = packageNameOf(specifier);
+	if (!name || specifier.startsWith("node:")) return undefined;
+	let resolved: string;
+	try {
+		resolved = createRequire(importer).resolve(specifier);
+	} catch {
+		// Builtins and unresolvable peers stay untouched; native linking then fails
+		// and the caller falls back to jiti.
+		return undefined;
+	}
+	let directory = path.dirname(resolved);
+	while (true) {
+		if (fs.existsSync(path.join(directory, "package.json"))) return { name, directory };
+		const parent = path.dirname(directory);
+		if (parent === directory) return undefined;
+		directory = parent;
+	}
+}
+
+/** Transpile every module reachable from the entry, rewriting specifiers to their cached targets. */
+function transpiledGraph(
+	root: string,
+	entryRel: string,
+	host: HostModules,
+	bareDependencies: Map<string, string>,
+): Map<string, string> {
+	const files = new Map<string, string>();
+	const pending: string[] = [entryRel];
+	while (pending.length > 0) {
+		const rel = pending.pop() as string;
+		if (files.has(rel)) continue;
+		if (files.size > MAX_MODULES) throw new CacheUnsupported(`${root} has too many modules to cache`);
+		const source = fs.readFileSync(path.join(root, rel), "utf8");
+		const module = rewriteModuleSource(root, rel, source, host);
+		for (const [name, directory] of module.bare) bareDependencies.set(name, directory);
+		files.set(rel, module.code);
+		for (const dependency of module.dependencies) {
+			if (!files.has(dependency)) pending.push(dependency);
+		}
+	}
+	return files;
+}
+
+interface RewrittenModule {
+	code: string;
+	dependencies: string[];
+	bare: Map<string, string>;
+}
+
+function rewriteModuleSource(root: string, rel: string, source: string, host: HostModules): RewrittenModule {
+	const extension = path.extname(rel).toLowerCase();
+	if (!TRANSPILE_EXTENSIONS.has(extension) && !COPY_EXTENSIONS.has(extension)) {
+		throw new CacheUnsupported(`unsupported module type ${rel}`);
+	}
+	const originalFile = path.join(root, rel);
+	const originalDir = path.dirname(originalFile);
+	const dependencies: string[] = [];
+	const bare = new Map<string, string>();
+	let code = TRANSPILE_EXTENSIONS.has(extension)
+		? stripTypeScriptTypes(source, { mode: "transform" })
+		: source;
+
+	/* Rewrites one specifier to its cached target. Bare specifiers that are not
+	 * aliased stay untouched: they resolve through the linked node_modules tree,
+	 * exactly as they would from the installed package. */
+	const rewriteSpecifier = (specifier: string): string | undefined => {
+		const shim = virtualShimPath(specifier, host);
+		if (shim) return relativeSpecifier(path.dirname(rel), shim);
+		const aliased = resolveAlias(specifier, host.aliases);
+		if (aliased) return pathToFileURL(aliased).href;
+		if (!specifier.startsWith(".") && !specifier.startsWith("/")) {
+			const dependency = locateBareDependency(originalFile, specifier);
+			if (dependency) bare.set(dependency.name, dependency.directory);
+			return undefined;
+		}
+		const resolved = resolveModuleFile(originalDir, specifier);
+		if (!resolved) {
+			throw new CacheUnsupported(`${rel} imports an unresolved specifier ${specifier}`);
+		}
+		const targetRel = toPosix(path.relative(root, resolved));
+		if (targetRel.startsWith("..") || path.isAbsolute(targetRel)) {
+			throw new CacheUnsupported(`${rel} imports ${targetRel} from outside its package`);
+		}
+		dependencies.push(targetRel);
+		const cacheTarget = toCachedPath(targetRel);
+		const relative = toPosix(path.relative(path.dirname(rel), cacheTarget));
+		return relative.startsWith(".") ? relative : `./${relative}`;
+	};
+
+	code = code.replace(DYNAMIC_SPECIFIER, (match: string, quote: string, specifier: string) => {
+		const rewritten = rewriteSpecifier(specifier);
+		return rewritten === undefined ? match : `import(${quote}${rewritten}${quote})`;
+	});
+	code = code.replace(STATIC_SPECIFIER, (match: string, prefix: string, quote: string, specifier: string) => {
+		const rewritten = rewriteSpecifier(specifier);
+		return rewritten === undefined ? match : `${prefix}${quote}${rewritten}${quote}`;
+	});
+
+	const importMeta = rewriteImportMeta(code, originalFile);
+	return {
+		code: `${importMeta.preamble.join("\n")}${importMeta.preamble.length > 0 ? "\n" : ""}${importMeta.code}`,
+		dependencies,
+		bare,
+	};
+}
+
+/**
+ * Extension modules locate assets next to their sources through `import.meta.url`
+ * (helper scripts, sibling entry files). Cached copies live elsewhere, so those
+ * expressions must keep pointing at the installed package.
+ */
+function rewriteImportMeta(code: string, originalFile: string): { code: string; preamble: string[] } {
+	if (!code.includes("import.meta.")) return { code, preamble: [] };
+	const preamble: string[] = [];
+	let next = code.split("import.meta.filename").join("__piModuleFilename");
+	next = next.split("import.meta.dirname").join("__piModuleDirname");
+	next = next.split("import.meta.url").join("__piModuleUrl");
+	if (next.includes("__piModuleFilename")) {
+		preamble.push(`const __piModuleFilename = ${JSON.stringify(originalFile)};`);
+	}
+	if (next.includes("__piModuleDirname")) {
+		preamble.push(`const __piModuleDirname = ${JSON.stringify(path.dirname(originalFile))};`);
+	}
+	if (next.includes("__piModuleUrl")) {
+		preamble.push(`const __piModuleUrl = ${JSON.stringify(pathToFileURL(originalFile).href)};`);
+	}
+	if (next.includes("import.meta.resolve")) {
+		// Resolve as the installed package would, not as the cache directory would.
+		next = next.split("import.meta.resolve").join("__piResolve");
+		if (!preamble.some((line) => line.startsWith("const __piModuleUrl"))) {
+			preamble.push(`const __piModuleUrl = ${JSON.stringify(pathToFileURL(originalFile).href)};`);
+		}
+		preamble.push('import { createRequire as __piCreateRequire } from "node:module";');
+		preamble.push('import { pathToFileURL as __piPathToFileURL } from "node:url";');
+		preamble.push(
+			`const __piResolve = (specifier, parent) => { const resolved = __piCreateRequire(parent ?? __piModuleUrl).resolve(specifier); return /^[a-z]+:/i.test(resolved) ? resolved : __piPathToFileURL(resolved).href; };`,
+		);
+	}
+	return { code: next, preamble };
+}
+
+function resolveAlias(specifier: string, aliases: Record<string, string>): string | undefined {
+	const parts = specifier.split("/");
+	const prefixLength = specifier.startsWith("@") ? 2 : 1;
+	for (let count = parts.length; count >= prefixLength; count--) {
+		const head = parts.slice(0, count).join("/");
+		const target = aliases[head];
+		if (target) {
+			const rest = parts.slice(count).join("/");
+			return rest.length > 0 ? path.join(target, rest) : target;
+		}
+	}
+	return undefined;
+}
+
+function resolveModuleFile(fromDir: string, specifier: string): string | undefined {
+	const base = path.resolve(fromDir, specifier);
+	const extension = path.extname(base).toLowerCase();
+	const candidates = [base];
+	if (extension === ".js") {
+		const stem = base.slice(0, -3);
+		candidates.push(`${stem}.ts`, `${stem}.mts`);
+	}
+	if (extension === "") {
+		for (const suffix of [".ts", ".mts", ".js", ".mjs", "/index.ts", "/index.mts", "/index.js", "/index.mjs"]) {
+			candidates.push(`${base}${suffix}`);
+		}
+	}
+	for (const candidate of candidates) {
+		try {
+			if (fs.statSync(candidate).isFile()) return candidate;
+		} catch {
+			// try the next candidate
+		}
+	}
+	return undefined;
+}
+
+/** Mirrored path for one package-relative module: TypeScript becomes .js, JavaScript keeps its name. */
+function toCachedPath(rel: string): string {
+	return rel.replace(TRANSPILE_EXTENSION, ".js");
+}
+
+function toPosix(value: string): string {
+	return value.split(path.sep).join("/");
+}

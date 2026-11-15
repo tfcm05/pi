@@ -47,6 +47,13 @@ const isTypeScriptSourceRuntime = !isBunBinary && path.extname(fileURLToPath(imp
 const usesEmbeddedModules = isBunBinary || isNodeSeaBinary || isBundledNode;
 
 let createJitiPromise: Promise<typeof createJiti> | undefined;
+let moduleCachePromise: Promise<typeof import("./module-cache.ts")> | undefined;
+
+/** Loaded on demand: cold paths (print/rpc startup) never pay for the cache module. */
+function getModuleCache(): Promise<typeof import("./module-cache.ts")> {
+	moduleCachePromise ??= import("./module-cache.ts");
+	return moduleCachePromise;
+}
 
 function getCreateJiti(): Promise<typeof createJiti> {
 	createJitiPromise ??= (usesEmbeddedModules ? import("./jiti-static-loader.ts") : import("./jiti-loader.ts")).then(
@@ -599,6 +606,26 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 		}
 	}
 
+	/* Extension packages are thousands of modules of TypeScript; the cache mirrors
+	 * the graph as plain ESM so Node resolves it natively instead of jiti probing
+	 * every candidate path (~88k stat calls per start). Embedded-module runtimes
+	 * (bundled CLI, compiled binary) get generated shims that re-export the same
+	 * host instances jiti's virtualModules would hand out. TypeScript-source dev
+	 * runs keep using jiti because they resolve through tsconfig paths. */
+	if (!isTypeScriptSourceRuntime) {
+		const { importExtensionModuleWithCache } = await getModuleCache();
+		const cached = await importExtensionModuleWithCache(canonicalizePath(extensionPath), {
+			aliases: usesEmbeddedModules ? undefined : getAliases(),
+			virtualModules: usesEmbeddedModules ? await getVirtualModules() : undefined,
+			onDiagnostic:
+				process.env.PI_EXTENSION_CACHE_DEBUG === "1" ? (message: string) => console.warn(message) : undefined,
+		});
+		const cachedFactory = (cached as { default?: unknown } | undefined)?.default;
+		if (typeof cachedFactory === "function") {
+			if (isCurrentCacheToken(cacheToken)) extensionCache.set(extensionPath, cachedFactory as ExtensionFactory);
+			return cachedFactory as ExtensionFactory;
+		}
+	}
 	const createJitiImpl = await getCreateJiti();
 	// Compiled binaries and the bundled Node distribution use embedded modules.
 	// Source TypeScript reuses host modules and root tsconfig paths. Unbundled
