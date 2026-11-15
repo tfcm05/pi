@@ -106,6 +106,7 @@ export interface AgentSessionExtensionState {
 	extensionAbortHandler: (() => void) | undefined;
 	extensionShutdownHandler: ShutdownHandler | undefined;
 	extensionErrorListener: ExtensionErrorListener | undefined;
+	extensionRefreshCommandsHandler: (() => void) | undefined;
 	extensionErrorUnsubscriber: (() => void) | undefined;
 }
 
@@ -157,6 +158,7 @@ export function createAgentSessionState(): AgentSessionState {
 			extensionAbortHandler: undefined,
 			extensionShutdownHandler: undefined,
 			extensionErrorListener: undefined,
+			extensionRefreshCommandsHandler: undefined,
 			extensionErrorUnsubscriber: undefined,
 		},
 	};

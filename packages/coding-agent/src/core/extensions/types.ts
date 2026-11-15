@@ -171,6 +171,7 @@ export type {
 	GetCommandsHandler,
 	SetActiveToolsHandler,
 	RefreshToolsHandler,
+	RefreshCommandsHandler,
 	SetModelHandler,
 	GetThinkingLevelHandler,
 	SetThinkingLevelHandler,

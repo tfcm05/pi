@@ -173,6 +173,8 @@ export interface ExtensionBindings {
 	abortHandler?: () => void;
 	shutdownHandler?: ShutdownHandler;
 	onError?: ExtensionErrorListener;
+	/** Rebuild command autocomplete when extensions register or re-register commands. */
+	refreshCommands?: () => void;
 }
 
 export type QueuedInputDisposition = "handled" | "queued";

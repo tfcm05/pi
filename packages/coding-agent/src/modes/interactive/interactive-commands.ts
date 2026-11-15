@@ -783,6 +783,12 @@ export async function bindCurrentSessionExtensions(host: InteractiveCommandsHost
 		onError: (error) => {
 			showExtensionError(host, error.extensionPath, error.error, error.stack);
 		},
+		refreshCommands: () => {
+			// Extensions may register/re-register commands (e.g. after a lazy hydrate), and the
+			// autocomplete provider snapshots the command table when it is built. Rebuild it so
+			// a late registration (like /workflows gaining getArgumentCompletions) becomes visible.
+			host.setupAutocompleteProvider();
+		},
 	});
 
 	setRegisteredThemes(host.session.resourceLoader.getThemes().themes);

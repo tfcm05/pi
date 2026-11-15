@@ -82,6 +82,9 @@ export async function sessionBindExtensions(access: SessionExtensionBindAccess, 
 	}
 	if (bindings.onError !== undefined) {
 		access._ext.extensionErrorListener = bindings.onError;
+	if (bindings.refreshCommands !== undefined) {
+		access._ext.extensionRefreshCommandsHandler = bindings.refreshCommands;
+	}
 	}
 
 	session_applyExtensionBindings(access, access._extensionRunner);
@@ -219,6 +222,7 @@ export function session_bindExtensionCore(access: SessionExtensionBindAccess, ru
 			getSettings: () => access.settingsManager.getSettings(),
 			setActiveTools: (toolNames) => access.setActiveToolsByName(toolNames),
 			refreshTools: () => access.refreshToolRegistry(),
+			refreshCommands: () => access._ext.extensionRefreshCommandsHandler?.(),
 			getCommands,
 			setModel: async (model) => {
 				if (!access._modelRuntime.hasConfiguredAuth(model.provider)) return false;

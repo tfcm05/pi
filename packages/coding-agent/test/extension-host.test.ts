@@ -42,6 +42,7 @@ interface Harness {
 		setActiveTools: unknown[];
 		setSessionName: unknown[];
 		refreshTools: number;
+		refreshCommands: number;
 	};
 	toolResults: Array<{ call: string; result: unknown }>;
 	uiPrompts: Array<{ method: string; args: unknown[] }>;
@@ -81,6 +82,7 @@ async function setupHarness(
 		setActiveTools: [] as unknown[],
 		setSessionName: [] as unknown[],
 		refreshTools: 0,
+		refreshCommands: 0,
 	};
 	const toolResults: Harness["toolResults"] = [];
 	const uiPrompts: Harness["uiPrompts"] = [];
@@ -107,6 +109,9 @@ async function setupHarness(
 			},
 			refreshTools: () => {
 				calls.refreshTools++;
+			},
+			refreshCommands: () => {
+				calls.refreshCommands++;
 			},
 			getCommands: () => [],
 			setModel: () => Promise.resolve(true),
@@ -268,6 +273,33 @@ test("same-extension duplicate command registration overwrites (last wins)", asy
 	assert.equal(commands.length, 1, "loader stores commands in a Map: same name overwrites");
 	assert.equal(commands[0].description, "second");
 	assert.equal(commands[0].invocationName, "dupe");
+});
+
+test("command registration during load does not fire refreshCommands (pre-bind no-op)", async () => {
+	const harness = await setupHarness((api) => {
+		api.registerCommand("early", { description: "stub", handler: async () => {} });
+	});
+	// registerCommand() is legal while extensions load; bindCore() has not run yet, so the
+	// loader's stub refresh does nothing. The host does one rebuild after bind for this case.
+	assert.equal(harness.calls.refreshCommands, 0, "pre-bind refresh is a no-op");
+});
+
+test("a command registered after bind triggers refreshCommands and keeps argumentHint", async () => {
+	let api: ExtensionAPI | undefined;
+	const harness = await setupHarness((extensionApi) => {
+		api = extensionApi;
+		api.registerCommand("late", { description: "stub", handler: async () => {} });
+	});
+	assert.equal(harness.calls.refreshCommands, 0);
+
+	// Extensions that hydrate late re-register the same name with richer metadata;
+	// the refresh hook is what makes the new getArgumentCompletions visible.
+	api?.registerCommand("late", { description: "real", handler: async () => {} });
+	assert.equal(harness.calls.refreshCommands, 1, "post-bind registration rebuilds autocomplete");
+
+	// argumentHint is stored by the loader and reaches the runner's resolved command.
+	api?.registerCommand("hinted", { description: "has hint", argumentHint: "<name>", handler: async () => {} });
+	assert.equal(harness.runner.getCommand("hinted")?.argumentHint, "<name>");
 });
 
 // ---------------------------------------------------------------------------
