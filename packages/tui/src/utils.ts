@@ -46,9 +46,11 @@ const markCharRegex = /^\p{Mark}$/v;
 const terminalSpacingMarkRegex =
 	/^(?:[\p{Spacing_Mark}--[\u1734\u302E\u302F]]|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/v;
 const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
+// Unicode whitespace, matching what `String.prototype.trim` removes.
+const unicodeSpaceRegex = /^\s+$/;
 
 // Cache for non-ASCII strings
-const WIDTH_CACHE_SIZE = 512;
+const WIDTH_CACHE_SIZE = 8192;
 const widthCache = new Map<string, number>();
 
 export const cjkBreakRegex =
@@ -793,14 +795,44 @@ function* graphemeSegments(text: string): Generator<string> {
 	for (const { segment } of graphemeSegmenter.segment(text)) yield segment;
 }
 
+/** True for a single grapheme that JS `trim()` removes (ASCII space/tab and Unicode spaces such as U+3000). */
+function isSpaceGrapheme(segment: string): boolean {
+	if (segment.length === 1) {
+		const code = segment.charCodeAt(0);
+		if (code === 0x20 || code === 0x09) return true;
+		if (code < 0x7f) return false;
+	}
+	return unicodeSpaceRegex.test(segment);
+}
+
+interface TokenizedLine {
+	tokens: string[];
+	/** Visible width of each token, parallel to `tokens`. */
+	widths: number[];
+	/** True when a token is whitespace-only, equivalent to `token.trim() === ""`. */
+	spaces: boolean[];
+	/** True when a tab was seen, in which case the cached widths are not trustworthy. */
+	hasTab: boolean;
+}
+
 /**
- * Split text into words while keeping ANSI codes attached.
+ * Split text into words while keeping ANSI codes attached, and report each token's visible width.
+ *
+ * Computing the width while segmenting avoids a second grapheme pass (plus an LRU lookup) per token
+ * in `wrapSingleLine`, which is the hottest path when wrapping CJK-heavy markdown.
  */
-function splitIntoTokensWithAnsi(text: string): string[] {
+function splitIntoTokensWithAnsi(text: string): TokenizedLine {
 	const tokens: string[] = [];
+	const widths: number[] = [];
+	const spaces: boolean[] = [];
 	let current = "";
+	let currentWidth = 0;
+	let currentAllSpace = true;
+	// `token.trim() === ""` treats escape codes as content, so a token carrying ANSI is never whitespace.
+	let currentHasAnsi = false;
 	let pendingAnsi = ""; // ANSI codes waiting to be attached to next visible content
 	let currentKind: "space" | "word" | null = null;
+	let hasTab = false;
 	let i = 0;
 
 	const flushCurrent = (): void => {
@@ -808,8 +840,13 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 			return;
 		}
 		tokens.push(current);
+		widths.push(currentWidth);
+		spaces.push(currentAllSpace && !currentHasAnsi);
 		current = "";
+		currentWidth = 0;
 		currentKind = null;
+		currentAllSpace = true;
+		currentHasAnsi = false;
 	};
 
 	while (i < text.length) {
@@ -829,15 +866,22 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 		if (end === -1) end = text.length;
 
 		const chunk = text.slice(i, end);
+		if (chunk.includes("\t")) hasTab = true;
 		// Printable ASCII characters are single graphemes, so skip the segmenter for them.
 		const ascii = isPrintableAscii(chunk);
 		for (const segment of ascii ? chunk : graphemeSegments(chunk)) {
+			// `kind` matches the historical tokenizer exactly: only U+0020 separates a token.
 			const segmentIsSpace = segment === " ";
+			const segmentIsTrimSpace = isSpaceGrapheme(segment);
+			const segmentWidth = ascii ? 1 : graphemeWidth(segment);
 			if (!ascii && !segmentIsSpace && cjkBreakRegex.test(segment)) {
 				flushCurrent();
+				const hadAnsi = pendingAnsi !== "";
 				const token = pendingAnsi + segment;
 				pendingAnsi = "";
 				tokens.push(token);
+				widths.push(segmentWidth);
+				spaces.push(!hadAnsi && segmentIsTrimSpace);
 				continue;
 			}
 
@@ -850,10 +894,13 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 			if (pendingAnsi) {
 				current += pendingAnsi;
 				pendingAnsi = "";
+				currentHasAnsi = true;
 			}
 
 			currentKind = segmentKind;
 			current += segment;
+			currentWidth += segmentWidth;
+			if (currentAllSpace && !segmentIsTrimSpace) currentAllSpace = false;
 		}
 
 		i = end;
@@ -872,9 +919,11 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 
 	if (current) {
 		tokens.push(current);
+		widths.push(currentWidth);
+		spaces.push(currentAllSpace && !currentHasAnsi);
 	}
 
-	return tokens;
+	return { tokens, widths, spaces, hasTab };
 }
 
 /**
@@ -922,26 +971,54 @@ export function wrapTextWithAnsi(text: string, width: number): string[] {
 	return result.length > 0 ? result : [""];
 }
 
-function wrapSingleLine(line: string, width: number): string[] {
+/**
+ * Accumulates wrapped lines plus their visible widths.
+ */
+interface WrapOutput {
+	lines: string[];
+	widths: number[];
+}
+
+/**
+ * Push a finished line together with the width accumulated while wrapping it.
+ *
+ * Lines are pushed untrimmed; `wrapSingleLineInto` trims the whole batch at the end, which keeps the
+ * historical behaviour (a trailing underline reset must not block the trim).
+ */
+function pushWrapped(out: WrapOutput, line: string, knownWidth: number): void {
+	out.lines.push(line);
+	out.widths.push(knownWidth);
+}
+
+function wrapSingleLineInto(line: string, width: number, out: WrapOutput): void {
 	if (!line) {
-		return [""];
+		out.lines.push("");
+		out.widths.push(0);
+		return;
 	}
 
-	const visibleLength = visibleWidth(line);
-	if (visibleLength <= width) {
-		return [line];
+	// Cheap early return for lines that already fit. This pre-scan is also load-bearing for speed:
+	// without it every fitting ASCII line would pay for a full tokenization pass.
+	const lineWidth = visibleWidth(line);
+	if (lineWidth <= width) {
+		out.lines.push(line);
+		out.widths.push(lineWidth);
+		return;
 	}
 
-	const wrapped: string[] = [];
+	const before = out.lines.length;
 	const tracker = new AnsiCodeTracker();
-	const tokens = splitIntoTokensWithAnsi(line);
+	const { tokens, widths, spaces, hasTab } = splitIntoTokensWithAnsi(line);
 
 	let currentLine = "";
 	let currentVisibleLength = 0;
+	let currentWidth = 0;
 
-	for (const token of tokens) {
-		const tokenVisibleLength = visibleWidth(token);
-		const isWhitespace = token.trim() === "";
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index]!;
+		// Widths come straight from segmentation; tabs expand during normalization, so fall back.
+		const tokenVisibleLength = hasTab ? visibleWidth(token) : widths[index]!;
+		const isWhitespace = spaces[index]!;
 
 		// Token itself is too long - break it character by character
 		if (tokenVisibleLength > width && !isWhitespace) {
@@ -951,18 +1028,22 @@ function wrapSingleLine(line: string, width: number): string[] {
 				if (lineEndReset) {
 					currentLine += lineEndReset;
 				}
-				wrapped.push(currentLine);
+				pushWrapped(out, currentLine, currentWidth);
 				currentLine = "";
 				currentVisibleLength = 0;
+				currentWidth = 0;
 			}
 
 			// Break long token - breakLongWord handles its own resets
 			const broken = breakLongWord(token, width, tracker);
 			for (let i = 0; i < broken.length - 1; i++) {
-				wrapped.push(broken[i]!);
+				const part = broken[i]!;
+				out.lines.push(part);
+				out.widths.push(visibleWidth(part));
 			}
-			currentLine = broken[broken.length - 1];
+			currentLine = broken[broken.length - 1]!;
 			currentVisibleLength = visibleWidth(currentLine);
+			currentWidth = currentVisibleLength;
 			continue;
 		}
 
@@ -970,25 +1051,29 @@ function wrapSingleLine(line: string, width: number): string[] {
 		const totalNeeded = currentVisibleLength + tokenVisibleLength;
 
 		if (totalNeeded > width && currentVisibleLength > 0) {
-			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
+			// Trim trailing whitespace, then add the underline reset (not a full reset, to preserve
+			// background). The final trim pass will not strip past the reset, so track the true width.
 			let lineToWrap = currentLine.trimEnd();
 			const lineEndReset = tracker.getLineEndReset();
 			if (lineEndReset) {
 				lineToWrap += lineEndReset;
 			}
-			wrapped.push(lineToWrap);
+			pushWrapped(out, lineToWrap, currentWidth);
 			if (isWhitespace) {
 				// Don't start new line with whitespace
 				currentLine = tracker.getActiveCodes();
 				currentVisibleLength = 0;
+				currentWidth = 0;
 			} else {
 				currentLine = tracker.getActiveCodes() + token;
 				currentVisibleLength = tokenVisibleLength;
+				currentWidth = tokenVisibleLength;
 			}
 		} else {
 			// Add to current line
 			currentLine += token;
 			currentVisibleLength += tokenVisibleLength;
+			currentWidth += tokenVisibleLength;
 		}
 
 		updateTrackerFromText(token, tracker);
@@ -996,11 +1081,59 @@ function wrapSingleLine(line: string, width: number): string[] {
 
 	if (currentLine) {
 		// No reset at end of final line - let caller handle it
-		wrapped.push(currentLine);
+		pushWrapped(out, currentLine, currentWidth);
 	}
 
-	// Trailing whitespace can cause lines to exceed the requested width
-	return wrapped.length > 0 ? wrapped.map((line) => line.trimEnd()) : [""];
+	// Trailing whitespace can cause lines to exceed the requested width; the batch is trimmed here
+	// (rather than at push time) so a trailing reset code cannot hide the spaces behind it.
+	for (let index = before; index < out.lines.length; index++) {
+		const raw = out.lines[index]!;
+		const trimmed = raw.trimEnd();
+		if (trimmed !== raw) {
+			out.lines[index] = trimmed;
+			// Drop only what was actually removed, so the width stays exact without a rescan. Tabs and
+			// Unicode spaces are wider (or narrower) than one column per code unit, so rescan those.
+			const dropped = raw.slice(trimmed.length);
+			out.widths[index] =
+				dropped.length > 0 && /^ +$/.test(dropped)
+					? Math.max(0, out.widths[index]! - dropped.length)
+					: visibleWidth(trimmed);
+		}
+	}
+}
+
+function wrapSingleLine(line: string, width: number): string[] {
+	const out: WrapOutput = { lines: [], widths: [] };
+	wrapSingleLineInto(line, width, out);
+	return out.lines;
+}
+
+/**
+ * Like {@link wrapTextWithAnsi}, but also reports each wrapped line's visible width.
+ *
+ * Callers that pad every line to a common width (notably `Markdown.render`) would otherwise run an
+ * extra full `visibleWidth()` scan per line, which is one of the largest costs in markdown rendering.
+ */
+export function wrapTextWithWidths(text: string, width: number): WrapOutput {
+	if (!text) {
+		return { lines: [""], widths: [0] };
+	}
+
+	// Handle newlines by processing each line separately
+	// Track ANSI state across lines so styles carry over after literal newlines
+	const inputLines = text.split(/\r\n|\r|\n/);
+	const out: WrapOutput = { lines: [], widths: [] };
+	const tracker = new AnsiCodeTracker();
+
+	for (const inputLine of inputLines) {
+		// Prepend active ANSI codes from previous lines (except for first line)
+		const prefix = out.lines.length > 0 ? tracker.getActiveCodes() : "";
+		wrapSingleLineInto(prefix + inputLine, width, out);
+		// Update tracker with codes from this line for next iteration
+		updateTrackerFromText(inputLine, tracker);
+	}
+
+	return out.lines.length > 0 ? out : { lines: [""], widths: [0] };
 }
 
 export const PUNCTUATION_REGEX = /[(){}[\]<>.,;:'"!?+\-=*/\\|&%^$#@~`]/;

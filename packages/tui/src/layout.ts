@@ -83,7 +83,7 @@ function isFlowContainer(component: Component): component is Container {
 	return (
 		component instanceof Container &&
 		getLayoutNode(component) === undefined &&
-		component.render === Container.prototype.render
+		(component.render === Container.prototype.render || component instanceof TranscriptContainer)
 	);
 }
 
@@ -214,12 +214,6 @@ function layoutFlowContainer(
 		if (!indexed) {
 			contentY += height;
 			mouseChildren.push({ component: child, height });
-		}
-	}
-	if (indexed) {
-		for (let index = 0; index < container.children.length; index++) {
-			const child = container.children[index];
-			if (child) mouseChildren.push({ component: child, height: indexed.heightAt(index) });
 		}
 	}
 	container.setMouseLayout(Math.max(1, Math.floor(width)), mouseChildren);

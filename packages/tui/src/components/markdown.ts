@@ -4,7 +4,8 @@ import { ensureLatexLoaded, getRenderLatex } from "../latex.lazy.ts";
 import { markComponentDirty } from "../render-context.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
-import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { BlockTokenCache } from "./markdown-block-cache.ts";
+import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi, wrapTextWithWidths } from "../utils.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
@@ -268,6 +269,12 @@ export class Markdown implements Component {
 	// Line cache lives in RenderContext. Tokens depend only on source, so they survive theme/width invalidation.
 	// Held weakly: a token tree is about ten times the source size, and every transcript message keeps a Markdown.
 	private cachedTokens?: WeakRef<{ source: string; tokens: Token[] }>;
+	// Per-block tokens for streaming messages, where the whole-document cache above never hits because the
+	// source grows every frame. Held strongly on purpose: a weak ref gets collected between frames and the
+	// whole message is re-lexed every frame. It is released once the source stops changing, at which point
+	// `cachedTokens` serves every render and the block cache could never hit again.
+	private blockTokens?: BlockTokenCache;
+	private lastLexedSource?: string;
 
 	constructor(
 		text: string,
@@ -310,12 +317,27 @@ export class Markdown implements Component {
 		// Replace tabs with 3 spaces for consistent rendering
 		const normalizedText = text.replace(/\t/g, "   ");
 
-		// Parse markdown to HTML-like tokens
+		// Parse markdown to HTML-like tokens.
+		//
+		// Two caches, because the two workloads could not be more different:
+		// - settled text: the whole-document cache hits and nothing is lexed at all.
+		// - streaming text: the source changes every frame, so the whole-document cache can never hit. The
+		//   block cache then keeps every settled block and re-lexes only the trailing one.
 		const cached = this.cachedTokens?.deref();
 		let tokens = cached?.source === normalizedText ? cached.tokens : undefined;
 		if (!tokens) {
-			tokens = markdownParser.lexer(normalizedText);
-			trimPartialClosingFences(tokens);
+			if (this.lastLexedSource === normalizedText) {
+				// Source stopped changing: `cachedTokens` now covers this Markdown, so drop the block cache.
+				this.blockTokens = undefined;
+			}
+			const blockTokens = this.blockTokens ?? new BlockTokenCache();
+			this.blockTokens = blockTokens;
+			tokens = blockTokens.lex(
+				normalizedText,
+				(block) => markdownParser.lexer(block),
+				trimPartialClosingFences,
+			);
+			this.lastLexedSource = normalizedText;
 			this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
 		}
 
@@ -331,14 +353,19 @@ export class Markdown implements Component {
 			}
 		}
 
-		// Wrap lines (NO padding, NO background yet)
+		// Wrap lines (NO padding, NO background yet). Widths come back from the wrapper so the padding
+		// pass below does not need a second full visible-width scan of every line.
 		const wrappedLines: string[] = [];
+		const wrappedWidths: number[] = [];
 		for (const line of renderedLines) {
 			if (isImageLine(line)) {
 				wrappedLines.push(line);
+				wrappedWidths.push(visibleWidth(line));
 			} else {
-				for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
-					wrappedLines.push(wrappedLine);
+				const wrapped = wrapTextWithWidths(line, contentWidth);
+				for (let index = 0; index < wrapped.lines.length; index++) {
+					wrappedLines.push(wrapped.lines[index]!);
+					wrappedWidths.push(wrapped.widths[index]!);
 				}
 			}
 		}
@@ -349,7 +376,8 @@ export class Markdown implements Component {
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const contentLines: string[] = [];
 
-		for (const line of wrappedLines) {
+		for (let lineIndex = 0; lineIndex < wrappedLines.length; lineIndex++) {
+			const line = wrappedLines[lineIndex]!;
 			if (isImageLine(line)) {
 				contentLines.push(line);
 				continue;
@@ -360,8 +388,9 @@ export class Markdown implements Component {
 			if (bgFn) {
 				contentLines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
 			} else {
-				// No background - just pad to width
-				const visibleLen = visibleWidth(lineWithMargins);
+				// No background - just pad to width. The wrapped width is already known, and the margins
+				// contribute exactly `paddingX` columns each, so no rescan is needed here.
+				const visibleLen = wrappedWidths[lineIndex]! + this.paddingX * 2;
 				const paddingNeeded = Math.max(0, width - visibleLen);
 				contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
 			}
