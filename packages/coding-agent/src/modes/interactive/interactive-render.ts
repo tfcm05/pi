@@ -9,12 +9,10 @@ import {
 	BashExecutionComponent,
 	BranchSummaryMessageComponent,
 	CACHE_TTL_MS,
-	collectCacheMisses,
 	CompactionSummaryMessageComponent,
 	CONFIG_DIR_NAME,
 	CustomEntryComponent,
 	CustomMessageComponent,
-	detectCacheMiss,
 	detectInstallChange,
 	formatCacheWarmingUsage,
 	formatTokens,
@@ -322,7 +320,7 @@ export function renderSessionItems(host: InteractiveRenderHost,
 	// Cache misses are not persisted, unlike successful cache-warming usage.
 	// Re-derive them and inject them after the assistant messages that paid for them.
 	const cacheMisses = host.settingsManager.getShowCacheMissNotices()
-		? collectCacheMisses(host.sessionManager.getEntries(), host.session.modelRuntime)
+		? host.sessionManager.collectCachedCacheMisses(host.session.modelRuntime)
 		: new Map<AssistantMessage, CacheMiss>();
 
 	if (options.updateFooter) {
@@ -604,7 +602,7 @@ export function maybeShowCacheMissNotice(host: InteractiveRenderHost, message: A
 	if (!host.settingsManager.getShowCacheMissNotices()) return;
 
 	// Entries don't contain `message` yet: message_end fires before persistence.
-	const miss = detectCacheMiss(host.sessionManager.getEntries(), message, host.session.modelRuntime);
+	const miss = host.sessionManager.detectCacheMissForMessage(message, host.session.modelRuntime);
 	if (miss) addCacheMissNotice(host, miss);
 }
 

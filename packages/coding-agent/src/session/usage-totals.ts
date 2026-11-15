@@ -1,31 +1,10 @@
 import type { Usage } from "pi-ai";
-import type { SessionEntry } from "../persistence/session-manager.ts";
+import type { SessionEntry } from "../shared/session-entry.ts";
+import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/usage-totals.ts";
 
-export interface UsageTotals {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
-}
-
-export function createUsageTotals(): UsageTotals {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		cost: 0,
-	};
-}
-
-export function addUsageToTotals(totals: UsageTotals, usage: Usage): void {
-	totals.input += usage.input;
-	totals.output += usage.output;
-	totals.cacheRead += usage.cacheRead;
-	totals.cacheWrite += usage.cacheWrite;
-	totals.cost += usage.cost.total;
-}
+// Aggregation primitives live in shared/ so persistence can maintain footer stats
+// without a persistence→session layer edge. Re-exported here for existing callers.
+export { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/usage-totals.ts";
 
 /** Sum of two usages, keeping the optional token splits when either side reports them. */
 export function combineUsage(first: Usage, second: Usage): Usage {

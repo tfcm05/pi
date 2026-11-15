@@ -4,7 +4,7 @@ import type { AgentSession } from "../../../session/agent-session.ts";
 import { areExperimentalFeaturesEnabled } from "../experimental.ts";
 import type { ContextUsage } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../shared/footer-data-provider.ts";
-import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../../../session/usage-totals.ts";
+import type { UsageTotals } from "../../../session/usage-totals.ts";
 import { theme } from "../theme/theme.ts";
 
 /**
@@ -119,26 +119,10 @@ export class FooterComponent implements Component {
 			return cached;
 		}
 
-		// Calculate cumulative usage from ALL session entries (not just post-compaction messages)
-		const usageTotals = createUsageTotals();
-		let latestCacheHitRate: number | undefined;
-
-		for (const entry of sessionManager.getEntries()) {
-			if (entry.type === "usage") {
-				addUsageToTotals(usageTotals, entry.usage);
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
-				addUsageToTotals(usageTotals, entry.message.usage);
-
-				const latestPromptTokens =
-					entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
-				latestCacheHitRate =
-					latestPromptTokens > 0 ? (entry.message.usage.cacheRead / latestPromptTokens) * 100 : undefined;
-			} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
-				addUsageToTotals(usageTotals, entry.message.usage);
-			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-				addUsageToTotals(usageTotals, entry.usage);
-			}
-		}
+		// Usage totals are aggregated incrementally by SessionManager (one pass per
+		// append/invalidation); the footer reads the precomputed snapshot instead of
+		// rescanning every session entry on every frame.
+		const { usageTotals, latestCacheHitRate } = sessionManager.getSessionFooterUsageStats();
 
 		// Calculate context usage from session (handles compaction correctly).
 		// After compaction, tokens are unknown until the next LLM response.

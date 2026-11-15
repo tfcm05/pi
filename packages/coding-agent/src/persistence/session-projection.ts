@@ -422,7 +422,7 @@ function selectContextEntries(path: SessionEntry[]): SessionEntry[] {
  * If leafId is provided, walks from that entry to root.
  * Handles compaction and branch summaries along the path.
  */
-function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
+export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
 	const messages = sessionEntryToContextMessages(entry);
 	if (!edit) return messages;
 	const replacement = edit.replacement;
@@ -552,7 +552,11 @@ export function loadIndexedEntriesFromFile(filePath: string): IndexedFileEntry[]
 	if (!existsSync(resolvedFilePath)) return [];
 
 	const indexed: IndexedFileEntry[] = [];
-	let pending = Buffer.alloc(0);
+	// L1: pending bytes live in a chunk list; a line is materialized once when its
+	// newline arrives. `pending = Buffer.concat([pending, chunk])` re-copied the whole
+	// partial line per read — O(file²) on multi-MB single-line entries.
+	let pendingChunks: Buffer[] = [];
+	let pendingBytes = 0;
 	let pendingFileOffset = 0;
 	let pendingNeedsNewline = false;
 	const fd = openSync(resolvedFilePath, "r");
@@ -563,28 +567,39 @@ export function loadIndexedEntriesFromFile(filePath: string): IndexedFileEntry[]
 			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
 			if (bytesRead === 0) break;
 
-			pending = Buffer.concat([pending, buffer.subarray(0, bytesRead)]);
+			const chunk = buffer.subarray(0, bytesRead);
 			let lineStart = 0;
-			for (let i = 0; i < pending.length; i++) {
-				if (pending[i] !== 0x0a) continue;
-				const lineBuf = pending.subarray(lineStart, i);
+			for (let i = 0; i < chunk.length; i++) {
+				if (chunk[i] !== 0x0a) continue;
+				// Assemble the line: copied partial-prefix chunks (if any) plus this
+				// chunk's segment. Each byte is copied at most once here.
+				const lineBuf =
+					pendingChunks.length === 0
+						? chunk.subarray(lineStart, i)
+						: Buffer.concat([...pendingChunks, chunk.subarray(lineStart, i)], pendingBytes + i - lineStart);
 				const entry = parseSessionEntryLine(lineBuf.toString("utf8"));
 				if (entry) {
 					indexed.push({
 						entry,
-						offset: pendingFileOffset + lineStart,
+						offset: pendingFileOffset,
 						length: lineBuf.length,
 					});
 				}
+				pendingFileOffset += lineBuf.length + 1;
+				pendingChunks = [];
+				pendingBytes = 0;
 				lineStart = i + 1;
 			}
-			if (lineStart > 0) {
-				pendingFileOffset += lineStart;
-				pending = Buffer.from(pending.subarray(lineStart));
+			if (lineStart < chunk.length) {
+				// Copy the tail: `buffer` is reused by the next readSync.
+				const tail = Buffer.from(chunk.subarray(lineStart));
+				pendingChunks.push(tail);
+				pendingBytes += tail.length;
 			}
 		}
 
-		if (pending.length > 0) {
+		if (pendingBytes > 0) {
+			const pending = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks, pendingBytes);
 			const entry = parseSessionEntryLine(pending.toString("utf8"));
 			if (entry) {
 				indexed.push({
@@ -626,6 +641,27 @@ export function readEntryAtLocation(filePath: string, location: EntryFileLocatio
 		const bytesRead = readSync(fd, buffer, 0, location.length, location.offset);
 		if (bytesRead !== location.length) return null;
 		return parseSessionEntryLine(buffer.toString("utf8"));
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** Batch variant of readEntryAtLocation: one fd for many known byte ranges. */
+export function readEntriesAtLocations(
+	filePath: string,
+	locations: readonly EntryFileLocation[],
+): Array<FileEntry | null> {
+	const resolvedFilePath = normalizePath(filePath);
+	if (!existsSync(resolvedFilePath)) return locations.map(() => null);
+	const fd = openSync(resolvedFilePath, "r");
+	try {
+		return locations.map((location) => {
+			if (location.length <= 0) return null;
+			const buffer = Buffer.allocUnsafe(location.length);
+			const bytesRead = readSync(fd, buffer, 0, location.length, location.offset);
+			if (bytesRead !== location.length) return null;
+			return parseSessionEntryLine(buffer.toString("utf8"));
+		});
 	} finally {
 		closeSync(fd);
 	}
@@ -916,15 +952,13 @@ function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | nu
 	const stubById = new Map<string, SessionEntry>();
 	const order: string[] = [];
 	let sessionHeader: FileEntry | null = null;
+	let sessionRecLocation: EntryFileLocation | null = null;
 
 	for (const rec of index.entries) {
 		if (typeof rec.offset !== "number" || typeof rec.length !== "number" || rec.length <= 0) return null;
 		if (rec.offset < 0 || rec.offset + rec.length > index.jsonlSize) return null;
 		if (rec.type === "session") {
-			const header = readEntryAtLocation(resolved, { offset: rec.offset, length: rec.length });
-			if (!header || header.type !== "session" || typeof header.id !== "string") return null;
-			sessionHeader = header;
-			locations.set(header.id, { offset: rec.offset, length: rec.length });
+			sessionRecLocation = { offset: rec.offset, length: rec.length };
 			continue;
 		}
 		if (typeof rec.id !== "string") return null;
@@ -935,15 +969,42 @@ function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | nu
 		order.push(stub.id);
 	}
 
-	if (!sessionHeader || order.length === 0) return null;
+	if (!sessionRecLocation || order.length === 0) return null;
+
+	// L2: header + compaction/never-strip entries read through one fd; working-set
+	// ids follow in batches inside hydrateWorkingSet. Per-entry open/read/close
+	// used to cost one fd per parsed entry.
+	const preloaded = new Map<string, FileEntry | null>();
+	{
+		const structural = order.filter((id) => {
+			const stub = stubById.get(id)!;
+			return stub.type === "compaction" || isNeverStripType(stub.type);
+		});
+		const batchRows = readEntriesAtLocations(resolved, [
+			sessionRecLocation,
+			...structural.map((id) => locations.get(id)!),
+		]);
+		const header = batchRows[0] ?? null;
+		if (!header || header.type !== "session" || typeof header.id !== "string") return null;
+		sessionHeader = header;
+		locations.set(header.id, sessionRecLocation);
+		for (let i = 0; i < structural.length; i++) {
+			preloaded.set(structural[i]!, batchRows[i + 1] ?? null);
+		}
+	}
 
 	const fullyParsed = new Map<string, SessionEntry>();
 	const parseFull = (id: string): SessionEntry | null => {
 		const cached = fullyParsed.get(id);
 		if (cached) return cached;
-		const loc = locations.get(id);
-		if (!loc) return null;
-		const full = readEntryAtLocation(resolved, loc);
+		let full: FileEntry | null;
+		if (preloaded.has(id)) {
+			full = preloaded.get(id) ?? null;
+		} else {
+			const loc = locations.get(id);
+			if (!loc) return null;
+			full = readEntryAtLocation(resolved, loc);
+		}
 		// Offset/length must yield this id — dirty idx ranges fail closed (MF2 at open).
 		if (!full || full.type === "session" || full.id !== id) return null;
 		const entry = full as SessionEntry;
@@ -983,6 +1044,21 @@ function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | nu
 	}
 
 	const hydrateWorkingSet = (ids: Set<string>): boolean => {
+		// Batch-read ids not already loaded through one fd.
+		const readable: string[] = [];
+		const missingLocations: EntryFileLocation[] = [];
+		for (const id of ids) {
+			if (fullyParsed.has(id) || preloaded.has(id)) continue;
+			const loc = locations.get(id);
+			if (loc) {
+				readable.push(id);
+				missingLocations.push(loc);
+			}
+		}
+		const rows = readEntriesAtLocations(resolved, missingLocations);
+		for (let i = 0; i < readable.length; i++) {
+			preloaded.set(readable[i]!, rows[i] ?? null);
+		}
 		for (const id of ids) {
 			const full = parseFull(id);
 			if (!full) return false;

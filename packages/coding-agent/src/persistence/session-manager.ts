@@ -35,6 +35,15 @@ import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../utils/config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import {
+	advanceCacheScanPrev,
+	collectCacheMisses,
+	detectCacheMissFromPrev,
+	type CacheMiss,
+	type CacheScanPrev,
+	type ModelPriceSource,
+} from "../models/observability/cache-stats.ts";
+import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/usage-totals.ts";
+import {
 	type BashExecutionMessage,
 	type CustomMessage,
 	createBranchSummaryMessage,
@@ -50,6 +59,7 @@ import {
 	buildSessionContext,
 	buildSessionInfosWithConcurrency,
 	buildSessionProjection,
+	projectContextEntry,
 	createSessionId,
 	findMostRecentSession,
 	generateId,
@@ -64,6 +74,7 @@ import {
 	mapWithConcurrency,
 	MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
 	migrateToCurrentVersion,
+	readEntriesAtLocations,
 	readEntryAtLocation,
 	readSessionHeader,
 	readSessionHeaderForDiscovery,
@@ -169,6 +180,42 @@ export type ReadonlySessionManager = Pick<
 >;
 
 
+const SESSION_PERF_PROBE_KEY = Symbol.for("@pi/coding-agent/perf-probe");
+
+function bumpSessionProjectionRebuildProbe(): void {
+	type Probe = {
+		convertCalls: number;
+		convertMessages: number;
+		projectionRebuilds: number;
+		projectionNoteAppends: number;
+	};
+	const g = globalThis as typeof globalThis & { [SESSION_PERF_PROBE_KEY]?: Probe };
+	const probe = (g[SESSION_PERF_PROBE_KEY] ??= {
+		convertCalls: 0,
+		convertMessages: 0,
+		projectionRebuilds: 0,
+		projectionNoteAppends: 0,
+	});
+	probe.projectionRebuilds++;
+}
+
+function bumpSessionProjectionNoteAppendProbe(): void {
+	type Probe = {
+		convertCalls: number;
+		convertMessages: number;
+		projectionRebuilds: number;
+		projectionNoteAppends: number;
+	};
+	const g = globalThis as typeof globalThis & { [SESSION_PERF_PROBE_KEY]?: Probe };
+	const probe = (g[SESSION_PERF_PROBE_KEY] ??= {
+		convertCalls: 0,
+		convertMessages: 0,
+		projectionRebuilds: 0,
+		projectionNoteAppends: 0,
+	});
+	probe.projectionNoteAppends++;
+}
+
 export class SessionManager {
 	private sessionId: string = "";
 	private sessionFile: string | undefined;
@@ -197,13 +244,144 @@ export class SessionManager {
 	private projectionRevision = 0;
 	/** Live message → entry id, memoized alongside the projection (see buildEntryIdsByMessage). */
 	private entryIdsByMessageCache: Map<object, string> | null = null;
+	/** Memoized root→leaf path for the current leaf (see getBranch). */
+	private branchCache: {
+		leafId: string | null;
+		revision: number;
+		byIdSize: number;
+		path: SessionEntry[];
+	} | null = null;
+
+	/** Cumulative session usage for the interactive footer (see getSessionFooterUsageStats). */
+	private footerUsageStats: { usageTotals: UsageTotals; latestCacheHitRate: number | undefined } | null = null;
+	/** Prompt-cache scan tail for detectCacheMiss (entries must not include the target message). */
+	private cacheScanPrevState: CacheScanPrev = undefined;
+	private cacheScanPrevReady = false;
+	private cacheMissesMap: Map<AssistantMessage, CacheMiss> | null = null;
+	private cacheMissesMapEntryCount = -1;
 
 	/** Drop the memoized projection. Safe to call unconditionally. */
 	private invalidateProjection(): void {
 		this.projectionCache = null;
 		this.projectionRevision++;
 		this.entryIdsByMessageCache = null;
-		this.projectionRevision++;
+		this.branchCache = null;
+		this.recomputeSessionDerivedStats();
+	}
+
+	private buildProjectionFingerprint(): string {
+		return `${this.leafId ?? ""}\u0000${this.byId.size}\u0000${this.fileEntries.length}\u0000${this.projectionRevision}`;
+	}
+
+	private applyFooterUsageFromEntry(
+		entry: SessionEntry,
+		usageTotals: UsageTotals,
+		setLatestCacheHitRate: (rate: number | undefined) => void,
+	): void {
+		if (entry.type === "usage") {
+			addUsageToTotals(usageTotals, entry.usage);
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			addUsageToTotals(usageTotals, entry.message.usage);
+			const latestPromptTokens =
+				entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
+			setLatestCacheHitRate(
+				latestPromptTokens > 0 ? (entry.message.usage.cacheRead / latestPromptTokens) * 100 : undefined,
+			);
+		} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
+			addUsageToTotals(usageTotals, entry.message.usage);
+		} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+			addUsageToTotals(usageTotals, entry.usage);
+		}
+	}
+
+	private recomputeSessionDerivedStats(): void {
+		const usageTotals = createUsageTotals();
+		let latestCacheHitRate: number | undefined;
+		let scanPrev: CacheScanPrev;
+		for (const entry of this.fileEntries) {
+			if (entry.type === "session") continue;
+			this.applyFooterUsageFromEntry(entry, usageTotals, (rate) => {
+				latestCacheHitRate = rate;
+			});
+			scanPrev = advanceCacheScanPrev(scanPrev, entry);
+		}
+		this.footerUsageStats = { usageTotals, latestCacheHitRate };
+		this.cacheScanPrevState = scanPrev;
+		this.cacheScanPrevReady = true;
+		this.cacheMissesMap = null;
+	}
+
+	private noteAppend(entry: SessionEntry, previousLeafId: string | null): void {
+		if (entry.type === "context_edit" || entry.type === "compaction") {
+			this.invalidateProjection();
+			return;
+		}
+
+		if (this.footerUsageStats) {
+			this.applyFooterUsageFromEntry(entry, this.footerUsageStats.usageTotals, (rate) => {
+				this.footerUsageStats!.latestCacheHitRate = rate;
+			});
+		} else {
+			this.recomputeSessionDerivedStats();
+		}
+		if (this.cacheScanPrevReady) {
+			this.cacheScanPrevState = advanceCacheScanPrev(this.cacheScanPrevState, entry);
+		} else {
+			this.recomputeSessionDerivedStats();
+		}
+		this.cacheMissesMap = null;
+
+		if (!this.projectionCache || entry.parentId !== previousLeafId) {
+			return;
+		}
+
+		bumpSessionProjectionNoteAppendProbe();
+
+		const projectedMessages = projectContextEntry(entry, undefined);
+		const projectedEntry: ProjectedSessionEntry = { sourceEntry: entry, messages: projectedMessages };
+
+		let thinkingLevel = this.projectionCache.thinkingLevel;
+		let model = this.projectionCache.model;
+		if (entry.type === "thinking_level_change") {
+			thinkingLevel = entry.thinkingLevel;
+		} else if (entry.type === "model_change") {
+			model = { provider: entry.provider, modelId: entry.modelId };
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			model = { provider: entry.message.provider, modelId: entry.message.model };
+		}
+
+		this.projectionCache = {
+			entries: [...this.projectionCache.entries, projectedEntry],
+			messages: [...this.projectionCache.messages, ...projectedMessages],
+			thinkingLevel,
+			model,
+		};
+		this.projectionFingerprint = this.buildProjectionFingerprint();
+
+		if (!this.entryIdsByMessageCache) {
+			this.entryIdsByMessageCache = buildEntryIdsByMessage(this.projectionCache);
+		} else {
+			for (const message of projectedMessages) {
+				this.entryIdsByMessageCache.set(message, entry.id);
+			}
+		}
+
+		const branchCache = this.branchCache;
+		if (
+			branchCache &&
+			branchCache.leafId === previousLeafId &&
+			branchCache.revision === this.projectionRevision &&
+			branchCache.byIdSize === this.byId.size - 1
+		) {
+			this.branchCache = {
+				leafId: this.leafId,
+				revision: this.projectionRevision,
+				byIdSize: this.byId.size,
+				path: [...branchCache.path, entry],
+			};
+		} else {
+			this.branchCache = null;
+		}
 	}
 
 	private constructor(
@@ -499,8 +677,9 @@ export class SessionManager {
 	private _appendEntry(entry: SessionEntry): void {
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
+		const previousLeafId = this.leafId;
 		this.leafId = entry.id;
-		this.invalidateProjection();
+		this.noteAppend(entry, previousLeafId);
 		this._persist(entry);
 	}
 
@@ -733,12 +912,8 @@ export class SessionManager {
 			// MF2: dirty offset must not transplant another row's payload under this id.
 			if (!parsed || parsed.type === "session" || parsed.id !== id) return undefined;
 			const full = parsed as SessionEntry;
-			const index = this.fileEntries.findIndex((e) => e.type !== "session" && e.id === id);
-			if (index >= 0) this.fileEntries[index] = full;
-			this.byId.set(id, full);
+			this.installHydratedEntry(id, full, location);
 			this.invalidateProjection();
-			this.coldIds.delete(id);
-			this.entryLocations!.set(id, location);
 			return full;
 		};
 
@@ -764,6 +939,15 @@ export class SessionManager {
 		// Still missing: drop the bad location so callers do not keep retrying a poisoned range.
 		this.entryLocations.delete(id);
 		return this.byId.get(id);
+	}
+
+	/** Install a re-read cold entry; the caller decides when to invalidate derived views. */
+	private installHydratedEntry(id: string, full: SessionEntry, location: EntryFileLocation): void {
+		const index = this.fileEntries.findIndex((e) => e.type !== "session" && e.id === id);
+		if (index >= 0) this.fileEntries[index] = full;
+		this.byId.set(id, full);
+		this.coldIds.delete(id);
+		this.entryLocations!.set(id, location);
 	}
 
 	/**
@@ -803,8 +987,28 @@ export class SessionManager {
 			this.coldIds.clear();
 			return;
 		}
-		for (const id of [...this.coldIds]) {
-			this.hydrateEntry(id);
+		// L2: one fd for the whole batch instead of per-entry open/read/close.
+		// Per-entry hydrateEntry remains as the miss fallback so N7 repair stays exact.
+		const ids = [...this.coldIds];
+		const located: Array<{ id: string; location: EntryFileLocation }> = [];
+		for (const id of ids) {
+			const location = this.entryLocations.get(id);
+			if (location) located.push({ id, location });
+		}
+		const rows = readEntriesAtLocations(this.sessionFile, located.map((l) => l.location));
+		let installed = false;
+		for (let i = 0; i < located.length; i++) {
+			const { id, location } = located[i]!;
+			const parsed = rows[i];
+			// MF2: dirty offset must not transplant another row's payload under this id.
+			if (!parsed || parsed.type === "session" || parsed.id !== id) continue;
+			this.installHydratedEntry(id, parsed as SessionEntry, location);
+			installed = true;
+		}
+		// Derived views rebuild once for the batch, not per entry.
+		if (installed) this.invalidateProjection();
+		for (const id of ids) {
+			if (this.coldIds.has(id)) this.hydrateEntry(id);
 		}
 	}
 
@@ -900,11 +1104,27 @@ export class SessionManager {
 	}
 
 	/**
-	 * Walk from entry to root, returning all entries in path order.
+	 * Walk from entry to root, returning all entries in path order (root first).
 	 * Includes all entry types (messages, compaction, model changes, etc.).
 	 * Use buildSessionContext() to get the resolved messages for the LLM.
+	 *
+	 * The no-arg form memoizes the path per leaf; treat the returned array as read-only
+	 * (same contract as buildSessionProjection()). Pass fromId to walk an arbitrary path
+	 * without caching.
 	 */
 	getBranch(fromId?: string): SessionEntry[] {
+		if (fromId === undefined) {
+			const cache = this.branchCache;
+			if (
+				cache &&
+				cache.leafId === this.leafId &&
+				cache.revision === this.projectionRevision &&
+				cache.byIdSize === this.byId.size
+			) {
+				return cache.path;
+			}
+		}
+
 		const path: SessionEntry[] = [];
 		const startId = fromId ?? this.leafId;
 		// Use byId (not getEntry) so structural walks do not hydrate the entire cold zone.
@@ -914,6 +1134,16 @@ export class SessionManager {
 			current = current.parentId ? this.byId.get(current.parentId) : undefined;
 		}
 		path.reverse();
+
+		if (fromId === undefined) {
+			this.branchCache = {
+				leafId: this.leafId,
+				revision: this.projectionRevision,
+				byIdSize: this.byId.size,
+				path,
+			};
+		}
+
 		return path;
 	}
 
@@ -936,10 +1166,12 @@ export class SessionManager {
 		// in one frame. Every mutation that can change the resolved context bumps
 		// projectionRevision; the size fingerprint additionally self-heals if a
 		// future mutation path forgets to.
-		const fingerprint = `${this.leafId ?? ""}\u0000${this.byId.size}\u0000${this.fileEntries.length}\u0000${this.projectionRevision}`;
+		const fingerprint = this.buildProjectionFingerprint();
 		if (this.projectionCache && this.projectionFingerprint === fingerprint) {
 			return this.projectionCache;
 		}
+
+		bumpSessionProjectionRebuildProbe();
 		const projection = buildSessionProjection([], this.leafId, this.byId);
 		this.projectionCache = projection;
 		this.projectionFingerprint = fingerprint;
@@ -949,6 +1181,36 @@ export class SessionManager {
 	buildSessionContext(): SessionContext {
 		const { messages, thinkingLevel, model } = this.buildSessionProjection();
 		return { messages, thinkingLevel, model };
+	}
+
+	/** Pre-aggregated usage totals for the interactive footer (incrementally maintained). */
+	getSessionFooterUsageStats(): { usageTotals: UsageTotals; latestCacheHitRate: number | undefined } {
+		if (!this.footerUsageStats) {
+			this.recomputeSessionDerivedStats();
+		}
+		return this.footerUsageStats!;
+	}
+
+	/** Prompt-cache scan state after all persisted entries (for detectCacheMiss). */
+	getCacheMissScanPrev(): CacheScanPrev {
+		if (!this.cacheScanPrevReady) {
+			this.recomputeSessionDerivedStats();
+		}
+		return this.cacheScanPrevState;
+	}
+
+	detectCacheMissForMessage(message: AssistantMessage, models: ModelPriceSource): CacheMiss | undefined {
+		return detectCacheMissFromPrev(this.getCacheMissScanPrev(), message, models);
+	}
+
+	collectCachedCacheMisses(models: ModelPriceSource): Map<AssistantMessage, CacheMiss> {
+		const entryCount = this.byId.size;
+		if (this.cacheMissesMap && this.cacheMissesMapEntryCount === entryCount) {
+			return this.cacheMissesMap;
+		}
+		this.cacheMissesMap = collectCacheMisses(this.getEntries(), models);
+		this.cacheMissesMapEntryCount = entryCount;
+		return this.cacheMissesMap;
 	}
 
 	/**
@@ -1064,6 +1326,9 @@ export class SessionManager {
 		}
 		const fromId = this.leafId ?? "root";
 		this.leafId = branchFromId;
+		// Branch switch is structural: the abandoned path leaves the projection, so the
+		// incremental noteAppend path must not extend a projection rooted at the old leaf.
+		this.invalidateProjection();
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: generateId(this.byId),

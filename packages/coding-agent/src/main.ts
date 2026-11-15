@@ -5,6 +5,7 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
+
 import type { AgentSessionRuntimeDiagnostic } from "./shared/diagnostics.ts";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "pi-ai";
@@ -576,6 +577,11 @@ export interface MainOptions {
 }
 
 export async function main(args: string[], options?: MainOptions) {
+
+	if (isTruthyEnvFlag(process.env.PI_PERF_PROBE)) {
+		const { installPerfProbePrinter } = await import("./utils/perf-probe.ts");
+		installPerfProbePrinter();
+	}
 	resetTimings();
 	// Commands and startup selectors can load user-authored themes before runtime creation.
 	const themeMod = await ensureThemeApi();

@@ -101,7 +101,12 @@ import {
 } from "../core/extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "../core/extensions/runner.ts";
 import { createToolNameMatcher, isMcpToolName } from "../shared/mcp-servers.ts";
-import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "../shared/messages.ts";
+import {
+	type BashExecutionMessage,
+	type CustomMessage,
+	convertToLlm,
+	invalidateConvertToLlmCacheForMessage,
+} from "../shared/messages.ts";
 import { ModelRegistry } from "../models/model-registry.ts";
 import type { ModelRuntime } from "../models/model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
@@ -1004,6 +1009,8 @@ export class AgentSession {
 		if (target === replacement) {
 			return;
 		}
+
+		invalidateConvertToLlmCacheForMessage(target);
 
 		const targetRecord = target as unknown as Record<string, unknown>;
 		for (const key of Object.keys(targetRecord)) {

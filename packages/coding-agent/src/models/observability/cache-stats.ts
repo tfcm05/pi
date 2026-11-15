@@ -101,6 +101,31 @@ function asPreviousRequest(message: AssistantMessage, reportedCache: boolean): P
 	};
 }
 
+export type CacheScanPrev = PreviousRequest | undefined;
+
+/** Advance prompt-cache scan state by one append-only session entry (no pricing). */
+export function advanceCacheScanPrev(prev: CacheScanPrev, entry: SessionEntry): CacheScanPrev {
+	if (entry.type === "compaction" || entry.type === "branch_summary") {
+		return undefined;
+	}
+	if (entry.type === "usage" && entry.kind === "cache_warm") {
+		const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
+		if (promptTokens > 0) {
+			return {
+				promptTokens,
+				modelKey: `${entry.provider}/${entry.model}`,
+				timestamp: Date.parse(entry.timestamp),
+				reportedCache: true,
+			};
+		}
+		return prev;
+	}
+	if (entry.type === "message" && entry.message.role === "assistant") {
+		return asPreviousRequest(entry.message, prev?.reportedCache ?? false) ?? prev;
+	}
+	return prev;
+}
+
 function scan(
 	entries: SessionEntry[],
 	models: ModelPriceSource,
@@ -110,24 +135,7 @@ function scan(
 	const misses = new Map<AssistantMessage, CacheMiss>();
 
 	for (const entry of entries) {
-		if (entry.type === "compaction" || entry.type === "branch_summary") {
-			// The context legitimately changed; the next turn's prompt is new content,
-			// not re-billed content. Model switches are NOT exempt: they re-bill the
-			// full prompt and should be counted.
-			prev = undefined;
-			continue;
-		}
-		if (entry.type === "usage" && entry.kind === "cache_warm") {
-			const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
-			if (promptTokens > 0) {
-				prev = {
-					promptTokens,
-					modelKey: `${entry.provider}/${entry.model}`,
-					timestamp: Date.parse(entry.timestamp),
-					reportedCache: true,
-				};
-			}
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
+		if (entry.type === "message" && entry.message.role === "assistant") {
 			const miss = detectMiss(prev, entry.message, models);
 			if (miss) {
 				totals.missedTokens += miss.missedTokens;
@@ -135,8 +143,8 @@ function scan(
 				totals.missCount += 1;
 				misses.set(entry.message, miss);
 			}
-			prev = asPreviousRequest(entry.message, prev?.reportedCache ?? false) ?? prev;
 		}
+		prev = advanceCacheScanPrev(prev, entry);
 	}
 	return { prev, totals, misses };
 }
@@ -170,5 +178,14 @@ export function detectCacheMiss(
 	message: AssistantMessage,
 	models: ModelPriceSource,
 ): CacheMiss | undefined {
-	return detectMiss(scan(entries, models).prev, message, models);
+	return detectCacheMissFromPrev(scan(entries, models).prev, message, models);
+}
+
+/** Detect a cache miss using precomputed scan state (entries must not include `message`). */
+export function detectCacheMissFromPrev(
+	prev: CacheScanPrev,
+	message: AssistantMessage,
+	models: ModelPriceSource,
+): CacheMiss | undefined {
+	return detectMiss(prev, message, models);
 }

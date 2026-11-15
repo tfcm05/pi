@@ -19,6 +19,17 @@ const FORBIDDEN = [
 	{ what: "the theme implementation", test: (f) => f === "ui-kit/theme/theme.ts" || f === "ui-kit/theme/system-theme.ts" },
 ];
 
+/**
+ * Module-count ratchet per entry (PLAN §3.5: cold path 只许降不许升). Shrinking
+ * is always free; growing a path requires a deliberate budget edit in the same
+ * commit that adds the module, so growth is reviewed instead of silent.
+ */
+const BUDGETS = new Map([
+	["modes/print-mode.ts", 8],
+	["modes/rpc/rpc-mode.ts", 9],
+	["rpc-entry.ts", 144],
+]);
+
 const files = collectSources(srcRoot);
 const { staticRuntime } = buildGraphs(srcRoot, files);
 const rel = (f) => path.relative(srcRoot, f).split(path.sep).join("/");
@@ -45,8 +56,15 @@ for (const entry of ENTRIES) {
 	if (found.length) {
 		failed = true;
 		for (const r of found) console.error(`FAIL ${entry}: loads ${r.what}:\n  ${r.files.join("\n  ")}`);
-	} else {
-		console.log(`OK ${entry}: ${reached.length} modules, cold`);
+	}
+	const budget = BUDGETS.get(entry);
+	if (budget !== undefined && reached.length > budget) {
+		failed = true;
+		console.error(
+			`FAIL ${entry}: ${reached.length} modules exceeds budget ${budget} — shrinking is free; growing needs a deliberate BUDGETS ratchet edit`,
+		);
+	} else if (!found.length) {
+		console.log(`OK ${entry}: ${reached.length} modules (budget ${budget ?? "—"}), cold`);
 	}
 }
 

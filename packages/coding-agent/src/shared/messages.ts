@@ -145,51 +145,127 @@ export function createCustomMessage(
  * - Compaction's generateSummary (for summarization)
  * - Custom extensions and tools
  */
-export function convertToLlm(messages: AgentMessage[]): Message[] {
-	return messages
-		.map((m): Message | undefined => {
-			switch (m.role) {
-				case "bashExecution":
-					// Skip messages excluded from context (!! prefix)
-					if (m.excludeFromContext) {
-						return undefined;
-					}
-					return {
-						role: "user",
-						content: [{ type: "text", text: bashExecutionToText(m) }],
-						timestamp: m.timestamp,
-					};
-				case "custom": {
-					const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
-					return {
-						role: "user",
-						content,
-						timestamp: m.timestamp,
-					};
-				}
-				case "branchSummary":
-					return {
-						role: "user",
-						content: [{ type: "text" as const, text: BRANCH_SUMMARY_PREFIX + m.summary + BRANCH_SUMMARY_SUFFIX }],
-						timestamp: m.timestamp,
-					};
-				case "compactionSummary":
-					return {
-						role: "user",
-						content: [
-							{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
-						],
-						timestamp: m.timestamp,
-					};
-				case "system":
-				case "user":
-				case "assistant":
-				case "toolResult":
-					return m;
-				default:
-					const _exhaustiveCheck: never = m;
-					return undefined;
+
+const PERF_PROBE_KEY = Symbol.for("@pi/coding-agent/perf-probe");
+
+/** Cached LLM projection for custom agent messages; null means filtered out of context. */
+const convertToLlmCache = new WeakMap<AgentMessage, Message | null>();
+
+function bumpConvertToLlmProbe(messageCount: number): void {
+	type Probe = {
+		convertCalls: number;
+		convertMessages: number;
+		projectionRebuilds: number;
+		convertCacheHits: number;
+	};
+	const g = globalThis as typeof globalThis & { [PERF_PROBE_KEY]?: Probe };
+	const probe = (g[PERF_PROBE_KEY] ??= {
+		convertCalls: 0,
+		convertMessages: 0,
+		projectionRebuilds: 0,
+		convertCacheHits: 0,
+	});
+	probe.convertCalls++;
+	probe.convertMessages += messageCount;
+}
+
+function bumpConvertCacheHit(): void {
+	type Probe = {
+		convertCalls: number;
+		convertMessages: number;
+		projectionRebuilds: number;
+		convertCacheHits: number;
+	};
+	const g = globalThis as typeof globalThis & { [PERF_PROBE_KEY]?: Probe };
+	const probe = (g[PERF_PROBE_KEY] ??= {
+		convertCalls: 0,
+		convertMessages: 0,
+		projectionRebuilds: 0,
+		convertCacheHits: 0,
+	});
+	probe.convertCacheHits++;
+}
+
+function isCustomConvertRole(role: AgentMessage["role"]): boolean {
+	switch (role) {
+		case "bashExecution":
+		case "custom":
+		case "branchSummary":
+		case "compactionSummary":
+			return true;
+		default:
+			return false;
+	}
+}
+
+/** Drop cached LLM projection when an agent message object is mutated in place. */
+export function invalidateConvertToLlmCacheForMessage(message: AgentMessage): void {
+	convertToLlmCache.delete(message);
+}
+
+function convertAgentMessageToLlmUncached(m: AgentMessage): Message | undefined {
+	switch (m.role) {
+		case "bashExecution":
+			if (m.excludeFromContext) {
+				return undefined;
 			}
-		})
+			return {
+				role: "user",
+				content: [{ type: "text", text: bashExecutionToText(m) }],
+				timestamp: m.timestamp,
+			};
+		case "custom": {
+			const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
+			return {
+				role: "user",
+				content,
+				timestamp: m.timestamp,
+			};
+		}
+		case "branchSummary":
+			return {
+				role: "user",
+				content: [{ type: "text" as const, text: BRANCH_SUMMARY_PREFIX + m.summary + BRANCH_SUMMARY_SUFFIX }],
+				timestamp: m.timestamp,
+			};
+		case "compactionSummary":
+			return {
+				role: "user",
+				content: [
+					{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
+				],
+				timestamp: m.timestamp,
+			};
+		case "system":
+		case "user":
+		case "assistant":
+		case "toolResult":
+			return m;
+		default: {
+			const _exhaustiveCheck: never = m;
+			return undefined;
+		}
+	}
+}
+
+function convertAgentMessageToLlm(m: AgentMessage): Message | undefined {
+	if (isCustomConvertRole(m.role)) {
+		if (convertToLlmCache.has(m)) {
+			bumpConvertCacheHit();
+			const cached = convertToLlmCache.get(m)!;
+			return cached ?? undefined;
+		}
+		const converted = convertAgentMessageToLlmUncached(m);
+		// Cached messages are shared across callers; treat as read-only.
+		convertToLlmCache.set(m, converted ?? null);
+		return converted;
+	}
+	return convertAgentMessageToLlmUncached(m);
+}
+
+export function convertToLlm(messages: AgentMessage[]): Message[] {
+	bumpConvertToLlmProbe(messages.length);
+	return messages
+		.map((m): Message | undefined => convertAgentMessageToLlm(m))
 		.filter((m) => m !== undefined);
 }
