@@ -1,5 +1,5 @@
 /**
- * 杠杆 A equivalence matrix: SessionManager.noteAppend() maintains the memoized
+ * Equivalence matrix: SessionManager.noteAppend() maintains the memoized
  * projection, branch path, entry-id view, and footer aggregates incrementally.
  * After every op in randomized sequences — including the StubbedMessage boundary
  * of a cold working set — the live views must equal a from-scratch rebuild.

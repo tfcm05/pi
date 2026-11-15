@@ -401,7 +401,7 @@ async function resizeImageInWorker(
 
 			worker.on("message", (message: unknown) => {
 				// Ignore messages Node posts on the worker channel itself, such as
-				// `{ "watch:require": [...] }` under `node --watch` (nodejs/node#65044).
+				// `{ "watch:require": [...] }` under `node --watch`.
 				if (!isResizeImageWorkerResponse(message)) return;
 				if ("error" in message) fail(new Error(message.error));
 				else settle(message.result);

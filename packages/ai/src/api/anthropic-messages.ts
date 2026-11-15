@@ -1491,7 +1491,7 @@ function convertMessages(
 			// Collect all consecutive toolResult messages, needed for z.ai Anthropic endpoint.
 			const toolResults: ContentBlockParam[] = [];
 			// Anthropic rejects error tool results that contain anything but text, so their images follow
-			// all tool results of the turn, which must come first in the user message (#10794).
+			// all tool results of the turn, which must come first in the user message.
 			const errorImages: ContentBlockParam[] = [];
 			let j = i;
 			while (j < transformedMessages.length && transformedMessages[j].role === "toolResult") {

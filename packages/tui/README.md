@@ -1,23 +1,6 @@
 # pi-tui
 
-Terminal UI for this fork: differential paint, main-screen + alt-screen, retained-frame cache.
-
-## Renderers
-
-- `TuiMainScreen` — main buffer, keeps terminal scrollback; transcript rows above the viewport can stitch from the previous frame.
-- `TuiAltScreen` — alt buffer, app-owned scroll viewport (`ViewportTUI` / `setLayoutRoot`).
-
-Shared surface: `TUI` (children, focus, overlays, input, `requestRender` / `requestFullRender`).
-
-## Dirty model
-
-Component changes call `invalidate()` → `markComponentDirty` → drop retained cache for that node and ancestors. Bare `requestRender()` only schedules a frame; use `requestFullRender()` to skip cache for one paint. `RenderContext` is bound per TUI root (`bindRenderContext`), not a process global.
-
-## Overlays
-
-Visible capturing overlays own keyboard focus (stack-top by `focusOrder`). `showOverlay` / `hide` / `setHidden` push and pop that focus; there is no separate blocked/resume restore state machine.
-
-## Quick start
+本 fork 的终端 UI：差分绘制、主屏与 alt 屏、保留帧缓存。
 
 ```ts
 import { Text, Editor, ProcessTerminal, TuiMainScreen, matchesKey } from "pi-tui";
@@ -37,11 +20,24 @@ tui.addInputListener((data) => {
 tui.start();
 ```
 
-## Components (non-exhaustive)
+## 渲染器
 
-`Text` (`overflow: wrap | clip`), `Markdown`, `Image`, `Box`, `Container` / `TranscriptContainer`, `Input`, `Editor`, `SelectList`, `SettingsList`, `Loader`, `Spacer`, `VStack` / `HStack` / `ScrollView`, overlays via `showOverlay`.
+- `TuiMainScreen` — 主缓冲区，保留终端 scrollback。
+- `TuiAltScreen` — alt 缓冲区，滚动视口由应用持有（`ViewportTUI` / `setLayoutRoot`）。
 
-## Notes for this fork
+共有接口面 `TUI`：children、focus、overlay、输入、`requestRender` / `requestFullRender`。
 
-- No vitest/biome in-repo; `pnpm check` is `tsc --noEmit`.
-- Upstream examples and TruncatedText were folded or removed.
+## 语义
+
+- 脏标记：组件 `invalidate()` → `markComponentDirty` → 丢弃该节点及祖先的保留缓存。`requestRender()` 只安排一帧，跳过缓存用 `requestFullRender()`。
+- 焦点：可见且接收输入的 overlay 持有键盘焦点（`focusOrder` 栈顶优先）；`showOverlay` / `hide` / `setHidden` 压栈出栈。
+- `RenderContext` 按 TUI 根绑定（`bindRenderContext`），不是进程级全局。
+
+## 组件（不完全列举）
+
+`Text`（`overflow: wrap | clip`）、`Markdown`、`Image`、`Box`、`Container` / `TranscriptContainer`、`Input`、`Editor`、`SelectList`、`SettingsList`、`Loader`、`Spacer`、`VStack` / `HStack` / `ScrollView`，以及通过 `showOverlay` 显示的 overlay。
+
+## 本 fork 的说明
+
+- 上游 examples 与 TruncatedText 已合并或删除。
+- 流式 Markdown 按块复用词法结果（`src/components/markdown-block-cache.ts`），只对自包含段落生效。

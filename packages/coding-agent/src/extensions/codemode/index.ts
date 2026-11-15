@@ -1,4 +1,4 @@
-/** Layering (§四 audit item): the sandbox itself lives in the standalone `pi-codemode` package
+/** Layering: the sandbox itself lives in the standalone `pi-codemode` package
  * (QuickJS worker, tool-calling surface — reusable without coding-agent). This directory is the
  * coding-agent integration layer: it registers the `codemode` AgentTool, wires the sandbox to
  * extension tool namespaces / permission prompts / usage accounting, and imports the sandbox

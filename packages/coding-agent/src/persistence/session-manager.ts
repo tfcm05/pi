@@ -232,7 +232,7 @@ export class SessionManager {
 	private entryLocations: Map<string, EntryFileLocation> | null = null;
 	/** Entry ids currently held as cold stubs (heavy payloads stripped). */
 	private coldIds: Set<string> = new Set();
-	/** N7: after a cold hydrate miss we rebuild locations from JSONL at most once per open. */
+	/** After a cold hydrate miss we rebuild locations from JSONL at most once per open. */
 	private entryLocationsRepaired = false;
 	/**
 	 * Memoized projection for the current leaf, plus the state fingerprint it was
@@ -632,7 +632,7 @@ export class SessionManager {
 	 * A new session file is created only once the session contains a user or assistant message.
 	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
 	 * closing pi without chatting leaves no file behind. Starting at the user message (not the
-	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
+	 * first assistant reply) keeps the prompt on disk if the first turn never completes.
 	 */
 	private _hasConversation(): boolean {
 		return this.fileEntries.some(
@@ -909,7 +909,7 @@ export class SessionManager {
 		if (!this.sessionFile || !this.entryLocations) return this.byId.get(id);
 		const tryInstall = (location: EntryFileLocation): SessionEntry | undefined => {
 			const parsed = readEntryAtLocation(this.sessionFile!, location);
-			// MF2: dirty offset must not transplant another row's payload under this id.
+			// dirty offset must not transplant another row's payload under this id.
 			if (!parsed || parsed.type === "session" || parsed.id !== id) return undefined;
 			const full = parsed as SessionEntry;
 			this.installHydratedEntry(id, full, location);
@@ -923,7 +923,7 @@ export class SessionManager {
 			if (installed) return installed;
 		}
 
-		// N7: seal-intact idx with wrong cold offsets — recover content once via JSONL rescan,
+		// seal-intact idx with wrong cold offsets — recover content once via JSONL rescan,
 		// rewrite honest idx, then retry. Prefer recover over leaving empty stubs after hydrateAll.
 		if (!this.entryLocationsRepaired) {
 			this.entryLocationsRepaired = true;
@@ -951,7 +951,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * N7: treat cold hydrate failure as idx poison — rescan JSONL for locations and rewrite idx.
+	 * Treat cold hydrate failure as idx poison — rescan JSONL for locations and rewrite idx.
 	 * One full scan; subsequent hydrates use the repaired map.
 	 */
 	private _repairEntryLocationsFromJsonl(): boolean {
@@ -987,8 +987,8 @@ export class SessionManager {
 			this.coldIds.clear();
 			return;
 		}
-		// L2: one fd for the whole batch instead of per-entry open/read/close.
-		// Per-entry hydrateEntry remains as the miss fallback so N7 repair stays exact.
+		// one fd for the whole batch instead of per-entry open/read/close.
+		// Per-entry hydrateEntry remains as the miss fallback so the repair stays exact.
 		const ids = [...this.coldIds];
 		const located: Array<{ id: string; location: EntryFileLocation }> = [];
 		for (const id of ids) {
@@ -1000,7 +1000,7 @@ export class SessionManager {
 		for (let i = 0; i < located.length; i++) {
 			const { id, location } = located[i]!;
 			const parsed = rows[i];
-			// MF2: dirty offset must not transplant another row's payload under this id.
+			// dirty offset must not transplant another row's payload under this id.
 			if (!parsed || parsed.type === "session" || parsed.id !== id) continue;
 			this.installHydratedEntry(id, parsed as SessionEntry, location);
 			installed = true;

@@ -37,7 +37,7 @@ function workerLauncher(options: CodemodeSandboxOptions): VmLauncher {
 		}
 		if (releaseWorker) worker.once("exit", releaseWorker);
 		worker.on("message", (message: unknown) => {
-			// Node 24/26 --watch leaks dependency reports onto the worker channel (nodejs/node#65044).
+			// Node 24/26 --watch leaks dependency reports onto the worker channel.
 			if (
 				typeof message === "object" &&
 				message !== null &&
@@ -58,7 +58,7 @@ function workerLauncher(options: CodemodeSandboxOptions): VmLauncher {
 		});
 		const stop = async (): Promise<void> => {
 			Atomics.store(new Int32Array(interrupt), 0, 1);
-			// A non-interruptible built-in can delay Bun's terminate() until it returns (#10748).
+			// A non-interruptible built-in can delay Bun's terminate() until it returns.
 			// Do not hold up the result while that worker exits.
 			void worker.terminate().catch(() => undefined);
 			// terminate() refs the worker internally; unref it after requesting termination.

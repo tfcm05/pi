@@ -26,7 +26,7 @@ export interface SplitErrorToolResult {
  * Split the images out of an error tool result, for APIs that reject images in error results
  * (Anthropic, and Claude on Bedrock). Send the returned content as the tool result and the caption and
  * images after all tool results of the turn, in the same user message. Returns undefined for results
- * that need no split (#10794).
+ * that need no split.
  */
 export function splitErrorToolResultImages(msg: ToolResultMessage): SplitErrorToolResult | undefined {
 	if (!msg.isError) return undefined;

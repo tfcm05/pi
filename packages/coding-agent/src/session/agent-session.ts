@@ -297,21 +297,21 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 
-	/** Grouped per-ownership state (§2.1) — see agent-session-state.ts for the ownership map. */
+	/** Grouped per-ownership state — see agent-session-state.ts for the ownership map. */
 	readonly _state = createAgentSessionState();
-	/** Run lifecycle state (§2.1 run group). */
+	/** Run lifecycle state. */
 	get _run() {
 		return this._state.run;
 	}
-	/** Pending-message queues (§2.1 queue group). */
+	/** Pending-message queues. */
 	get _queue() {
 		return this._state.queue;
 	}
-	/** Recovery task abort handles (§2.1 recovery group). */
+	/** Recovery task abort handles. */
 	get _recovery() {
 		return this._state.recovery;
 	}
-	/** Extension callback bindings (§2.1 ext group). */
+	/** Extension callback bindings. */
 	get _ext() {
 		return this._state.extension;
 	}
@@ -653,7 +653,7 @@ export class AgentSession {
 
 	async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
 	/**
-	 * Read path = projection (§2.2): request/compaction contexts always take messages from the
+	 * Read path is the projection: request and compaction contexts always take messages from the
 	 * SessionManager projection (persisted source of truth), deliberately overriding agent
 	 * state. Streaming-tail messages are re-added by the boundary refresh
 	 * (`session_refreshFinalizedContext`). Do NOT simplify these to `agent.state.messages`.
@@ -902,7 +902,7 @@ export class AgentSession {
 				// Regular LLM message - persist as SessionMessageEntry
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
-			// §2.2 write path: appendMessage returns the entry id directly, and the message→entryId
+			// Write path: appendMessage returns the entry id directly, and the message→entryId
 			// mapping is the memoized projection view (sessionManager.getEntryIdByMessage) — appending
 			// bumps the projection, so the view picks this message up with no side channel needed.
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
@@ -956,12 +956,12 @@ export class AgentSession {
 	/**
 	 * Persistently omit a failed attempt and its tool results from model context. Results are
 	 * found in the projected context, so the pair stays together whether the attempt comes from
-	 * the current run or a resumed session. An unpaired result fails the next request (#11227).
+	 * the current run or a resumed session. An unpaired result fails the next request.
 	 */
 	_omitRecoveryAttempt(message: AssistantMessage): void {
 		const toolCallIds = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
 		// A context edit replaces the projected copy with a new object, so also match any other
-		// live message that maps to the same source entry (§2.2: mapping is now the projection view).
+		// live message that maps to the same source entry. The mapping is the projection view.
 		const entryId = this.sessionManager.getEntryIdByMessage(message);
 		const messages = this.agent.state.messages;
 		const index = messages.findIndex(

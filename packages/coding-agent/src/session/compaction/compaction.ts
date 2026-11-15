@@ -524,7 +524,7 @@ export async function completeSummarization(
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model<any>,
-	// Unused. Kept for existing callers; summaries use the model's output limit (#9512).
+	// Unused. Kept for existing callers; summaries use the model's output limit.
 	_reserveTokens: number | undefined,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,
@@ -576,7 +576,7 @@ function buildSummarizationContext(promptText: string): TranscriptContext {
 export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
 	model: Model<any>,
-	// Unused. Kept for existing callers; summaries use the model's output limit (#9512).
+	// Unused. Kept for existing callers; summaries use the model's output limit.
 	_reserveTokens: number | undefined,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,

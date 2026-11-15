@@ -1,4 +1,4 @@
-/** Layering (§四 audit item): the protocol client (transports, JSON-RPC, OAuth flows) lives in the
+/** Layering: the protocol client (transports, JSON-RPC, OAuth flows) lives in the
  * standalone `pi-mcp` package — reusable without coding-agent. This directory is the coding-agent
  * integration layer: it reads `mcp.json`, owns exposure/permissions/registration as AgentTools
  * (`mcp__<server>__<tool>`), resource tools, and the OAuth UX; `runtime.ts` drives connections

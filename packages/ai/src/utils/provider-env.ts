@@ -3,7 +3,7 @@ import type { ProviderEnv } from "../types.ts";
 let procEnvCache: Map<string, string> | null = null;
 
 /**
- * Fallback for https://github.com/oven-sh/bun/issues/27802.
+ * Fallback for the compiled-binary env bug below.
  * Bun compiled binaries can expose an empty process.env inside Linux sandboxes
  * even though /proc/self/environ contains the environment.
  *

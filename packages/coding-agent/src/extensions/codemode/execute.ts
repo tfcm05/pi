@@ -335,7 +335,7 @@ function formatOutput(output: readonly CodemodeOutputItem[]): (TextContent | Ima
 /**
  * Join adjacent text items into one, each part starting on its own line. The separator check looks
  * at the last non-empty part, not the joined text: reading the end of a growing concatenation makes
- * V8 copy it on every item, which is quadratic (#10678).
+ * V8 copy it on every item, which is quadratic.
  */
 function joinAdjacentText(items: (TextContent | ImageContent)[]): (TextContent | ImageContent)[] {
 	const joined: (TextContent | ImageContent)[] = [];

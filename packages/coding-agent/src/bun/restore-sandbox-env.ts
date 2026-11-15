@@ -1,5 +1,5 @@
 /**
- * Workaround for https://github.com/oven-sh/bun/issues/27802
+ * Workaround for the compiled-binary env bug below.
  *
  * Bun compiled binaries have an empty `process.env` when running inside
  * sandbox environments (e.g. nono on Linux/macOS). On Linux we can recover

@@ -70,7 +70,7 @@ export function maybeWarnInstallChanged(host: InteractiveRenderHost, message: As
 
 /**
  * After an error, check whether an update replaced or removed host install while the session ran.
- * Code loaded on demand then fails with missing modules until restart (#10439). Returns true when
+ * Code loaded on demand then fails with missing modules until restart. Returns true when
  * the install changed.
  */
 export function maybeShowInstallChangeWarning(host: InteractiveRenderHost): boolean {
@@ -430,7 +430,7 @@ export function renderSessionEntries(host: InteractiveRenderHost,
 	entries: SessionEntry[],
 	options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 ): void {
-	// Selection coordinates point into the transcript being replaced (#9311).
+	// Selection coordinates point into the transcript being replaced.
 	if (host.renderer instanceof TuiAltScreen) host.renderer.resetTextSelection();
 	if (entries.length > 0) clearWelcomeBlock(host);
 	renderSessionItems(host, entriesToRenderItems(host, entries), options);

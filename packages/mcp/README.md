@@ -1,6 +1,6 @@
 # pi-mcp
 
-Small MCP client: stdio + Streamable HTTP, no official MCP SDK dependency.
+轻量 MCP 客户端：stdio + Streamable HTTP，不依赖官方 MCP SDK。
 
 ```ts
 import { McpClient, StdioTransport } from "pi-mcp";
@@ -12,4 +12,4 @@ const tools = await client.listTools();
 await client.close();
 ```
 
-`toLlmContent()` maps tool results toward `pi-ai` content shapes. Examples from upstream were deleted in this fork.
+`toLlmContent()` 会把工具结果映射成 `pi-ai` 的内容结构。

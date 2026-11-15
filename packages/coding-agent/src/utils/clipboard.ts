@@ -22,7 +22,7 @@ function runClipboardCommand(
 	return new Promise((resolve) => {
 		// Clipboard writers can daemonize. Do not give them output pipes to retain.
 		// Detach on POSIX so the daemon leaves pi's process group and Ctrl+Z suspend
-		// (SIGTSTP to the group) does not stop the clipboard owner (#11179).
+		// (SIGTSTP to the group) does not stop the clipboard owner.
 		const child = spawn(command, args, {
 			stdio: ["pipe", options?.input === undefined ? "pipe" : "ignore", "ignore"],
 			detached: true,
@@ -60,8 +60,8 @@ function runClipboardCommand(
 
 /**
  * Remote sessions also emit OSC 52 so the client terminal receives the copy. PI_CLIPBOARD_OSC52=1
- * covers remote clients that leave no SSH markers, such as multiplexer attaches (#10114, #10835)
- * or IDE daemons (#10826).
+ * covers remote clients that leave no SSH markers, such as multiplexer attaches
+ * or IDE daemons.
  */
 function isRemoteSession(env: NodeJS.ProcessEnv): boolean {
 	return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.MOSH_CONNECTION || env.PI_CLIPBOARD_OSC52 === "1");
@@ -117,7 +117,7 @@ export async function copyToClipboard(text: string): Promise<void> {
 		}
 	}
 	// OSC 52 cannot be verified, so a desktop session with a display reports the failure
-	// instead (#9618). Without a display the terminal is the only clipboard route
+	// instead. Without a display the terminal is the only clipboard route
 	// (containers), and remote sessions always emit it to reach the client clipboard.
 	const headless = !env.DISPLAY && !env.WAYLAND_DISPLAY;
 	let oversized = false;

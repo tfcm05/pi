@@ -1,9 +1,9 @@
 # pi-telemetry
 
-Explicit `TelemetryContext` / `TelemetrySpan` contracts for pi packages. Default is noop.
+给 pi 各包用的显式 `TelemetryContext` / `TelemetrySpan` 契约，默认是 noop。
 
 - `NOOP_TELEMETRY_CONTEXT`
-- optional in-memory reference adapter
-- no exporter, no global current-span
+- 可选的内存态参考适配器
+- 不带 exporter，也没有全局 current-span
 
-`pi-ai` and friends take context as an argument when wired. Most local runs leave it noop.
+`pi-ai` 等在接线时以参数方式接收 context。本地运行多半保持 noop。

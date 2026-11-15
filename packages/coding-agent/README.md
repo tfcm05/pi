@@ -1,14 +1,13 @@
 # pi-coding-agent
 
-本 fork 的 CLI / 会话 / 扩展入口。从源码跑、装本机 `pi` 的步骤见仓库根 `README.md`。
+CLI / 会话 / 扩展入口。
 
-扩展与 agent loop 入口未改；本机扩展仍从 `~/.pi/agent/extensions/` 加载。
-
-```bash
-pnpm install
-./scripts/pi-test.sh --version
-pnpm build:offline
-./scripts/install-global.sh
+```ts
+import { createAgentSession, createCodingTools, ModelRegistry } from "pi-coding-agent";
 ```
 
-`pnpm check` 只跑 `tsc --noEmit`。
+## 公开面
+
+包根只导出 `src/api/keep.json` 里的契约名（`createAgentSession` / `createCodingTools` / `ModelRegistry` / `ExtensionAPI` 等），其余导出在 `pi-coding-agent/compat`。扩展不受影响：宿主把 `pi-coding-agent` 解析到 `src/api/extension-entry.ts`（root ∪ compat）。
+
+新增公开名改 `scripts/build-public-surfaces.mjs` 的 `CONTRACT` 后重新生成。

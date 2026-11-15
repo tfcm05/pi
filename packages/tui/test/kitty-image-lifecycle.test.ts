@@ -1,5 +1,5 @@
 /**
- * Shared Kitty-image lifecycle helpers (§2.4 of the optimization plan): the helpers extracted
+ * Shared Kitty-image lifecycle helpers: the helpers extracted
  * from TuiAltScreen / TuiMainScreen must parse, collect, and delete Kitty image placements the
  * way the two screens always did.
  */

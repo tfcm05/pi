@@ -39,22 +39,22 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"model is at capacity",
 	"rate.?limit",
 	"too many requests",
-	// Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057).
+	// Status codes must not be part of a longer word or number, e.g. a request id or byte count.
 	"(?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9])",
-	// Also matches "The service is temporarily unavailable" (#10965).
+	// Also matches "The service is temporarily unavailable".
 	"service.?(?:is.?)?(?:temporarily.?)?unavailable",
 	"server.?error",
 	"internal.?error",
 
 	// Wrapper/provider text for transient upstream failures, including OpenRouter
-	// "Provider returned error" responses (#2264) and gateway wording such as
-	// "The upstream provider returned an error" (#10842).
+	// "Provider returned error" responses and gateway wording such as
+	// "The upstream provider returned an error".
 	"provider.?returned.?(?:an.?)?error",
 	"exceeded request buffer limit while retrying upstream",
 	// Gateway failure relaying the upstream response stream, sent as an OpenAI
-	// Responses `response.failed` event without an error code (#10920).
+	// Responses `response.failed` event without an error code.
 	"unable to forward upstream",
-	// Other gateway upstream failures relayed as `response.failed` error codes (#10920).
+	// Other gateway upstream failures relayed as `response.failed` error codes.
 	"upstream.?request.?failed",
 	"upstream_stream_read_error",
 	"stream was interrupted",
@@ -62,7 +62,7 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 
 	// Network, proxy, and fetch transport failures. This includes OpenAI Codex
 	// raw-fetch failures such as "upstream connect", "connection refused", and
-	// "reset before headers" (#733), plus OpenRouter connection drops (#3317).
+	// "reset before headers", plus OpenRouter connection drops.
 	"network.?error",
 	"connection.?error",
 	"connection.?refused",
@@ -70,7 +70,7 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"other side closed",
 	"fetch failed",
 	// node-fetch system errors, e.g. the Google ADC OAuth token refresh used by
-	// google-vertex. The reason is often empty (#10996).
+	// google-vertex. The reason is often empty.
 	"request to \\S+ failed, reason:",
 	"getaddrinfo",
 	"ENOTFOUND",
@@ -88,25 +88,25 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"websocket.?error",
 
 	// Premature stream endings from SDKs and transports. Anthropic can throw
-	// "stream ended without ..." and "Anthropic stream ended before message_stop"
-	// (#4433); Bedrock/Smithy can throw an HTTP/2 no-response error (#3594).
+	// "stream ended without ..." and "Anthropic stream ended before message_stop".
+	// Bedrock/Smithy can throw an HTTP/2 no-response error.
 	"ended without",
 	"stream ended before message_stop",
 	"stream ended before a terminal response event",
 	"http2 request did not get a response",
 	// Codex CLI mid-stream disconnect, relayed by proxies that wrap the Codex CLI,
-	// e.g. "stream disconnected before completion: stream closed before response.completed" (#11057).
+	// e.g. "stream disconnected before completion: stream closed before response.completed".
 	"stream disconnected before completion",
 	// Node ERR_HTTP2_STREAM_CANCEL: the HTTP/2 session died before the request was
-	// sent, e.g. after the Bedrock SDK's 5-minute session timeout (#10379).
+	// sent, e.g. after the Bedrock SDK's 5-minute session timeout.
 	"pending stream has been canceled",
 
 	// Provider-requested retry delay cap failures should flow through the outer
-	// retry policy so callers can surface/abort the backoff (#1123).
+	// retry policy so callers can surface/abort the backoff.
 	"retry delay",
 
 	// Explicit retry guidance emitted mid-stream by OpenAI Responses and Bedrock
-	// stream exceptions (#6019).
+	// stream exceptions.
 	"you can retry your request",
 	"try your request again",
 	"please retry your request",

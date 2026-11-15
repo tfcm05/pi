@@ -19,7 +19,7 @@ Pi 1.4.0 的本地源码 fork。只保留 **CLI 循环 + 扩展 API**：从源�
 - 商业接线：Radius 登录/分享/目录、pi.dev 自更新、安装遥测、归因、`/bug`、`/share`（GitHub gist）。`pi update` 无目标、`--self`、`--all`、`--force` 已删。`pi-ai` 仍保留 `radiusProvider` 库实现，但已从 `builtinProviders()` / CLI 拿掉
 - 非 CLI 运行时：`packages/chord`、`packages/durable`、`packages/env`、`packages/evals`
 - 上游仓务：`.github`、`.husky`、Nix/flake、发布/模型目录脚本、contributor 门禁文档
-- 文档与示例：`coding-agent/docs`、各包 `examples`（含 doom）
+- 文档与示例：各包 `examples`（含 doom）
 - HTML 导出：`export-html` 与 `--export` / RPC `export_html`
 - Bedrock/AWS 与多余 provider：只留 openai、anthropic、qwen/xiaomi 的 CN token-plan
 
@@ -42,6 +42,14 @@ pnpm hydrate:model-data
 
 扩展 API 与 agent loop 未改入口。本机扩展仍从 `~/.pi/agent/extensions/` 加载。
 
+### 验证
+
+```bash
+pnpm check   # tsc + 结构不变量
+pnpm test    # node:test
+pnpm verify  # check + test
+```
+
 ## 编译并替换本机 `pi`
 
 ```bash
@@ -54,4 +62,4 @@ pnpm build:offline
 
 ## License
 
-MIT。上游版权归 Mario Zechner；本 fork 由 xizheTang 维护。详见仓库根目录 `LICENSE`。
+MIT。详见 `LICENSE`。

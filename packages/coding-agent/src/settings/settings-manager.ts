@@ -270,8 +270,8 @@ export class InMemorySettingsStorage implements SettingsStorage {
 
 /** SettingsManager structurally satisfies SettingsPort (shared/settings-port.ts); the port exists
  * so layers below `settings/` (package-manager, resource-loader) do not import the class.
- * (§四 audit item — documented, no code change: collapsing the port into the class would make
- * those layers depend on `settings/`, recreating the edge the port removes.) */
+ * Collapsing the port into the class would make
+ * those layers depend on `settings/`, recreating the edge the port removes. */
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;

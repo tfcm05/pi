@@ -1,5 +1,5 @@
 /**
- * ModelRegistry facade tests (§2.3 of the optimization plan): the pass-through methods are
+ * ModelRegistry facade tests: the pass-through methods are
  * `declare` fields forwarded to the ModelRuntime through a constructor-installed Proxy, while
  * methods with real semantics stay in the class body. The public surface (method names, call
  * results) must be unchanged — extensions receive this instance as `ctx.modelRegistry`.

@@ -1,27 +1,27 @@
 # pi-ai
 
-LLM provider layer for this fork: streaming, auth, tools, model catalog.
+本 fork 的 LLM provider 层：流式、鉴权、工具调用、模型目录。
 
-## Providers kept here
+## 保留的 provider
 
 - `openai`
 - `anthropic`
 - `qwen-token-plan-cn` / `xiaomi-token-plan-cn`
 
-Bedrock and other upstream catalogs were removed from the CLI/`builtinProviders` path. Library leftovers that are unused should stay out of the default path.
+Bedrock 等上游目录已从 CLI 与 `builtinProviders` 路径移除。库内未被使用的残留不应再进入默认路径。
 
-## Model JSON
+## 模型 JSON
 
-Lives under `src/providers/data/` (gitignored). Hydrate:
+位于 `src/providers/data/`（已 gitignore）。拉取：
 
 ```bash
 pnpm hydrate:model-data
 ```
 
-## Usage sketch
+## 用法示意
 
 ```ts
 import { createModels } from "pi-ai";
 ```
 
-Details: `src/` — stream/complete APIs, credential store, tool calling. No npm publish from this fork.
+细节见 `src/`：stream/complete API、凭据存储、工具调用。本 fork 不从 npm 发布。

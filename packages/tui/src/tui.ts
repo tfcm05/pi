@@ -767,7 +767,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	/**
-	 * Last-resort restore for exit paths that skip stop(), e.g. a direct process.exit() (#11170).
+	 * Last-resort restore for exit paths that skip stop(), e.g. a direct process.exit().
 	 * Hard kills and native aborts run no JavaScript and cannot be covered.
 	 */
 	private readonly exitRestoreHandler = (): void => {

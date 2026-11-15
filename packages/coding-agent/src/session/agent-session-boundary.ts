@@ -67,8 +67,8 @@ export function session_installAgentBoundaryHooks(session: AgentSessionBoundaryH
 }
 
 export function session_refreshFinalizedContext(session: AgentSessionBoundaryHost): void {
-	// §2.2: the message→entryId mapping is the memoized projection view
-	// (sessionManager.getEntryIdByMessage); no WeakMap backfill needed here anymore.
+	// The message→entryId mapping is the memoized projection view
+	// (sessionManager.getEntryIdByMessage); no separate WeakMap backfill.
 	session.agent.state.messages = session.sessionManager.buildSessionProjection().messages;
 }
 

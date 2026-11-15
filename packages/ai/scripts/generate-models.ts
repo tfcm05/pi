@@ -288,7 +288,7 @@ const AZURE_DEEPSEEK_V4_THINKING_LEVEL_MAP = {
 	xhigh: null,
 	max: null,
 } as const;
-// Verified against Fireworks Messages raw_output on 2026-09-10 (#9323).
+// Verified against Fireworks Messages raw_output on 2026-09-10.
 // Fall back to verified support when models.dev omits effort metadata; this is
 // not an allowlist. Any Fireworks Messages model advertising effort uses adaptive thinking.
 const FIREWORKS_ADAPTIVE_THINKING_FALLBACK_MODELS = new Set([

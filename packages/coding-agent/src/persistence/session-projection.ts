@@ -552,7 +552,7 @@ export function loadIndexedEntriesFromFile(filePath: string): IndexedFileEntry[]
 	if (!existsSync(resolvedFilePath)) return [];
 
 	const indexed: IndexedFileEntry[] = [];
-	// L1: pending bytes live in a chunk list; a line is materialized once when its
+	// pending bytes live in a chunk list; a line is materialized once when its
 	// newline arrives. `pending = Buffer.concat([pending, chunk])` re-copied the whole
 	// partial line per read — O(file²) on multi-MB single-line entries.
 	let pendingChunks: Buffer[] = [];
@@ -757,8 +757,8 @@ export function writeSessionIndex(jsonlPath: string, records: SessionIndexEntry[
 		jsonlMtimeMs: st.mtimeMs,
 		entries: records,
 	};
-	// N3: temp + rename so a crash cannot leave a truncated idx that still passes a partial parse.
-	// N4: each append rewrites this whole file. The idx is metadata-only (tens of KB even for large
+	// temp + rename so a crash cannot leave a truncated idx that still passes a partial parse.
+	// each append rewrites this whole file. The idx is metadata-only (tens of KB even for large
 	// transcripts) and the size+mtime seal must update atomically with `entries`; an append-only /
 	// NDJSON layout would still need a header rewrite plus a format version bump for little gain.
 	const idxPath = sessionIndexPath(resolved);
@@ -793,7 +793,7 @@ function readSessionIndex(jsonlPath: string): SessionIndexFile | null {
 }
 
 /**
- * A deliberately hollow message produced by the working-set index path (§四 cleanup).
+ * A deliberately hollow message produced by the working-set index path.
  *
  * Cold stubs only participate in tree walk / working-set selection — never in model context,
  * which hydrates them from JSONL first (`parseFull` / `applyWorkingSetHydrate`). Each variant
@@ -830,7 +830,7 @@ function stubFromIndexEntry(rec: SessionIndexEntry): SessionEntry | null {
 	const timestamp = rec.timestamp ?? "";
 	switch (rec.type) {
 		case "message": {
-			// Required: role. Defaulting to "user" would shrink/skew the working set (MF1).
+			// Required: role. Defaulting to "user" would shrink/skew the working set.
 			if (typeof rec.role !== "string" || rec.role.length === 0) return null;
 			const role = rec.role;
 			// Intentionally incomplete: tree walk / working-set only — typed as SessionMessageStub.
@@ -873,7 +873,7 @@ function stubFromIndexEntry(rec: SessionIndexEntry): SessionEntry | null {
 			};
 		}
 		case "compaction":
-			// Required: firstKeptEntryId. Defaulting to self under-hydrates kept messages (MF1).
+			// Required: firstKeptEntryId. Defaulting to self under-hydrates kept messages.
 			if (typeof rec.firstKeptEntryId !== "string" || rec.firstKeptEntryId.length === 0) return null;
 			return {
 				type: "compaction",
@@ -971,7 +971,7 @@ function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | nu
 
 	if (!sessionRecLocation || order.length === 0) return null;
 
-	// L2: header + compaction/never-strip entries read through one fd; working-set
+	// header + compaction/never-strip entries read through one fd; working-set
 	// ids follow in batches inside hydrateWorkingSet. Per-entry open/read/close
 	// used to cost one fd per parsed entry.
 	const preloaded = new Map<string, FileEntry | null>();
@@ -1005,12 +1005,12 @@ function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | nu
 			if (!loc) return null;
 			full = readEntryAtLocation(resolved, loc);
 		}
-		// Offset/length must yield this id — dirty idx ranges fail closed (MF2 at open).
+		// Offset/length must yield this id — dirty idx ranges fail closed.
 		if (!full || full.type === "session" || full.id !== id) return null;
 		const entry = full as SessionEntry;
 		const stub = stubById.get(id);
 		if (!stub) return null;
-		// Idx tree metadata must match JSONL; otherwise fail closed (MF1).
+		// Idx tree metadata must match JSONL; otherwise fail closed.
 		if ((stub.parentId ?? null) !== (entry.parentId ?? null)) return null;
 		if (stub.type === "message" && entry.type === "message" && stub.message.role !== entry.message.role) {
 			return null;
@@ -1033,7 +1033,7 @@ function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | nu
 	const sessionEntriesFrom = (): SessionEntry[] => order.map((id) => byId.get(id)!);
 	const leafId = order[order.length - 1]!;
 
-	// JSONL is authority for compaction firstKept / never-strip / selected working set (MF1).
+	// JSONL is authority for compaction firstKept / never-strip / selected working set.
 	for (const id of order) {
 		const stub = stubById.get(id)!;
 		if (stub.type === "compaction" || isNeverStripType(stub.type)) {
@@ -1201,7 +1201,7 @@ export function applyWorkingSetHydrate(
 		if (entry.type === "session") continue;
 		if (workingIds.has(entry.id)) continue;
 		if (options?.shouldStrip && !options.shouldStrip(entry.id)) continue;
-		// Single source with isNeverStripType (incl. custom MF4 — extension store / codemode).
+		// Single source with isNeverStripType (incl. custom — extension store / codemode).
 		if (isNeverStripType(entry.type)) continue;
 		const stripped = stripColdEntry(entry);
 		fileEntries[i] = stripped;

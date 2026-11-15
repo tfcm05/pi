@@ -1,6 +1,5 @@
 /**
- * Shared Kitty-image lifecycle helpers for both TUI screens (§2.4 of the coding-agent
- * optimization plan).
+ * Shared Kitty-image lifecycle helpers for both TUI screens.
  *
  * `TuiAltScreen` (upload cache + eviction policy) and `TuiMainScreen` (scrollback-aware ID
  * diffing) each grew their own copy of the Kitty image bookkeeping. This module holds the

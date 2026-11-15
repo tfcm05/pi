@@ -20,7 +20,7 @@ const FORBIDDEN = [
 ];
 
 /**
- * Module-count ratchet per entry (PLAN §3.5: cold path 只许降不许升). Shrinking
+ * Module-count ratchet per entry. Shrinking
  * is always free; growing a path requires a deliberate budget edit in the same
  * commit that adds the module, so growth is reviewed instead of silent.
  */
