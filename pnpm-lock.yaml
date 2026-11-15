@@ -115,6 +115,9 @@ importers:
       pi-mcp:
         specifier: workspace:*
         version: link:../mcp
+      pi-schema:
+        specifier: workspace:*
+        version: link:../schema
       pi-tui:
         specifier: workspace:*
         version: link:../tui

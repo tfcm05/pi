@@ -10,9 +10,8 @@ import {
 	ProviderCompatSchema,
 	ThinkingLevelMapSchema,
 } from "../shared/pi-ai-schemas.ts";
+import { compile, type ValidationError } from "pi-schema";
 import { type Static, Type } from "typebox";
-import { Compile } from "typebox/compile";
-import type { TLocalizedValidationError } from "typebox/error";
 import { normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 
@@ -122,23 +121,19 @@ export const ModelsConfigSchema = Type.Object({
 	...ModelsConfigProperties,
 });
 
-const validateModelsConfig = Compile(ModelsConfigSchema);
+const validateModelsConfig = compile(ModelsConfigSchema);
 
 export type ModelsJsonModel = Static<typeof ModelDefinitionSchema>;
 export type ModelsJsonModelOverride = Static<typeof ModelOverrideSchema>;
 export type ModelsJsonProvider = Static<typeof ProviderConfigSchema>;
 
-function formatValidationPath(error: TLocalizedValidationError): string {
-	if (error.keyword === "required") {
-		const requiredProperties = (error.params as { requiredProperties?: string[] }).requiredProperties;
-		const requiredProperty = requiredProperties?.[0];
-		if (requiredProperty) {
-			const basePath = error.instancePath.replace(/^\//, "").replace(/\//g, ".");
-			return basePath ? `${basePath}.${requiredProperty}` : requiredProperty;
-		}
-	}
-	const path = error.instancePath.replace(/^\//, "").replace(/\//g, ".");
-	return path || "root";
+function formatValidationPath(error: ValidationError): string {
+	if (error.path === "") return "root";
+	return error.path
+		.slice(1)
+		.split("/")
+		.map((segment) => segment.replace(/~1/g, "/").replace(/~0/g, "~"))
+		.join(".");
 }
 
 function deepFreeze<T>(value: T): T {
@@ -181,10 +176,10 @@ export class ModelConfig {
 			);
 		}
 
-		if (!validateModelsConfig.Check(parsed)) {
+		if (!validateModelsConfig.check(parsed)) {
 			const errors =
 				validateModelsConfig
-					.Errors(parsed)
+					.errors(parsed)
 					.map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
 					.join("\n") || "Unknown schema error";
 			return new ModelConfig(new Map(), `Invalid models.json schema:\n${errors}\n\nFile: ${path}`);

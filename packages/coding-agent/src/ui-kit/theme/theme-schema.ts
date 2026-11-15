@@ -1,14 +1,14 @@
 /**
  * Theme JSON validation, kept out of `theme.ts` on purpose.
  *
- * Validating user-authored theme files needs typebox, which costs ~17 MB of module graph to import.
- * Palette lookup does not, so a presentation that only uses built-in themes should never pay for it.
- * `main.ts` installs this validator before runtime resource loading; other consumers can opt in with
+ * User-authored theme files are checked with pi-schema. Palette lookup does not import this
+ * module, so a presentation that only uses built-in themes never loads the validator. `main.ts`
+ * installs this validator before runtime resource loading; other consumers can opt in with
  * `setThemeJsonValidator()`. Built-in themes do not need validation.
  */
 
+import { compile } from "pi-schema";
 import { type Static, type TProperties, Type } from "typebox";
-import { Compile } from "typebox/compile";
 import { THEME_TOKENS, type ThemeColorValues, type ThemeTokenDescriptors } from "./theme-tokens.ts";
 
 function colorValue(description?: string) {
@@ -89,7 +89,7 @@ export const ThemeJsonSchema = Type.Object(
 	},
 );
 
-const compiledThemeSchema = Compile(ThemeJsonSchema);
+const compiledThemeSchema = compile(ThemeJsonSchema);
 
 export type ValidatedThemeJson = Static<typeof ThemeJsonSchema>;
 
@@ -107,22 +107,20 @@ export function validateThemeJson(label: string, json: unknown): ValidatedThemeJ
 		);
 	}
 
-	if (!compiledThemeSchema.Check(json)) {
-		const errors = Array.from(compiledThemeSchema.Errors(json));
+	if (!compiledThemeSchema.check(json)) {
 		const missingColors = new Set<string>();
 		const otherErrors: string[] = [];
 
-		for (const error of errors) {
-			if (error.keyword === "required" && error.instancePath === "/colors") {
-				const requiredProperties = (error.params as { requiredProperties?: string[] }).requiredProperties;
-				for (const requiredProperty of requiredProperties ?? []) {
-					missingColors.add(requiredProperty);
+		for (const error of compiledThemeSchema.errors(json)) {
+			if (error.keyword === "required" && error.path.startsWith("/colors/")) {
+				const token = error.path.slice("/colors/".length);
+				if (!token.includes("/")) {
+					missingColors.add(token.replace(/~1/g, "/").replace(/~0/g, "~"));
+					continue;
 				}
-				continue;
 			}
 
-			const path = error.instancePath || "/";
-			otherErrors.push(`  - ${path}: ${error.message}`);
+			otherErrors.push(`  - ${error.path || "/"}: ${error.message}`);
 		}
 
 		let errorMessage = `Invalid theme "${label}":\n`;

@@ -8,7 +8,7 @@ import {
 } from "pi-tui";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { Compile } from "typebox/compile";
+import { compile } from "pi-schema";
 import { getAgentDir } from "../utils/config.ts";
 import { stripBom } from "../utils/text.ts";
 import { KeybindingValueSchema } from "./key-id-schema.ts";
@@ -255,13 +255,13 @@ function isLegacyKeybindingName(key: string): key is keyof typeof KEYBINDING_NAM
 	return key in KEYBINDING_NAME_MIGRATIONS;
 }
 
-const validateKeybindingValue = Compile(KeybindingValueSchema);
+const validateKeybindingValue = compile(KeybindingValueSchema);
 
 function toKeybindingsConfig(value: Record<string, unknown>): KeybindingsConfig {
 	const config: KeybindingsConfig = {};
 	for (const [key, binding] of Object.entries(value)) {
 		if (key === "$schema") continue;
-		if (validateKeybindingValue.Check(binding)) config[key] = binding;
+		if (validateKeybindingValue.check(binding)) config[key] = binding;
 	}
 	return config;
 }

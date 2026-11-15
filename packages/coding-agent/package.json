@@ -48,6 +48,7 @@
 		"pi-ai": "workspace:*",
 		"pi-codemode": "workspace:*",
 		"pi-mcp": "workspace:*",
+		"pi-schema": "workspace:*",
 		"pi-tui": "workspace:*",
 		"@silvia-odwyer/photon-node": "0.3.4",
 		"brace-expansion": "5.0.12",
