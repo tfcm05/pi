@@ -1,7 +1,7 @@
 import { Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens } from "marked";
 import markedCjkFriendly from "marked-cjk-friendly";
 import { ensureLatexLoaded, getRenderLatex } from "../latex.lazy.ts";
-import { markComponentDirty } from "../render-context.ts";
+import { getRenderingContext, markComponentDirty } from "../render-context.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 import { BlockTokenCache } from "./markdown-block-cache.ts";
@@ -236,6 +236,7 @@ export interface MarkdownTheme {
 	italic: (text: string) => string;
 	strikethrough: (text: string) => string;
 	underline: (text: string) => string;
+	/** Highlighted lines of a code block. A Markdown component reuses the result for the same code until the render generation changes. */
 	highlightCode?: (code: string, lang?: string) => string[];
 	/** Prefix applied to each rendered code block line (default: "  ") */
 	codeBlockIndent?: string;
@@ -275,6 +276,11 @@ export class Markdown implements Component {
 	// `cachedTokens` serves every render and the block cache could never hit again.
 	private blockTokens?: BlockTokenCache;
 	private lastLexedSource?: string;
+	// Highlighted lines of code blocks in this message, keyed by language and source. Streaming re-renders every
+	// frame; settled blocks reuse the last highlight. A render-generation change (theme, terminal colors) drops it.
+	private highlightedCode = new Map<string, string[]>();
+	private highlightedGeneration = -1;
+	private usedHighlightKeys?: Set<string>;
 
 	constructor(
 		text: string,
@@ -296,6 +302,7 @@ export class Markdown implements Component {
 	}
 
 	setText(text: string): void {
+		if (text === this.text) return;
 		this.text = text;
 		this.invalidate();
 	}
@@ -309,8 +316,17 @@ export class Markdown implements Component {
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
 		const text = this.options.transform?.(this.text, contentWidth) ?? this.text;
 
+		const generation = getRenderingContext()?.generation ?? this.highlightedGeneration;
+		if (generation !== this.highlightedGeneration) {
+			this.highlightedCode.clear();
+			this.highlightedGeneration = generation;
+		}
+		this.usedHighlightKeys = new Set();
+
 		// Don't render anything if there's no actual text
 		if (!text || text.trim() === "") {
+			this.highlightedCode.clear();
+			this.usedHighlightKeys = undefined;
 			return [];
 		}
 
@@ -407,6 +423,13 @@ export class Markdown implements Component {
 		// Combine top padding, content, and bottom padding
 		const result = emptyLines.concat(contentLines, emptyLines);
 		flattenLines(result);
+
+		if (this.usedHighlightKeys) {
+			for (const key of this.highlightedCode.keys()) {
+				if (!this.usedHighlightKeys.has(key)) this.highlightedCode.delete(key);
+			}
+			this.usedHighlightKeys = undefined;
+		}
 
 		return result.length > 0 ? result : [""];
 	}
@@ -565,8 +588,14 @@ export class Markdown implements Component {
 				const indent = this.theme.codeBlockIndent ?? "  ";
 				lines.push(this.theme.codeBlockBorder(`\`\`\`${token.lang || ""}`));
 				if (this.theme.highlightCode) {
-					const highlightedLines = this.theme.highlightCode(token.text, token.lang);
-					for (const hlLine of highlightedLines) {
+					const key = `${token.lang ?? ""}\0${token.text}`;
+					let highlighted = this.highlightedCode.get(key);
+					if (!highlighted) {
+						highlighted = this.theme.highlightCode(token.text, token.lang);
+						this.highlightedCode.set(key, highlighted);
+					}
+					this.usedHighlightKeys?.add(key);
+					for (const hlLine of highlighted) {
 						lines.push(`${indent}${hlLine}`);
 					}
 				} else {

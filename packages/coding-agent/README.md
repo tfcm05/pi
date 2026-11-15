@@ -8,6 +8,6 @@ import { createAgentSession, createCodingTools, ModelRegistry } from "pi-coding-
 
 ## 公开面
 
-包根只导出 `src/api/keep.json` 里的契约名（`createAgentSession` / `createCodingTools` / `ModelRegistry` / `ExtensionAPI` 等），其余导出在 `pi-coding-agent/compat`。扩展不受影响：宿主把 `pi-coding-agent` 解析到 `src/api/extension-entry.ts`（root ∪ compat）。
+包根 `pi-coding-agent` 导出 `src/api/extension-entry.ts`（`keep.json` ∪ `compat.json`），与宿主别名是同一个模块。`src/index.ts` 仍只重新导出 keep 契约，不是包导出；print / rpc 不静态导入它。只要长尾时用 `pi-coding-agent/compat`。
 
 新增公开名改 `scripts/build-public-surfaces.mjs` 的 `CONTRACT` 后重新生成。

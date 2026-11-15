@@ -1,23 +1,15 @@
 /**
- * Package root: the minimal, committed contract surface.
+ * Thin contract module. Not the package root.
  *
- * This file is deliberately thin. It re-exports only the keep set in
- * src/api/keep.json (see src/api/public-surface.ts), which keeps the static
- * import graph of `import "pi-coding-agent"` free of modes/interactive and of
- * the whole long tail.
+ * Re-exports only the keep set in src/api/keep.json (see
+ * src/api/public-surface.ts). package.json exports "." to
+ * src/api/extension-entry.ts, the same module the host alias serves, so
+ * `import "pi-coding-agent"` is the superset. That matches upstream, where the
+ * package root is the full API. print / rpc do not import this file.
  *
- * Extensions never resolve this file: the host loader aliases
- * `pi-coding-agent` and `pi-coding-agent/compat` to src/api/extension-entry.ts,
- * a strict superset of this surface (public ∪ compat). A name missing here
- * therefore cannot break an extension at runtime — it can only mean keep.json
- * under-reports the committed contract.
+ * A name missing here cannot break an extension. It means keep.json
+ * under-reports the committed contract. Host registration lives on cli.ts,
+ * rpc-entry.ts, and src/api/extension-entry.ts. This file does not import
+ * virtual-modules, so a relative import stays off that graph.
  */
 export * from "./api/public-surface.ts";
-
-// Root entry duty (see cli.ts): SDK consumers reach extension loading through createAgentSession,
-// so importing the package root must also arm the lazy host-namespace provider. Registered here
-// rather than in main.ts: compat-surface re-exports `main`, and a main.ts → api edge would close
-// a runtime cycle through the API façade.
-import { setExtensionHostProvider } from "./core/extensions/virtual-modules.ts";
-
-setExtensionHostProvider(() => import("./api/extension-entry.ts"));

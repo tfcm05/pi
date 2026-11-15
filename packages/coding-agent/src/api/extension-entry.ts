@@ -1,22 +1,30 @@
 /**
- * Extension-facing `pi-coding-agent` namespace: the committed root contract
- * (public-surface) plus the long tail (compat-surface).
+ * Package root for `pi-coding-agent`: the committed contract (public-surface)
+ * plus the long tail (compat-surface).
  *
- * Import this only through the host loader, which aliases the extension specifiers
- * to it:
- *   pi-coding-agent and its legacy scoped spellings       -> this file
- *   pi-coding-agent/compat and its legacy scoped spellings -> compat-surface.ts
+ * Node package exports, the host jiti alias, and the virtual module table all
+ * land here:
+ *   pi-coding-agent
+ *     and its legacy scoped spellings -> this file
+ *   pi-coding-agent/compat (jiti alias and package export) -> compat-surface.ts
+ * Upstream serves its full API from the package root, so extensions keep
+ * `import "pi-coding-agent"` and resolve on both trees. Native import() does
+ * not see jiti aliases; the package export is what compiled chunks load.
  *
- * Keeping this separate from src/index.ts is deliberate:
- *   - src/index.ts stays minimal, so host/print/rpc graph never evaluates the
- *     long tail (modes/index.ts pulls interactive-mode.ts) and never pulls
- *     theme.ts's chalk / cli-highlight stack.
- *   - Extensions get a superset, so surface minimisation can never break one at
- *     runtime. This mirrors the pre-existing pi-ai policy, where extensions
- *     resolve `pi-ai` to its compat entrypoint.
+ * src/index.ts stays a separate thin re-export of public-surface.ts. print / rpc
+ * do not import this file statically, so their cold graphs stay off
+ * modes/interactive and off theme.ts's chalk / cli-highlight stack.
  *
  * `export *` keeps class identity single: Theme et al. are the same bindings in
  * both files, so `instanceof` across the boundary still holds.
  */
+import { setExtensionHostProvider } from "../core/extensions/virtual-modules.ts";
+
 export * from "./public-surface.ts";
 export * from "./compat-surface.ts";
+
+// Same duty as cli.ts / rpc-entry.ts: importing the package must arm the host
+// namespace before an extension resolves it. Lazy, so evaluation does not
+// re-enter this module. virtual-modules.ts must not statically import this
+// file — loader re-enters it, and jiti (moduleCache: false) then overflows.
+setExtensionHostProvider(() => import("./extension-entry.ts"));

@@ -19,7 +19,7 @@ import { isValidThinkingLevel } from "./thinking-level.ts";
 /** Default chat model IDs for providers with built-in chat models. */
 export const defaultModelPerProvider: Partial<Record<KnownProvider, string>> = {
 	anthropic: "claude-opus-4-8",
-	openai: "gpt-5.5",
+	openai: "gpt-6.1-sol",
 	"qwen-token-plan-cn": "qwen3.7-max",
 	"xiaomi-token-plan-cn": "mimo-v2.6-pro",
 };

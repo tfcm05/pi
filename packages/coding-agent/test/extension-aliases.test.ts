@@ -20,6 +20,7 @@ bindCodingAgentModule(host);
 /** Every aliasable entry point, plus the scoped spelling of each. */
 const PACKAGE_KEYS = [
 	"pi-coding-agent",
+	"pi-coding-agent/compat",
 	"pi-agent-core",
 	"pi-tui",
 	"pi-ai",

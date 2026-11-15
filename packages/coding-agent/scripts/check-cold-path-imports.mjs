@@ -33,7 +33,9 @@ const BUDGETS = new Map([
 	// 148 → 149: utils/env.ts holds `isTruthyEnvFlag`, which four modules had reimplemented.
 	// It cannot live in config.ts — perf-probe.ts is a zero-dependency leaf that tests import
 	// directly — so one shared module replaces four copies and costs one path slot.
-	["rpc-entry.ts", 149],
+	// 149 → 150: shared/pi-ai-schemas.ts retypes pi-schema JSON as TypeBox schemas. settings-schema.ts
+	// and model-config.ts were already on this path; Static needs the wrapper in this package.
+	["rpc-entry.ts", 150],
 ]);
 
 const files = collectSources(srcRoot);

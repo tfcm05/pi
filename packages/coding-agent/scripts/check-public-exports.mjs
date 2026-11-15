@@ -6,10 +6,10 @@
  *   src/index.ts                  -> src/api/public-surface.ts   (root contract, keep.json)
  *   src/api/extension-entry.ts    -> public-surface ∪ compat-surface
  *
- * Why the root stays thin: it keeps the static import graph of
- * `import "pi-coding-agent"` free of modes/interactive and of the theme stack.
- * Why extensions get the superset: surface minimisation must never be able to
- * break an installed extension at runtime.
+ * Why src/index.ts stays thin: a relative import of that file stays off
+ * modes/interactive and the theme stack. print / rpc do not import it.
+ * The package name exports src/api/extension-entry.ts (public ∪ compat),
+ * the same file the host alias serves, so native import() matches upstream.
  *
  * What fails here:
  *   - the root leaks the long tail, or the extension entry misses either half
@@ -106,6 +106,24 @@ if (unlisted.length) {
 	console.error("exported but recorded in neither keep.json nor compat.json:", unlisted.join(", "));
 	console.error("regenerate: node packages/coding-agent/scripts/build-public-surfaces.mjs");
 	process.exit(1);
+}
+
+// 6. Node exports["."] must be the superset. jiti aliases do not apply to a
+// native import() from a compiled extension chunk. Upstream has no extra
+// subpath; the bare package name is the specifier extensions share.
+const pkg = JSON.parse(read("package.json"));
+const exportTargets = {
+	["."] : { import: "./dist/api/extension-entry.js", types: "./dist/api/extension-entry.d.ts" },
+	"./compat": { import: "./dist/api/compat-surface.js", types: "./dist/api/compat-surface.d.ts" },
+};
+for (const [subpath, expected] of Object.entries(exportTargets)) {
+	const actual = pkg.exports?.[subpath];
+	if (!actual || actual.import !== expected.import || actual.types !== expected.types) {
+		console.error(
+			`package.json exports["${subpath}"] must be ${JSON.stringify(expected)}; found ${JSON.stringify(actual)}`,
+		);
+		process.exit(1);
+	}
 }
 
 console.log(

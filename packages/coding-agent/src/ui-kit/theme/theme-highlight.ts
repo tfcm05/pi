@@ -2,8 +2,9 @@
  * Syntax highlight helpers for tool renderers.
  * Uses theme-access (cold-path safe) instead of importing theme.ts.
  */
-import { highlight, supportsLanguage } from "../../utils/syntax-highlight.ts";
+import { getHighlightLanguageCount, highlight, supportsLanguage } from "../../utils/syntax-highlight.ts";
 import { theme, type Theme } from "./theme-access.ts";
+import { readGlobalTheme } from "./theme-global.ts";
 
 type CliHighlightTheme = Record<string, (s: string) => string>;
 
@@ -66,7 +67,7 @@ export function highlightCode(code: string, lang?: string): string[] {
 	try {
 		return highlight(code, opts).split("\n");
 	} catch {
-		return code.split("\n");
+		return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
 	}
 }
 
@@ -139,4 +140,40 @@ export function getLanguageFromPath(filePath: string): string | undefined {
 	};
 
 	return extToLang[ext];
+}
+
+/**
+ * Highlights code for one owner, such as a tool row, and reuses the last result while the code, the language, the
+ * theme and the registered grammars stay the same. Each owner keeps its own highlighter, so cached results live as long
+ * as the code they show instead of in a process-wide cache.
+ */
+export class CodeHighlighter {
+	private last?:
+		| {
+				code: string;
+				lang: string | undefined;
+				theme: Theme | undefined;
+				languageCount: number;
+				lines: readonly string[];
+		  }
+		| undefined;
+
+	/** Like {@link highlightCode}. The result is shared with later calls, so callers must not modify it. */
+	highlight(code: string, lang: string | undefined): readonly string[] {
+		// Renderers cannot tell a theme change from any other redraw, so the highlighter checks what its result depends on.
+		const currentTheme = readGlobalTheme<Theme>();
+		const languageCount = getHighlightLanguageCount();
+		const last = this.last;
+		if (
+			last?.code === code &&
+			last.lang === lang &&
+			last.theme === currentTheme &&
+			last.languageCount === languageCount
+		) {
+			return last.lines;
+		}
+		const lines = highlightCode(code, lang);
+		this.last = { code, lang, theme: currentTheme, languageCount, lines };
+		return lines;
+	}
 }

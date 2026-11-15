@@ -178,13 +178,12 @@ export class AssistantMessageComponent extends Container {
 			const content = message.content[index];
 			if (content?.type === "text" && content.text.trim()) {
 				const text = content.text.trim();
-				const streaming = this.isStreaming;
 				specs.push({
-					key: `text:${index}:${streaming}`,
+					key: `text:${index}`,
 					text,
 					create: () => {
 						const markdown = new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, {
-							transform: createMarkdownTransform("assistant", streaming, this.markdownTransformers),
+							transform: createMarkdownTransform("assistant", () => this.isStreaming, this.markdownTransformers),
 						});
 						return { component: markdown, setText: (value) => markdown.setText(value) };
 					},
@@ -210,10 +209,9 @@ export class AssistantMessageComponent extends Container {
 				const runIndex = thinkingRunIndex++;
 				const hidden = this.thinkingVisibilityOverrides.get(runIndex) ?? this.hideThinkingBlock;
 				const body = thinkingBlocks.join("\n\n");
-				const streaming = this.isStreaming;
 				const visibleText = hidden ? this.hiddenThinkingLabel : body;
 				specs.push({
-					key: `think:${runIndex}:${hidden}:${streaming}`,
+					key: `think:${runIndex}:${hidden}`,
 					text: visibleText,
 					create: () => {
 						const inner = hidden
@@ -230,7 +228,7 @@ export class AssistantMessageComponent extends Container {
 									{
 										transform: createMarkdownTransform(
 											"assistant-thinking",
-											streaming,
+											() => this.isStreaming,
 											this.markdownTransformers,
 										),
 									},

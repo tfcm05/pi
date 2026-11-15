@@ -1,4 +1,4 @@
-import { ModelThinkingLevelSchema } from "pi-ai/providers/model-schema";
+import { ModelThinkingLevelSchema } from "./pi-ai-schemas.ts";
 import { type Static, type TSchemaOptions, Type } from "typebox";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 

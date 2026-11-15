@@ -32,6 +32,7 @@
  */
 
 import { join, resolve } from "node:path";
+import { createMcpToolName } from "pi-mcp";
 import type { SelectItem } from "pi-tui";
 import type { TSchema } from "typebox";
 import { getAgentDir } from "../../utils/config.ts";
@@ -66,7 +67,7 @@ import {
 import { loadMcpRuntime } from "./runtime.lazy.ts";
 import type * as McpRuntime from "./runtime.ts";
 import type { McpServerConnection, McpServerLog, McpTransportFactory } from "./runtime.ts";
-import { createMcpToolDefinition, createMcpToolName, createMcpToolRenderers, type McpToolDetails } from "./tools.ts";
+import { createMcpToolDefinition, createMcpToolRenderers, type McpToolDetails } from "./tools.ts";
 import type { McpMenu, McpUi } from "./ui.ts";
 
 export type { McpTransportFactory } from "./runtime.ts";

@@ -545,7 +545,7 @@ export function showLoadedResources(host: InteractiveFormatHost, options?: {
 		if (skillDiagnostics.length > 0) {
 			const warningLines = () => formatDiagnostics(host, skillDiagnostics, sourceInfos);
 			host.loadedResourcesContainer.addChild(
-				new ThemedText(() => `${theme.fg("warning", "[Skill conflicts]")}\n${warningLines()}`, 0, 0),
+				new ThemedText(() => `${theme.fg("warning", "[Skill warnings]")}\n${warningLines()}`, 0, 0),
 			);
 			host.loadedResourcesContainer.addChild(new Spacer(1));
 		}

@@ -41,7 +41,7 @@ import type {
 	ReplacedSessionContext,
 	ToolDefinition,
 } from "./extension-context.ts";
-import type { EntryRenderer, MarkdownTransformer, MessageRenderer, RegisteredCommand } from "./extension-events.ts";
+import type { EntryRenderer, MarkdownTransformerRegistration, MessageRenderer, RegisteredCommand } from "./extension-events.ts";
 
 // ============================================================================
 // Provider Registration Types
@@ -372,7 +372,7 @@ export interface Extension {
 	tools: Map<string, RegisteredTool>;
 	messageRenderers: Map<string, MessageRenderer>;
 	toolRenderers?: ToolRendererResolver[];
-	markdownTransformer?: MarkdownTransformer;
+	markdownTransformer?: MarkdownTransformerRegistration;
 	entryRenderers?: Map<string, EntryRenderer>;
 	commands: Map<string, RegisteredCommand>;
 	flags: Map<string, ExtensionFlag>;

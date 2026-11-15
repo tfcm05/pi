@@ -1,5 +1,5 @@
 /**
- * Package-root contract (src/index.ts re-exports exactly this).
+ * Committed root contract (src/index.ts re-exports exactly this).
  * Curated in scripts/build-public-surfaces.mjs; regenerate, do not add by taste.
  */
 

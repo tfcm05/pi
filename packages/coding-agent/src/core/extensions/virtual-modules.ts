@@ -12,25 +12,23 @@ import { LEGACY_PACKAGE_SCOPES } from "../../utils/config.ts";
 /**
  * Host `pi-coding-agent` namespace for extensions.
  *
- * Do **not** statically import `../../api/extension-entry.ts` here: it re-exports loader
- * (`discoverAndLoadExtensions`, …), and loader lazily imports this file for
- * `VIRTUAL_MODULES`. A static index import recreates
- * virtual-modules → index → loader → virtual-modules, which under jiti
- * (`moduleCache: false`) / some bundlers can surface as
- * `Maximum call stack size exceeded` when extensions resolve
- * `pi-coding-agent`.
+ * Do **not** statically import `../../api/extension-entry.ts` here. That file
+ * imports this module, and it re-exports loader (`discoverAndLoadExtensions`, …).
+ * loader lazily imports this file for `VIRTUAL_MODULES`. A static edge here
+ * re-enters extension-entry under jiti (`moduleCache: false`) and surfaces as
+ * `Maximum call stack size exceeded` when extensions resolve `pi-coding-agent`.
  *
  * The bound namespace is the superset entry (root contract ∪ long tail), so the
  * committed keep.json can never strand an extension at runtime.
  *
- * have finished evaluating, using the namespace returned by the provider that a
- * root entry registered via `setExtensionHostProvider` (or directly by tests).
+ * `bindHostViaProvider` binds this from the provider that a root entry registered
+ * via `setExtensionHostProvider` (tests may call `bindCodingAgentModule` directly).
  */
 let bundledPiCodingAgent: object | undefined;
 
 /**
- * Deferred provider for the host namespace, registered by the process entry points that are
- * allowed to import `api/` (root entries: cli.ts, rpc-entry.ts, src/index.ts). Keeping the
+ * Deferred provider for the host namespace, registered by cli.ts, rpc-entry.ts,
+ * and api/extension-entry.ts (the entries allowed to import `api/`). Keeping the
  * provider out of core removes the last core → api edge: the loader no longer imports the
  * entry itself, it only asks the registered provider when an extension actually resolves
  * `pi-coding-agent`. The import stays lazy (an arrow returning a dynamic `import()`), so
@@ -89,19 +87,15 @@ export const VIRTUAL_MODULES: Record<string, unknown> = {
 };
 
 // Lazy own-properties so `key in VIRTUAL_MODULES` / Object.keys stay correct,
-// while the value is only read after bindCodingAgentModule.
-Object.defineProperty(VIRTUAL_MODULES, "pi-coding-agent", {
-	enumerable: true,
-	configurable: true,
-	get: codingAgentModule,
-});
-// The root is a superset of the old surface, so "/compat" resolves to the same
-// namespace. Values stay identical so `instanceof` and class identity hold.
-Object.defineProperty(VIRTUAL_MODULES, "pi-coding-agent/compat", {
-	enumerable: true,
-	configurable: true,
-	get: codingAgentModule,
-});
+// while the value is only read after bindCodingAgentModule. One getter covers
+// the package root and /compat (same namespace, so instanceof holds).
+for (const key of ["pi-coding-agent", "pi-coding-agent/compat"]) {
+	Object.defineProperty(VIRTUAL_MODULES, key, {
+		enumerable: true,
+		configurable: true,
+		get: codingAgentModule,
+	});
+}
 
 for (const key of Object.keys(VIRTUAL_MODULES)) {
 	if (!key.startsWith("pi-")) continue;

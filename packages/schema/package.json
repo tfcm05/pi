@@ -1,0 +1,46 @@
+{
+	"name": "pi-schema",
+	"version": "1.5.0",
+	"description": "JSON Schema validation without eval: drafts 2020-12 and 7, compiled into plain closures",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./formats": {
+			"source": "./src/formats/index.ts",
+			"types": "./dist/formats/index.d.ts",
+			"import": "./dist/formats/index.js"
+		}
+	},
+	"sideEffects": false,
+	"files": [
+		"dist",
+		"LICENSES"
+	],
+	"scripts": {
+		"clean": "node ../../scripts/package-files.mjs clean dist",
+		"build": "tsc -p tsconfig.build.json",
+		"prepublishOnly": "pnpm run clean && pnpm run build"
+	},
+	"keywords": [
+		"json-schema",
+		"validation",
+		"validator",
+		"csp"
+	],
+	"author": "xizheTang",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/tfcm05/pi.git",
+		"directory": "packages/schema"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	}
+}

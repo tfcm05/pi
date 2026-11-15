@@ -627,6 +627,7 @@ export async function showExtensionCustom<T>(host: InteractiveExtensionUiHost,
 		overlay?: boolean;
 		overlayOptions?: OverlayOptions | (() => OverlayOptions);
 		onHandle?: (handle: OverlayHandle) => void;
+		blocked?: BlockedStatus;
 	},
 ): Promise<T> {
 	const savedText = host.editor.getText();
@@ -689,7 +690,7 @@ export async function showExtensionCustom<T>(host: InteractiveExtensionUiHost,
 					// Expose handle to caller for visibility control
 					options?.onHandle?.(overlayHandle);
 				} else {
-					pushExtensionDialog(host, c);
+					pushExtensionDialog(host, c, options?.blocked);
 				}
 			})
 			.catch((err) => {

@@ -10,12 +10,11 @@ import { fileURLToPath } from "url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PKG = path.join(here, "..");
-const INDEX = path.join(PKG, "src/index.ts");
 const OUT_DIR = path.join(PKG, "src/api");
 
 
 /**
- * Package-root contract. Curation is manual: a name belongs here only if
+ * Committed root contract. Curation is manual: a name belongs here only if
  * embedding pi programmatically requires it. Extensions do not need it — they
  * resolve to src/api/extension-entry.ts (root ∪ compat).
  */
@@ -65,16 +64,15 @@ function parseExports(src) {
 	return blocks;
 }
 
-/** Union of the existing halves — the full export list before re-splitting. */
+/** Union of the two surface files — the full export list before re-splitting. */
 function loadBlocks() {
 	const halves = ["public-surface.ts", "compat-surface.ts"].map((f) => path.join(OUT_DIR, f));
-	if (halves.every((f) => fs.existsSync(f))) {
-		return halves.flatMap((f) => parseExports(fs.readFileSync(f, "utf8")));
+	const missing = halves.filter((f) => !fs.existsSync(f));
+	if (missing.length) {
+		console.error(`missing surface files: ${missing.join(", ")}`);
+		process.exit(1);
 	}
-	// Pre-cutover: full index with ./ paths — rewrite to ../
-	return parseExports(fs.readFileSync(INDEX, "utf8")).map((b) =>
-		b.from.startsWith("./") ? { ...b, from: `../${b.from.slice(2)}` } : b,
-	);
+	return halves.flatMap((f) => parseExports(fs.readFileSync(f, "utf8")));
 }
 
 function formatItems(items) {
@@ -93,9 +91,7 @@ function generateSurface(nameSet, header) {
 	for (const b of blocks) {
 		const items = b.items.filter((i) => nameSet.has(i.name));
 		if (!items.length) continue;
-		let from = b.from;
-		if (from.startsWith("./") && !from.startsWith("./api/")) from = `../${from.slice(2)}`;
-		parts.push(`${formatItems(items)} from "${from}";`, "");
+		parts.push(`${formatItems(items)} from "${b.from}";`, "");
 	}
 	return parts.join("\n").replace(/\n{3,}/g, "\n\n");
 }
@@ -120,7 +116,7 @@ const keep = new Set(CONTRACT);
 const compat = new Set([...allExports.keys()].filter((n) => !keep.has(n)));
 
 const pubHeader = `/**
- * Package-root contract (src/index.ts re-exports exactly this).
+ * Committed root contract (src/index.ts re-exports exactly this).
  * Curated in scripts/build-public-surfaces.mjs; regenerate, do not add by taste.
  */`;
 const compatHeader = `/**

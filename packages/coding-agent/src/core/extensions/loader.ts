@@ -28,7 +28,9 @@ import type {
 	ExtensionRuntime,
 	ExtensionVirtualModel,
 	LoadExtensionsResult,
+	MarkdownMessageType,
 	MarkdownTransformer,
+	MarkdownTransformerOptions,
 	MessageRenderer,
 	ProviderConfig,
 	RegisteredCommand,
@@ -58,10 +60,10 @@ let virtualModulesPromise: Promise<Record<string, unknown>> | undefined;
 function getVirtualModules(): Promise<Record<string, unknown>> {
 	virtualModulesPromise ??= (async () => {
 		const virtual = await import("./virtual-modules.ts");
-		// The host namespace is injected, not imported here: a root entry (cli.ts, rpc-entry.ts,
-		// src/index.ts) registers a lazy provider via setExtensionHostProvider(). Binding stays
-		// deferred until an extension actually resolves `pi-coding-agent`, so cold paths never
-		// evaluate the API surface, and core carries no api/ edge.
+		// The host namespace is injected, not imported here. cli.ts, rpc-entry.ts,
+		// or api/extension-entry.ts registers a lazy provider via setExtensionHostProvider().
+		// Binding stays deferred until an extension resolves `pi-coding-agent`, so cold
+		// paths never evaluate the API surface, and core carries no api/ edge.
 		await virtual.bindHostViaProvider();
 		return virtual.VIRTUAL_MODULES;
 	})();
@@ -109,10 +111,6 @@ function buildAliases(): Record<string, string> {
 		return fileURLToPath(import.meta.resolve(specifier));
 	};
 
-	// Extensions resolve the root to the superset entry, and "/compat" keeps
-	// working as a deep import into the long tail only.
-	const piCodingAgentEntry = packageExtensionEntry;
-	const piCodingAgentCompatEntry = packageCompatSurface;
 	const piAgentCoreEntry = resolveWorkspaceOrImport("agent/dist/index.js", "pi-agent-core");
 	const piTuiEntry = resolveWorkspaceOrImport("tui/dist/index.js", "pi-tui");
 	// Extensions resolve the pi-ai root to the compat entrypoint (a strict
@@ -127,8 +125,8 @@ function buildAliases(): Record<string, string> {
 	);
 
 	_aliases = {
-		"pi-coding-agent": piCodingAgentEntry,
-		"pi-coding-agent/compat": piCodingAgentCompatEntry,
+		"pi-coding-agent": packageExtensionEntry,
+		"pi-coding-agent/compat": packageCompatSurface,
 		"pi-agent-core": piAgentCoreEntry,
 		"pi-tui": piTuiEntry,
 		"pi-ai/providers/all": piAiProvidersEntry,
@@ -273,6 +271,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
  * Registration methods write to the extension object.
  * Action methods delegate to the shared runtime.
  */
+const DEFAULT_MARKDOWN_MESSAGE_TYPES: readonly MarkdownMessageType[] = ["user", "assistant", "assistant-thinking"];
 function createExtensionAPI(
 	extension: Extension,
 	runtime: ExtensionRuntime,
@@ -386,9 +385,12 @@ function createExtensionAPI(
 			extension.messageRenderers.set(customType, renderer as MessageRenderer);
 		},
 
-		registerMarkdownTransformer(transformer: MarkdownTransformer): void {
+		registerMarkdownTransformer(transformer: MarkdownTransformer, options?: MarkdownTransformerOptions): void {
 			assertActive();
-			extension.markdownTransformer = transformer;
+			extension.markdownTransformer = {
+				transformer,
+				messageTypes: new Set(options?.messageTypes ?? DEFAULT_MARKDOWN_MESSAGE_TYPES),
+			};
 		},
 
 		registerEntryRenderer<T>(customType: string, renderer: EntryRenderer<T>): void {

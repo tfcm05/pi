@@ -49,7 +49,7 @@ import {
 import { stripBom } from "../utils/text.ts";
 import { isTruthyEnvFlag } from "../utils/env.ts";
 import { isStdoutTakenOver } from "../utils/output-guard.ts";
-import { type PiManifest, readPiManifest } from "./pi-manifest.ts";
+import { type PiManifest, type PiManifestResourceField, readPiManifest } from "./pi-manifest.ts";
 import type { SettingsPort } from "../shared/settings-port.ts";
 import type { PackageSource } from "../shared/settings-schema.ts";
 import { BUILTIN_PATH_PREFIX, type SourceScope, type SourcePathMetadata } from "../shared/source-info.ts";
@@ -2209,7 +2209,7 @@ export class DefaultPackageManager implements PackageManager {
 		const manifest = readPiManifest(join(packageRoot, "package.json"));
 		if (manifest) {
 			for (const resourceType of RESOURCE_TYPES) {
-				const entries = manifest[resourceType as keyof PiManifest];
+				const entries = manifest[resourceType as PiManifestResourceField];
 				this.addManifestEntries(
 					entries,
 					packageRoot,
@@ -2243,7 +2243,7 @@ export class DefaultPackageManager implements PackageManager {
 		metadata: PathMetadata,
 	): void {
 		const manifest = readPiManifest(join(packageRoot, "package.json"));
-		const entries = manifest?.[resourceType as keyof PiManifest];
+		const entries = manifest?.[resourceType as PiManifestResourceField];
 		if (entries) {
 			this.addManifestEntries(entries, packageRoot, resourceType, target, metadata);
 			return;
@@ -2312,7 +2312,7 @@ export class DefaultPackageManager implements PackageManager {
 		resourceType: ResourceType,
 	): { allFiles: string[]; enabledByManifest: Set<string> } {
 		const manifest = readPiManifest(join(packageRoot, "package.json"));
-		const entries = manifest?.[resourceType as keyof PiManifest];
+		const entries = manifest?.[resourceType as PiManifestResourceField];
 		if (entries && entries.length > 0) {
 			const allFiles = this.collectFilesFromManifestEntries(entries, packageRoot, resourceType);
 			const manifestPatterns = entries.filter(isOverridePattern);

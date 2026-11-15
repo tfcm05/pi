@@ -290,11 +290,11 @@ export interface MiddleTruncationResult {
  * `…N chars truncated…` marker, like Codex does for tool output. Cuts only at character boundaries.
  */
 export function truncateMiddle(content: string, maxBytes: number): MiddleTruncationResult {
-	const buf = Buffer.from(content, "utf-8");
-	const totalLines = splitLinesForCounting(content).length;
-	if (buf.length <= maxBytes) {
-		return { content, truncated: false, removedChars: 0, totalBytes: buf.length, totalLines };
+	const totalBytes = Buffer.byteLength(content, "utf-8");
+	if (totalBytes <= maxBytes) {
+		return { content, truncated: false, removedChars: 0, totalBytes, totalLines: countContentLines(content) };
 	}
+	const buf = Buffer.from(content, "utf-8");
 	// Continuation bytes (10xxxxxx) are not character starts.
 	const isBoundary = (index: number) => index >= buf.length || (buf[index] & 0xc0) !== 0x80;
 	let headEnd = Math.floor(maxBytes / 2);
@@ -303,12 +303,36 @@ export function truncateMiddle(content: string, maxBytes: number): MiddleTruncat
 	while (tailStart < buf.length && !isBoundary(tailStart)) tailStart++;
 	const head = buf.subarray(0, headEnd).toString("utf-8");
 	const tail = buf.subarray(tailStart).toString("utf-8");
-	const removedChars = Array.from(buf.subarray(headEnd, tailStart).toString("utf-8")).length;
+	// A non-continuation byte starts one code point, the same count as Array.from without its strings.
+	let removedChars = 0;
+	const dropped = buf.subarray(headEnd, tailStart);
+	for (let index = 0; index < dropped.length; index++) {
+		if ((dropped[index] & 0xc0) !== 0x80) removedChars++;
+	}
+	let newlines = 0;
+	for (let index = 0; index < buf.length; index++) {
+		if (buf[index] === 0x0a) newlines++;
+	}
 	return {
 		content: `${head}…${removedChars} chars truncated…${tail}`,
 		truncated: true,
 		removedChars,
-		totalBytes: buf.length,
-		totalLines,
+		totalBytes,
+		totalLines: countLinesFromNewlines(buf.length, newlines, buf[buf.length - 1] === 0x0a),
 	};
+}
+
+/** Same line count as `splitLinesForCounting`, without allocating each line. */
+function countContentLines(content: string): number {
+	if (content.length === 0) return 0;
+	let newlines = 0;
+	for (let index = 0; index < content.length; index++) {
+		if (content.charCodeAt(index) === 10) newlines++;
+	}
+	return countLinesFromNewlines(content.length, newlines, content.charCodeAt(content.length - 1) === 10);
+}
+
+function countLinesFromNewlines(length: number, newlines: number, endsWithNewline: boolean): number {
+	if (length === 0) return 0;
+	return endsWithNewline ? newlines : newlines + 1;
 }
