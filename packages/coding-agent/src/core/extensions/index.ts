@@ -218,5 +218,5 @@ export {
 	isReadToolResult,
 	isToolCallEventType,
 	isWriteToolResult,
-} from "./types.ts";
+} from "./extension-values.ts";
 export { wrapRegisteredTool, wrapRegisteredTools } from "./wrapper.ts";

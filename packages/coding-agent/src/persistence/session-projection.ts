@@ -758,9 +758,9 @@ export function writeSessionIndex(jsonlPath: string, records: SessionIndexEntry[
 		entries: records,
 	};
 	// temp + rename so a crash cannot leave a truncated idx that still passes a partial parse.
-	// each append rewrites this whole file. The idx is metadata-only (tens of KB even for large
-	// transcripts) and the size+mtime seal must update atomically with `entries`; an append-only /
-	// NDJSON layout would still need a header rewrite plus a format version bump for little gain.
+	// Sealing rewrites this whole file, not each append. The idx is metadata-only (tens of KB even
+	// for large transcripts) and the size+mtime seal must update atomically with `entries`; an
+	// append-only / NDJSON layout would still need a header rewrite plus a format version bump.
 	const idxPath = sessionIndexPath(resolved);
 	const tmpPath = `${idxPath}.${process.pid}.tmp`;
 	try {

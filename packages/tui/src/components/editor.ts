@@ -377,7 +377,15 @@ export class Editor implements Component, Focusable, EditorComponent {
 	private snappedFromCursorCol: number | null = null;
 
 	// Undo support
-	private undoStack = new UndoStack<EditorSnapshot>();
+	private undoStack = new UndoStack<EditorSnapshot>((snapshot) => ({
+		state: {
+			lines: snapshot.state.lines.slice(),
+			cursorLine: snapshot.state.cursorLine,
+			cursorCol: snapshot.state.cursorCol,
+		},
+		pastes: new Map(snapshot.pastes),
+		pasteCounter: snapshot.pasteCounter,
+	}));
 
 	public onSubmit?: (text: string) => void;
 	public onChange?: (text: string) => void;

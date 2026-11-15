@@ -223,7 +223,11 @@ export class SessionManager {
 	private cwd: string;
 	private persist: boolean;
 	private flushed: boolean = false;
+	/** JSONL has appends that are not in the sidecar seal yet. */
+	private sessionIndexDirty = false;
 	private fileEntries: FileEntry[] = [];
+	/** Latest session_info display name. Empty means the title is cleared. */
+	private sessionName: string | undefined;
 	private byId: Map<string, SessionEntry> = new Map();
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
@@ -414,6 +418,8 @@ export class SessionManager {
 	}
 
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+		this.flushSessionIndex();
+		this.sessionIndexDirty = false;
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
 			let entries: FileEntry[];
@@ -451,6 +457,8 @@ export class SessionManager {
 	}
 
 	newSession(options?: NewSessionOptions): string | undefined {
+		this.flushSessionIndex();
+		this.sessionIndexDirty = false;
 		if (options?.id !== undefined) {
 			assertValidSessionId(options.id);
 		}
@@ -465,6 +473,7 @@ export class SessionManager {
 			parentSession: options?.parentSession,
 		};
 		this.fileEntries = [header];
+		this.sessionName = undefined;
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
@@ -501,6 +510,7 @@ export class SessionManager {
 				this.coldIds.clear();
 				this._rewriteFile();
 				this._buildIndex();
+				this.recomputeSessionName();
 				return;
 			}
 		} else {
@@ -509,6 +519,7 @@ export class SessionManager {
 			this.entryLocations = null;
 			this.coldIds.clear();
 			this._buildIndex();
+			this.recomputeSessionName();
 			return;
 		}
 
@@ -524,6 +535,7 @@ export class SessionManager {
 			this.entryLocations = null;
 			this.coldIds.clear();
 		}
+		this.recomputeSessionName();
 	}
 
 	private _buildIndex(): void {
@@ -572,15 +584,24 @@ export class SessionManager {
 
 	/** Best-effort sidecar index next to the JSONL (JSONL remains authoritative). */
 	private _persistSessionIndex(): void {
-		if (!this.persist || !this.sessionFile || !this.entryLocations) return;
-		if (!existsSync(this.sessionFile)) return;
+		if (!this.persist || !this.sessionFile || !this.entryLocations) {
+			this.sessionIndexDirty = false;
+			return;
+		}
+		if (!existsSync(this.sessionFile)) {
+			this.sessionIndexDirty = false;
+			return;
+		}
 		const records: SessionIndexEntry[] = [];
 		for (const entry of this.fileEntries) {
 			const loc = this.entryLocations.get(entry.id);
 			if (!loc) {
 				try {
 					const indexed = loadIndexedEntriesFromFile(this.sessionFile);
-					if (indexed.length === 0) return;
+					if (indexed.length === 0) {
+						this.sessionIndexDirty = false;
+						return;
+					}
 					writeSessionIndex(
 						this.sessionFile,
 						indexed.map((row) => indexEntryFromFileEntry(row.entry, row.offset, row.length)),
@@ -590,6 +611,7 @@ export class SessionManager {
 						locations.set(row.entry.id, { offset: row.offset, length: row.length });
 					}
 					this.entryLocations = locations;
+					this.sessionIndexDirty = false;
 				} catch {
 					// ignore
 				}
@@ -599,9 +621,16 @@ export class SessionManager {
 		}
 		try {
 			writeSessionIndex(this.sessionFile, records);
+			this.sessionIndexDirty = false;
 		} catch {
 			// ignore
 		}
+	}
+
+	/** Seal the sidecar if appends have moved the JSONL since the last seal. Safe when nothing is pending. */
+	flushSessionIndex(): void {
+		if (!this.sessionIndexDirty) return;
+		this._persistSessionIndex();
 	}
 
 	isPersisted(): boolean {
@@ -669,13 +698,17 @@ export class SessionManager {
 			appendFileSync(this.sessionFile, `${json}\n`);
 			if (this.entryLocations) {
 				this.entryLocations.set(entry.id, { offset, length });
-				this._persistSessionIndex();
+				// Next open discards a stale size/mtime seal and scans the JSONL.
+				this.sessionIndexDirty = true;
 			}
 		}
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
 		this.fileEntries.push(entry);
+		if (entry.type === "session_info") {
+			this.sessionName = entry.name?.trim() || undefined;
+		}
 		this.byId.set(entry.id, entry);
 		const previousLeafId = this.leafId;
 		this.leafId = entry.id;
@@ -805,16 +838,19 @@ export class SessionManager {
 
 	/** Get the current session name from the latest session_info entry, if any. */
 	getSessionName(): string | undefined {
-		// Walk entries in reverse to find the latest session_info entry.
-		// Empty names explicitly clear the session title. Reads fileEntries directly: the footer
-		// calls this on every frame, and getEntries() copies the whole session.
+		return this.sessionName;
+	}
+
+	/** Latest session_info in file order. An empty name clears the title. */
+	private recomputeSessionName(): void {
 		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
 			const entry = this.fileEntries[i];
 			if (entry.type === "session_info") {
-				return entry.name?.trim() || undefined;
+				this.sessionName = entry.name?.trim() || undefined;
+				return;
 			}
 		}
-		return undefined;
+		this.sessionName = undefined;
 	}
 
 	/**
@@ -948,6 +984,7 @@ export class SessionManager {
 		this.byId.set(id, full);
 		this.coldIds.delete(id);
 		this.entryLocations!.set(id, location);
+		if (full.type === "session_info") this.recomputeSessionName();
 	}
 
 	/**
@@ -1412,6 +1449,8 @@ export class SessionManager {
 		}
 
 		if (this.persist) {
+			this.flushSessionIndex();
+			this.sessionIndexDirty = false;
 			// Build label entries
 			const lastEntryId = pathWithoutLabels[pathWithoutLabels.length - 1]?.id || null;
 			let parentId = lastEntryId;
@@ -1431,6 +1470,7 @@ export class SessionManager {
 			}
 
 			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+			this.recomputeSessionName();
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
 			this.entryLocations = null;
@@ -1465,6 +1505,7 @@ export class SessionManager {
 			parentId = labelEntry.id;
 		}
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+		this.recomputeSessionName();
 		this.sessionId = newSessionId;
 		this.entryLocations = null;
 		this.coldIds.clear();

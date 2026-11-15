@@ -486,7 +486,7 @@ function collectAncestorAgentsSkillDirs(startDir: string): string[] {
 	return skillDirs;
 }
 
-function collectAutoPromptEntries(dir: string): string[] {
+function collectFlatResourceEntries(dir: string, includeFile: (name: string) => boolean): string[] {
 	const entries: string[] = [];
 	if (!existsSync(dir)) return entries;
 
@@ -512,52 +512,30 @@ function collectAutoPromptEntries(dir: string): string[] {
 			const relPath = toPosixPath(relative(dir, fullPath));
 			if (ig.ignores(relPath)) continue;
 
-			if (isFile && entry.name.endsWith(".md")) {
+			if (isFile && includeFile(entry.name)) {
 				entries.push(fullPath);
 			}
 		}
-	} catch {
-		// Ignore errors
+	} catch (err) {
+		if (isEnoent(err)) {
+			return entries;
+		}
+		return entries;
 	}
 
 	return entries;
 }
 
+function isEnoent(err: unknown): boolean {
+	return typeof err === "object" && err !== null && "code" in err && (err as { code?: string }).code === "ENOENT";
+}
+
+function collectAutoPromptEntries(dir: string): string[] {
+	return collectFlatResourceEntries(dir, (name) => name.endsWith(".md"));
+}
+
 function collectAutoThemeEntries(dir: string): string[] {
-	const entries: string[] = [];
-	if (!existsSync(dir)) return entries;
-
-	const ig = ignore();
-	addIgnoreRules(ig, dir, dir);
-
-	try {
-		const dirEntries = readdirSync(dir, { withFileTypes: true });
-		for (const entry of dirEntries) {
-			if (entry.name.startsWith(".")) continue;
-			if (entry.name === "node_modules") continue;
-
-			const fullPath = join(dir, entry.name);
-			let isFile = entry.isFile();
-			if (entry.isSymbolicLink()) {
-				try {
-					isFile = statSync(fullPath).isFile();
-				} catch {
-					continue;
-				}
-			}
-
-			const relPath = toPosixPath(relative(dir, fullPath));
-			if (ig.ignores(relPath)) continue;
-
-			if (isFile && entry.name.endsWith(".json")) {
-				entries.push(fullPath);
-			}
-		}
-	} catch {
-		// Ignore errors
-	}
-
-	return entries;
+	return collectFlatResourceEntries(dir, (name) => name.endsWith(".json"));
 }
 
 function resolveExtensionEntries(dir: string): string[] | null {
