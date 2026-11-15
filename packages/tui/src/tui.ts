@@ -3,6 +3,7 @@
  */
 
 import { performance } from "node:perf_hooks";
+import { appendFileSync } from "node:fs";
 import { componentParent, linkComponentParent } from "./render/component-tree.ts";
 import { isKeyRelease, matchesKey } from "./input/keys.ts";
 import {
@@ -173,6 +174,22 @@ type PendingTerminalColorQuery = {
 	timer: NodeJS.Timeout | undefined;
 };
 
+/**
+ * `PI_TUI_PERF=1` writes frame timings to stderr. Any other value is a file path, because a
+ * fullscreen TUI owns the screen: its stderr scrolls away before anyone can copy it.
+ */
+function logPerf(target: string, line: string): void {
+	const text = `[pi-tui] ${line}\n`;
+	if (target === "1") {
+		process.stderr.write(text);
+		return;
+	}
+	try {
+		appendFileSync(target, text);
+	} catch {
+		// Diagnostics must never break the render loop.
+	}
+}
 const TERMINAL_PALETTE_SIZE = 16;
 /** OSC 10 and 11 plus OSC 4 for every palette color. */
 const TERMINAL_COLOR_REPLY_COUNT = 2 + TERMINAL_PALETTE_SIZE;
@@ -1048,6 +1065,18 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 	}
 
+	/**
+	 * A dimension change makes the terminal reflow its own buffer, so no cached line
+	 * describes what is on screen any more and a differential patch would draw against
+	 * a screen that no longer exists. Drop every cache and repaint the full frame.
+	 */
+	protected handleResize(): void {
+		const perfTarget = process.env.PI_TUI_PERF;
+		if (perfTarget) logPerf(perfTarget, `resize -> ${this.terminal.columns}x${this.terminal.rows}`);
+		this.invalidate();
+		this.requestFullRender();
+	}
+
 	start(): void {
 		this.stopped = false;
 		bindRenderContext(this, this.renderContext);
@@ -1056,7 +1085,7 @@ export abstract class TuiBase extends Container implements TUI {
 		this.beforeTerminalStart();
 		this.terminal.start(
 			(data) => this.handleTerminalInput(data),
-			() => this.requestRender(),
+			() => this.handleResize(),
 		);
 		this.afterTerminalStart();
 		this.terminal.hideCursor();
@@ -1147,9 +1176,11 @@ export abstract class TuiBase extends Container implements TUI {
 		this.doRender();
 		const elapsedMs = performance.now() - started;
 		this.noteFrameCost(elapsedMs);
-		if (process.env.PI_TUI_PERF === "1") {
-			process.stderr.write(
-				`[pi-tui] ${this.mode} frame ms=${elapsedMs.toFixed(2)} hits=${this.renderContext.hits} misses=${this.renderContext.misses} fullRedraw=${this.fullRedrawCount - redrawsBefore} interval=${this.renderIntervalMs}\n`,
+		const perfTarget = process.env.PI_TUI_PERF;
+		if (perfTarget) {
+			logPerf(
+				perfTarget,
+				`${this.mode} ${this.terminal.columns}x${this.terminal.rows} frame ms=${elapsedMs.toFixed(2)} hits=${this.renderContext.hits} misses=${this.renderContext.misses} fullRedraw=${this.fullRedrawCount - redrawsBefore} interval=${this.renderIntervalMs}`,
 			);
 		}
 	}

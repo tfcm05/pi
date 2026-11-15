@@ -43,12 +43,49 @@ export function isAppleTerminalSession(): boolean {
 	return process.platform === "darwin" && process.env.TERM_PROGRAM === "Apple_Terminal";
 }
 
+type TtyWindowSizeHandle = {
+	getWindowSize: (out: [number, number]) => number;
+};
+
+function ttyWindowSizeHandle(stream: NodeJS.WriteStream): TtyWindowSizeHandle | undefined {
+	const handle = (stream as NodeJS.WriteStream & { _handle?: Partial<TtyWindowSizeHandle> })._handle;
+	if (!handle || typeof handle.getWindowSize !== "function") return undefined;
+	return handle as TtyWindowSizeHandle;
+}
+
 /**
- * Refresh terminal dimensions on POSIX platforms by sending SIGWINCH to this process.
+ * Query the kernel window size and store it on a TTY WriteStream.
+ * Node only updates the stdout/stderr streams created at process start on SIGWINCH;
+ * a stream adopted afterwards (daemon worker stdio) keeps the size it had at construction
+ * until this runs.
+ */
+export function refreshTerminalStreamSize(stream: NodeJS.WriteStream | undefined): void {
+	if (!stream || stream.isTTY !== true) return;
+	const handle = ttyWindowSizeHandle(stream);
+	if (!handle) return;
+	const winSize: [number, number] = [0, 0];
+	if (handle.getWindowSize(winSize) !== 0) return;
+	const [columns, rows] = winSize;
+	if (stream.columns === columns && stream.rows === rows) return;
+	stream.columns = columns;
+	stream.rows = rows;
+	stream.emit("resize");
+}
+
+/** Refresh process.stdout and process.stderr TTY sizes from the kernel. */
+function refreshProcessTerminalSize(): void {
+	refreshTerminalStreamSize(process.stdout);
+	refreshTerminalStreamSize(process.stderr);
+}
+
+/**
+ * Refresh terminal dimensions on POSIX platforms by querying the current TTY
+ * streams and sending SIGWINCH to this process.
  * Best-effort: some environments (restricted seccomp or LSM policies) return EACCES
- * for `kill(2)`; in that case the dimensions refresh is skipped rather than crashing.
+ * for `kill(2)`; in that case the signal is skipped rather than crashing.
  */
 export function refreshTerminalDimensions(): void {
+	refreshProcessTerminalSize();
 	if (process.pid <= 0) return;
 	try {
 		process.kill(process.pid, "SIGWINCH");
@@ -183,7 +220,10 @@ export class ProcessTerminal implements Terminal {
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
 		this.inputHandler = onInput;
-		this.resizeHandler = onResize;
+		this.resizeHandler = () => {
+			refreshProcessTerminalSize();
+			onResize();
+		};
 
 		// Save previous state and enable raw mode
 		this.wasRaw = process.stdin.isRaw || false;
@@ -196,8 +236,11 @@ export class ProcessTerminal implements Terminal {
 		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
 		process.stdout.write("\x1b[?2004h");
 
-		// Set up resize handler immediately
-		process.stdout.on("resize", this.resizeHandler);
+		// Set up resize handler immediately. POSIX signals only reach the process stdout node
+		// wired at bootstrap, so a stream adopted after the fact (daemon worker) never emits
+		// "resize"; listen to the signal itself there and keep the stream event for Windows.
+		if (process.platform === "win32") process.stdout.on("resize", this.resizeHandler);
+		else process.on("SIGWINCH", this.resizeHandler);
 
 		// Refresh terminal dimensions - they may be stale after suspend/resume
 		// (SIGWINCH is lost while process is stopped). Unix only, best-effort.
@@ -466,7 +509,8 @@ export class ProcessTerminal implements Terminal {
 		}
 		this.inputHandler = undefined;
 		if (this.resizeHandler) {
-			process.stdout.removeListener("resize", this.resizeHandler);
+			if (process.platform === "win32") process.stdout.removeListener("resize", this.resizeHandler);
+			else process.off("SIGWINCH", this.resizeHandler);
 			this.resizeHandler = undefined;
 		}
 

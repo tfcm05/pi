@@ -1,0 +1,475 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { ScrollView } from "../src/components/layout/scroll-view.ts";
+import { VStack } from "../src/components/layout/v-stack.ts";
+import { Text } from "../src/components/text/text.ts";
+import { ProcessTerminal, refreshTerminalStreamSize, type Terminal } from "../src/terminal/terminal.ts";
+import { visibleWidth } from "../src/text/width.ts";
+import { TuiAltScreen } from "../src/tui-alt-screen.ts";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const fixture = join(here, "fixtures", "adopted-tty-resize.ts");
+const python = process.env.PYTHON ?? "python3";
+
+test("refreshTerminalStreamSize ignores a non-TTY stream", () => {
+	const stream = { isTTY: false, columns: 80, rows: 40 } as NodeJS.WriteStream;
+	refreshTerminalStreamSize(stream);
+	assert.equal(stream.columns, 80);
+	assert.equal(stream.rows, 40);
+});
+
+test("refreshTerminalStreamSize writes the kernel size onto a TTY stream", () => {
+	let emitted = 0;
+	const stream = {
+		isTTY: true,
+		columns: 80,
+		rows: 40,
+		emit(event: string) {
+			if (event === "resize") emitted += 1;
+			return false;
+		},
+		_handle: {
+			getWindowSize(out: [number, number]) {
+				out[0] = 60;
+				out[1] = 20;
+				return 0;
+			},
+		},
+	};
+	refreshTerminalStreamSize(stream as unknown as NodeJS.WriteStream);
+	assert.equal(stream.columns, 60);
+	assert.equal(stream.rows, 20);
+	assert.equal(emitted, 1);
+});
+
+test("refreshTerminalStreamSize leaves the size unchanged when the query fails", () => {
+	let emitted = 0;
+	const stream = {
+		isTTY: true,
+		columns: 80,
+		rows: 40,
+		emit(event: string) {
+			if (event === "resize") emitted += 1;
+			return false;
+		},
+		_handle: {
+			getWindowSize() {
+				return -1;
+			},
+		},
+	};
+	refreshTerminalStreamSize(stream as unknown as NodeJS.WriteStream);
+	assert.equal(stream.columns, 80);
+	assert.equal(stream.rows, 40);
+	assert.equal(emitted, 0);
+});
+
+test("ProcessTerminal reports the refreshed size after each SIGWINCH on an adopted stdout", async () => {
+	if (process.platform === "win32") return;
+	let ioctlColumns = 80;
+	let ioctlRows = 40;
+	let resizeCount = 0;
+	let lastResize = { columns: 0, rows: 0 };
+
+	const stdout = {
+		isTTY: true,
+		columns: 80,
+		rows: 40,
+		write() {
+			return true;
+		},
+		on() {
+			return stdout;
+		},
+		removeListener() {
+			return stdout;
+		},
+		emit() {
+			return false;
+		},
+		_handle: {
+			getWindowSize(out: [number, number]) {
+				out[0] = ioctlColumns;
+				out[1] = ioctlRows;
+				return 0;
+			},
+		},
+	};
+	const stdin = {
+		isRaw: false,
+		isTTY: true,
+		setRawMode() {
+			return stdin;
+		},
+		setEncoding() {
+			return stdin;
+		},
+		resume() {
+			return stdin;
+		},
+		pause() {
+			return stdin;
+		},
+		on() {
+			return stdin;
+		},
+		removeListener() {
+			return stdin;
+		},
+	};
+
+	const stdoutDescriptor =
+		Object.getOwnPropertyDescriptor(process, "stdout") ??
+		Object.getOwnPropertyDescriptor(Object.getPrototypeOf(process), "stdout");
+	const stdinDescriptor =
+		Object.getOwnPropertyDescriptor(process, "stdin") ??
+		Object.getOwnPropertyDescriptor(Object.getPrototypeOf(process), "stdin");
+	Object.defineProperty(process, "stdout", { value: stdout, writable: true, enumerable: true, configurable: true });
+	Object.defineProperty(process, "stdin", { value: stdin, writable: true, enumerable: true, configurable: true });
+
+	const terminal = new ProcessTerminal();
+	try {
+		terminal.start(
+			() => {},
+			() => {
+				resizeCount += 1;
+				lastResize = { columns: terminal.columns, rows: terminal.rows };
+			},
+		);
+		assert.equal(terminal.columns, 80);
+		assert.equal(terminal.rows, 40);
+
+		ioctlColumns = 60;
+		ioctlRows = 20;
+		process.emit("SIGWINCH");
+		assert.equal(stdout.columns, 60);
+		assert.equal(stdout.rows, 20);
+		assert.equal(terminal.columns, 60);
+		assert.equal(terminal.rows, 20);
+		assert.equal(lastResize.columns, 60);
+		assert.equal(lastResize.rows, 20);
+		assert.ok(resizeCount >= 1);
+
+		ioctlColumns = 120;
+		ioctlRows = 50;
+		process.emit("SIGWINCH");
+		assert.equal(terminal.columns, 120);
+		assert.equal(terminal.rows, 50);
+		assert.deepEqual(lastResize, { columns: 120, rows: 50 });
+	} finally {
+		terminal.stop();
+		if (stdoutDescriptor) Object.defineProperty(process, "stdout", stdoutDescriptor);
+		if (stdinDescriptor) Object.defineProperty(process, "stdin", stdinDescriptor);
+	}
+});
+
+test("a shrink or grow of an adopted TTY updates ProcessTerminal after the daemon-style SIGWINCH", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("POSIX TTY ioctl");
+		return;
+	}
+	if (!existsSync(fixture)) throw new Error(`missing fixture ${fixture}`);
+
+	const script = `
+import fcntl, json, os, pty, struct, subprocess, sys, termios, time
+
+fixture = sys.argv[1]
+mode = sys.argv[2]
+initial_cols, initial_rows, wanted_cols, wanted_rows = (int(value) for value in sys.argv[4:8])
+
+def set_size(fd, rows, cols):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+def read_event(proc, tag, timeout=5.0):
+    deadline = time.time() + timeout
+    buf = b""
+    while time.time() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            stderr = proc.stderr.read().decode() if proc.stderr else ""
+            raise SystemExit(f"child closed before {tag}\\nstderr={stderr}")
+        event = json.loads(line.decode())
+        if event.get("tag") == tag:
+            return event
+    raise SystemExit(f"timed out waiting for {tag}")
+
+master, slave = pty.openpty()
+set_size(master, initial_rows, initial_cols)
+proc = subprocess.Popen(
+    [sys.argv[3], "--experimental-strip-types", fixture, mode],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    pass_fds=(slave,),
+    env={**os.environ, "SLAVE_FD": str(slave)},
+)
+try:
+    ready = read_event(proc, "ready")
+    if ready.get("columns") != initial_cols or ready.get("rows") != initial_rows:
+        raise SystemExit(f"initial size {ready}")
+    if mode == "refresh":
+        set_size(master, wanted_rows, wanted_cols)
+        time.sleep(0.05)
+        proc.stdin.write(b"refresh\\n")
+        proc.stdin.flush()
+        event = read_event(proc, "after-refresh")
+        if event.get("beforeColumns") != initial_cols or event.get("beforeRows") != initial_rows:
+            raise SystemExit(f"size was not stale before refresh: {event}")
+        if event.get("columns") != wanted_cols or event.get("rows") != wanted_rows:
+            raise SystemExit(f"refresh did not apply kernel size: {event}")
+    else:
+        # start() may emit a resize at the original size; wait it out before resizing.
+        time.sleep(0.15)
+        set_size(master, wanted_rows, wanted_cols)
+        time.sleep(0.05)
+        proc.stdin.write(b"winch\\n")
+        proc.stdin.flush()
+        deadline = time.time() + 5.0
+        event = None
+        while time.time() < deadline:
+            event = read_event(proc, "resize", timeout=max(0.1, deadline - time.time()))
+            if event.get("columns") == wanted_cols and event.get("rows") == wanted_rows:
+                break
+        else:
+            raise SystemExit(f"terminal resize used stale size: {event}")
+        proc.stdin.write(b"quit\\n")
+        proc.stdin.flush()
+    code = proc.wait(timeout=5)
+    if code != 0:
+        stderr = proc.stderr.read().decode()
+        raise SystemExit(f"child exited {code}\\nstderr={stderr}")
+    print("OK")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+    os.close(master)
+    os.close(slave)
+`;
+
+	type Size = { columns: number; rows: number };
+	const run = (mode: string, from: Size, to: Size) =>
+		new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
+			const sizes = [from.columns, from.rows, to.columns, to.rows].map(String);
+			const child = spawn(python, ["-c", script, fixture, mode, process.execPath, ...sizes], {
+				cwd: here,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			let stdout = "";
+			let stderr = "";
+			child.stdout.setEncoding("utf8");
+			child.stderr.setEncoding("utf8");
+			child.stdout.on("data", (chunk) => {
+				stdout += chunk;
+			});
+			child.stderr.on("data", (chunk) => {
+				stderr += chunk;
+			});
+			child.on("error", reject);
+			child.on("close", (code) => {
+				resolve({ code: code ?? 1, stdout, stderr });
+			});
+		});
+
+	const probe = await new Promise<number>((resolve) => {
+		const child = spawn(python, ["-c", "import fcntl, os, pty, struct, subprocess, termios"], { stdio: "ignore" });
+		child.on("error", () => resolve(127));
+		child.on("close", (code) => resolve(code ?? 1));
+	});
+	if (probe !== 0) {
+		t.skip(`${python} with pty/fcntl is not available`);
+		return;
+	}
+
+	const cases = [
+		{ label: "shrink", from: { columns: 80, rows: 40 }, to: { columns: 60, rows: 20 } },
+		{ label: "grow", from: { columns: 60, rows: 16 }, to: { columns: 120, rows: 40 } },
+	];
+	for (const { label, from, to } of cases) {
+		for (const mode of ["refresh", "terminal"]) {
+			const result = await run(mode, from, to);
+			assert.equal(result.code, 0, `${label} ${mode} path failed\nstdout=${result.stdout}\nstderr=${result.stderr}`);
+			assert.match(result.stdout, /OK/);
+		}
+	}
+});
+
+/** A Terminal whose size the test changes, standing in for the adopted daemon TTY. */
+class ResizableTerminal implements Terminal {
+	columns: number;
+	rows: number;
+	readonly kittyProtocolActive = false;
+	readonly writes: string[] = [];
+	private resizeHandler?: () => void;
+
+	constructor(columns: number, rows: number) {
+		this.columns = columns;
+		this.rows = rows;
+	}
+
+	start(_onInput: (data: string) => void, onResize: () => void): void {
+		this.resizeHandler = onResize;
+	}
+	stop(): void {
+		this.resizeHandler = undefined;
+	}
+	async drainInput(): Promise<void> {}
+	write(data: string): void {
+		this.writes.push(data);
+	}
+	moveBy(): void {}
+	hideCursor(): void {}
+	showCursor(): void {}
+	clearLine(): void {}
+	clearFromCursor(): void {}
+	clearScreen(): void {}
+	setTitle(): void {}
+	setProgress(): void {}
+	setProgramStatus(): void {}
+
+	resize(columns: number, rows: number): void {
+		this.columns = columns;
+		this.rows = rows;
+		this.resizeHandler?.();
+	}
+}
+
+function footerRow(tui: TuiAltScreen): number {
+	return tui.getScreenLines().findIndex((line) => line.includes("FOOTER"));
+}
+
+for (const [label, from, to] of [
+	["shrink", { columns: 80, rows: 30 }, { columns: 60, rows: 12 }],
+	["grow", { columns: 60, rows: 12 }, { columns: 120, rows: 40 }],
+	["height-only grow", { columns: 80, rows: 12 }, { columns: 80, rows: 40 }],
+] as const) {
+	test(`fullscreen ${label} keeps the dock on the last row`, async () => {
+		const terminal = new ResizableTerminal(from.columns, from.rows);
+		const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
+		const transcript = new Text(Array.from({ length: 200 }, (_, i) => `line ${i}`).join("\n"), 0, 0);
+		tui.setLayoutRoot(
+			new VStack([
+				{
+					component: new ScrollView(transcript, { follow: "end", primary: true }),
+					basis: 0,
+					grow: 1,
+					shrink: 1,
+					minSize: 1,
+				},
+				{ component: new Text("FOOTER", 0, 0), basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+			]),
+		);
+		tui.start();
+		try {
+			tui.renderNow();
+			assert.equal(tui.getScreenLines().length, from.rows);
+			assert.equal(footerRow(tui), from.rows - 1);
+
+			// Let the resize schedule its own frame rather than forcing one.
+			terminal.resize(to.columns, to.rows);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			const screen = tui.getScreenLines();
+			assert.equal(screen.length, to.rows);
+			assert.equal(footerRow(tui), to.rows - 1);
+			// The transcript fills every row above the dock instead of leaving the old height's gap.
+			assert.ok(
+				screen.slice(0, -1).every((line) => /line \d+/.test(line)),
+				`blank rows above the dock after ${label}`,
+			);
+		} finally {
+			tui.stop();
+		}
+	});
+}
+
+const SYNC_BEGIN = "\x1b[?2026h";
+const SYNC_END = "\x1b[?2026l";
+
+function mountTranscript(terminal: ResizableTerminal, lines: string[]): TuiAltScreen {
+	const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
+	tui.setLayoutRoot(
+		new VStack([
+			{
+				component: new ScrollView(new Text(lines.join("\n"), 0, 0), { follow: "end", primary: true }),
+				basis: 0,
+				grow: 1,
+				shrink: 1,
+				minSize: 1,
+			},
+			{ component: new Text("FOOTER", 0, 0), basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+		]),
+	);
+	return tui;
+}
+
+/** Split a frame into the text written after each absolute row move. */
+function rowWrites(frame: string): Map<number, string> {
+	const rows = new Map<number, string>();
+	const body = frame.replace(SYNC_BEGIN, "").replace(SYNC_END, "");
+	for (const match of body.matchAll(/\x1b\[(\d+);1H([^]*?)(?=\x1b\[\d+;1H|\x1b\[\?25[hl]|$)/g)) {
+		rows.set(Number(match[1]), match[2]!);
+	}
+	return rows;
+}
+
+test("fullscreen resize frame overwrites rows in place without clearing the screen first", async () => {
+	const terminal = new ResizableTerminal(60, 12);
+	const tui = mountTranscript(terminal, Array.from({ length: 200 }, (_, i) => `line ${i}`));
+	tui.start();
+	try {
+		tui.renderNow();
+		terminal.writes.length = 0;
+
+		// Several signals in a row while dragging collapse into one repaint.
+		terminal.resize(70, 20);
+		terminal.resize(80, 30);
+		terminal.resize(100, 40);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+
+		const frames = terminal.writes.filter((data) => data.includes(SYNC_BEGIN));
+		assert.equal(frames.length, 1, "one repaint for a burst of resizes");
+		const frame = frames[0]!;
+		assert.ok(frame.startsWith(SYNC_BEGIN) && frame.endsWith(SYNC_END), "frame is one synchronized update");
+		assert.equal(frame.includes("\x1b[2J"), false, "no full-screen erase");
+		assert.equal(frame.includes("\x1b[3J"), false, "no scrollback erase");
+		assert.equal(frame.includes("\x1b[2K"), false, "no erase before row text");
+		const rows = rowWrites(frame);
+		for (let row = 1; row <= 40; row++) {
+			const text = rows.get(row);
+			assert.ok(text !== undefined, `row ${row} is rewritten`);
+			assert.ok(
+				visibleWidth(text) === 100 || text.endsWith("\x1b[K"),
+				`row ${row} either fills the width or erases what is left after its text`,
+			);
+		}
+		assert.match(rows.get(40)!, /FOOTER/);
+		assert.equal(tui.getScreenLines().findIndex((line) => line.includes("FOOTER")), 39);
+	} finally {
+		tui.stop();
+	}
+});
+
+test("fullscreen rows erase only the cells after their text", () => {
+	const terminal = new ResizableTerminal(20, 3);
+	const full = "x".repeat(20);
+	const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
+	tui.setLayoutRoot({ render: () => [full, "short"], invalidate() {} });
+	tui.start();
+	try {
+		terminal.writes.length = 0;
+		tui.renderNow();
+		const rows = rowWrites(terminal.writes.find((data) => data.includes(SYNC_BEGIN)) ?? "");
+		// With autowrap off an erase after a full row would remove its last cell.
+		assert.ok(rows.get(1)!.includes(full));
+		assert.equal(rows.get(1)!.endsWith("\x1b[K"), false);
+		assert.match(rows.get(2)!, /^short.*\x1b\[K$/);
+		assert.equal(visibleWidth(rows.get(3)!), 0);
+		assert.ok(rows.get(3)!.endsWith("\x1b[K"), "an empty row is erased");
+	} finally {
+		tui.stop();
+	}
+});

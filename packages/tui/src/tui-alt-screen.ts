@@ -184,6 +184,18 @@ export interface TuiAltScreenOptions {
 	copySelection?: (text: string) => Promise<boolean | string>;
 }
 
+/**
+ * Paint one row over whatever the terminal shows there, with the cursor at column 1.
+ * Text is written first and only the cells after it are erased, so the row never shows
+ * blank between the old and new content. A row that fills the full width is not followed
+ * by an erase: with autowrap off the cursor stays on the last cell and would erase it.
+ * Image rows are cleared before the placement is written.
+ */
+function overwriteRow(line: string, width: number): string {
+	if (isImageLine(line)) return `\x1b[2K${line}`;
+	return visibleWidth(line) < width ? `${line}\x1b[K` : line;
+}
+
 /** Alternate-screen TUI with a scrollable, application-owned viewport. */
 export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	readonly mode = "fullscreen" as const;
@@ -198,6 +210,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private readonly implicitScrollView: ScrollView;
 	private readonly flashes: AltScreenFlashContainer;
 	private altScreenActive = false;
+	private forceFullRedraw = false;
 	private imageProtocol: ImageProtocol = null;
 	private readonly uploadedKittyImages = new Map<number, CachedKittyImage>();
 	private selectionAnchor?: SelectionPoint;
@@ -1637,6 +1650,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return result;
 	}
 
+	protected override handleResize(): void {
+		// A reflowed screen cannot be patched: whatever the previous frame painted is
+		// gone, so the next frame rewrites every row even when the reported size
+		// matches the one we last drew at.
+		this.forceFullRedraw = true;
+		super.handleResize();
+	}
 	protected override doRender(): void {
 		if (this.stopped || !this.altScreenActive) return;
 		const width = Math.max(1, this.terminal.columns);
@@ -1662,8 +1682,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			return sliceByColumn(line, 0, width, true);
 		});
 
+		const forcedFullRedraw = this.forceFullRedraw;
+		this.forceFullRedraw = false;
 		const fullRedraw =
-			this.previousScreen.length === 0 || this.previousScreenWidth !== width || this.previousScreenHeight !== height;
+			forcedFullRedraw ||
+			this.previousScreen.length === 0 ||
+			this.previousScreenWidth !== width ||
+			this.previousScreenHeight !== height;
 		const changedRows = screen.map((line, row) => line !== this.previousScreen[row]);
 		const imageAnchorsNeedRedraw = screen.some(
 			(line, row) => changedRows[row] && (isImageLine(line) || isImageLine(this.previousScreen[row] ?? "")),
@@ -1697,7 +1722,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.imageProtocol === "kitty" && hadUploadedKittyImages
 					? deleteAllKittyPlacements()
 					: this.deleteKittyImages();
-			buffer += `${clearImages}\x1b[2J`;
+			buffer += clearImages;
 		} else if (imagesNeedRedraw && this.imageProtocol === "kitty") {
 			buffer += deleteAllKittyPlacements();
 		}
@@ -1726,7 +1751,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		} else {
 			for (let row = 0; row < height; row++) {
 				if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row]) continue;
-				buffer += `\x1b[${row + 1};1H\x1b[2K${preparedKittyScreen.lines[row] ?? ""}`;
+				buffer += `\x1b[${row + 1};1H${overwriteRow(preparedKittyScreen.lines[row] ?? "", width)}`;
 			}
 		}
 
