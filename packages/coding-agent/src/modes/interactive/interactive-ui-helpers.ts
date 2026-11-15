@@ -193,6 +193,7 @@ import type {
 	ThemeColor,
 } from "./interactive-deps.ts";
 
+
 import {
 	ANTHROPIC_SUBSCRIPTION_AUTH_WARNING,
 	AUTH_TYPE_ORDER,
@@ -231,32 +232,60 @@ import type { InteractiveHost } from "./interactive-host.ts";
 // UI helpers
 // =========================================================================
 
-export function clearEditor(this: InteractiveHost): void {
-	this.editor.setText("");
-	this.ui.requestRender();
+export function clearEditor(host: InteractiveHost): void {
+	host.editor.setText("");
+	host.ui.requestRender();
 }
 
-export function showError(this: InteractiveHost, errorMessage: string): void {
-	this.chatContainer.addChild(new Spacer(1));
-	this.chatContainer.addChild(new ThemedText(() => theme.fg("error", `Error: ${errorMessage}`), this.outputPad, 0));
-	this.ui.requestRender();
+/**
+ * Show a status message in the chat.
+ *
+ * If multiple status messages are emitted back-to-back (without anything else being added to the chat),
+ * we update the previous status line instead of appending new ones to avoid log spam.
+ */
+export function showStatus(host: InteractiveHost, message: string): void {
+	const children = host.chatContainer.children;
+	const last = children.length > 0 ? children[children.length - 1] : undefined;
+	const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
+
+	if (last && secondLast && last === host.lastStatusText && secondLast === host.lastStatusSpacer) {
+		host.lastStatusMessage = message;
+		host.lastStatusText.invalidate();
+		host.ui.requestRender();
+		return;
+	}
+
+	const spacer = new Spacer(1);
+	host.lastStatusMessage = message;
+	const text = new ThemedText(() => theme.fg("dim", host.lastStatusMessage), 1, 0);
+	host.chatContainer.addChild(spacer);
+	host.chatContainer.addChild(text);
+	host.lastStatusSpacer = spacer;
+	host.lastStatusText = text;
+	host.ui.requestRender();
 }
 
-export function showWarning(this: InteractiveHost, warningMessage: string): void {
-	this.chatContainer.addChild(new Spacer(1));
-	this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `Warning: ${warningMessage}`), 1, 0));
-	this.ui.requestRender();
+export function showError(host: InteractiveHost, errorMessage: string): void {
+	host.chatContainer.addChild(new Spacer(1));
+	host.chatContainer.addChild(new ThemedText(() => theme.fg("error", `Error: ${errorMessage}`), host.outputPad, 0));
+	host.ui.requestRender();
 }
 
-export function showPackageUpdateNotification(this: InteractiveHost, packages: string[]): void {
+export function showWarning(host: InteractiveHost, warningMessage: string): void {
+	host.chatContainer.addChild(new Spacer(1));
+	host.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `Warning: ${warningMessage}`), 1, 0));
+	host.ui.requestRender();
+}
+
+export function showPackageUpdateNotification(host: InteractiveHost, packages: string[]): void {
 	const updateInstruction = () =>
 		theme.fg("muted", "Package updates are available. Run ") +
 		theme.fg("accent", `${APP_NAME} update --extensions`);
 	const packageLines = packages.map((pkg) => `- ${pkg}`).join("\n");
 
-	this.chatContainer.addChild(new Spacer(1));
-	this.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
-	this.chatContainer.addChild(
+	host.chatContainer.addChild(new Spacer(1));
+	host.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
+	host.chatContainer.addChild(
 		new ThemedText(
 			() =>
 				`${theme.bold(theme.fg("warning", "Package Updates Available"))}\n${updateInstruction()}\n${theme.fg("muted", "Packages:")}\n${packageLines}`,
@@ -264,23 +293,23 @@ export function showPackageUpdateNotification(this: InteractiveHost, packages: s
 			0,
 		),
 	);
-	this.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
-	this.ui.requestRender();
+	host.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
+	host.ui.requestRender();
 }
 
 /**
  * Get all queued messages (read-only).
  * Combines session queue and compaction queue.
  */
-export function getAllQueuedMessages(this: InteractiveHost): { steering: string[]; followUp: string[] } {
+export function getAllQueuedMessages(host: InteractiveHost): { steering: string[]; followUp: string[] } {
 	return {
 		steering: [
-			...this.session.getSteeringMessages(),
-			...this.compactionQueuedMessages.filter((msg) => msg.mode === "steer").map((msg) => msg.text),
+			...host.session.getSteeringMessages(),
+			...host.compactionQueuedMessages.filter((msg) => msg.mode === "steer").map((msg) => msg.text),
 		],
 		followUp: [
-			...this.session.getFollowUpMessages(),
-			...this.compactionQueuedMessages.filter((msg) => msg.mode === "followUp").map((msg) => msg.text),
+			...host.session.getFollowUpMessages(),
+			...host.compactionQueuedMessages.filter((msg) => msg.mode === "followUp").map((msg) => msg.text),
 		],
 	};
 }
@@ -289,93 +318,93 @@ export function getAllQueuedMessages(this: InteractiveHost): { steering: string[
  * Clear all queued messages and return their contents.
  * Clears both session queue and compaction queue.
  */
-export function clearAllQueues(this: InteractiveHost): { steering: string[]; followUp: string[] } {
-	const { steering, followUp } = this.session.clearQueue();
-	const compactionSteering = this.compactionQueuedMessages
+export function clearAllQueues(host: InteractiveHost): { steering: string[]; followUp: string[] } {
+	const { steering, followUp } = host.session.clearQueue();
+	const compactionSteering = host.compactionQueuedMessages
 		.filter((msg) => msg.mode === "steer")
 		.map((msg) => msg.text);
-	const compactionFollowUp = this.compactionQueuedMessages
+	const compactionFollowUp = host.compactionQueuedMessages
 		.filter((msg) => msg.mode === "followUp")
 		.map((msg) => msg.text);
-	this.compactionQueuedMessages = [];
+	host.compactionQueuedMessages = [];
 	return {
 		steering: [...steering, ...compactionSteering],
 		followUp: [...followUp, ...compactionFollowUp],
 	};
 }
 
-export function updatePendingMessagesDisplay(this: InteractiveHost): void {
-	this.pendingMessagesContainer.clear();
-	const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
+export function updatePendingMessagesDisplay(host: InteractiveHost): void {
+	host.pendingMessagesContainer.clear();
+	const { steering: steeringMessages, followUp: followUpMessages } = getAllQueuedMessages(host);
 	if (steeringMessages.length > 0 || followUpMessages.length > 0) {
-		this.pendingMessagesContainer.addChild(new Spacer(1));
+		host.pendingMessagesContainer.addChild(new Spacer(1));
 		for (const message of steeringMessages) {
 			const text = theme.fg("dim", `Steering: ${message}`);
-			this.pendingMessagesContainer.addChild(new Text(text, 1, 0, { overflow: "clip" }));
+			host.pendingMessagesContainer.addChild(new Text(text, 1, 0, { overflow: "clip" }));
 		}
 		for (const message of followUpMessages) {
 			const text = theme.fg("dim", `Follow-up: ${message}`);
-			this.pendingMessagesContainer.addChild(new Text(text, 1, 0, { overflow: "clip" }));
+			host.pendingMessagesContainer.addChild(new Text(text, 1, 0, { overflow: "clip" }));
 		}
-		const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
+		const dequeueHint = keyDisplayText("app.message.dequeue");
 		const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
-		this.pendingMessagesContainer.addChild(new Text(hintText, 1, 0, { overflow: "clip" }));
+		host.pendingMessagesContainer.addChild(new Text(hintText, 1, 0, { overflow: "clip" }));
 	}
 }
 
-export function restoreQueuedMessagesToEditor(this: InteractiveHost, options?: { abort?: boolean; currentText?: string }): number {
-	const { steering, followUp } = this.clearAllQueues();
+export function restoreQueuedMessagesToEditor(host: InteractiveHost, options?: { abort?: boolean; currentText?: string }): number {
+	const { steering, followUp } = clearAllQueues(host);
 	const allQueued = [...steering, ...followUp];
 	if (allQueued.length === 0) {
-		this.updatePendingMessagesDisplay();
+		updatePendingMessagesDisplay(host);
 		if (options?.abort) {
-			void this.session.abort();
+			void host.session.abort();
 		}
 		return 0;
 	}
 	const queuedText = allQueued.join("\n\n");
-	const currentText = options?.currentText ?? this.editor.getText();
+	const currentText = options?.currentText ?? host.editor.getText();
 	const combinedText = [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
-	this.editor.setText(combinedText);
-	this.updatePendingMessagesDisplay();
+	host.editor.setText(combinedText);
+	updatePendingMessagesDisplay(host);
 	if (options?.abort) {
-		void this.session.abort();
+		void host.session.abort();
 	}
 	return allQueued.length;
 }
 
-export function queueCompactionMessage(this: InteractiveHost, text: string, mode: "steer" | "followUp"): void {
-	this.compactionQueuedMessages.push({ text, mode });
-	this.editor.addToHistory?.(text);
-	this.editor.setText("");
-	this.updatePendingMessagesDisplay();
-	this.showStatus("Queued message for after compaction");
+export function queueCompactionMessage(host: InteractiveHost, text: string, mode: "steer" | "followUp"): void {
+	host.compactionQueuedMessages.push({ text, mode });
+	host.editor.addToHistory?.(text);
+	host.editor.setText("");
+	updatePendingMessagesDisplay(host);
+	showStatus(host, "Queued message for after compaction");
 }
 
-export function isExtensionCommand(this: InteractiveHost, text: string): boolean {
+export function isExtensionCommand(host: InteractiveHost, text: string): boolean {
 	if (!text.startsWith("/")) return false;
 
-	const extensionRunner = this.session.extensionRunner;
+	const extensionRunner = host.session.extensionRunner;
 
 	const spaceIndex = text.indexOf(" ");
 	const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 	return !!extensionRunner.getCommand(commandName);
 }
 
-export async function flushCompactionQueue(this: InteractiveHost, options?: { willRetry?: boolean }): Promise<void> {
-	if (this.compactionQueuedMessages.length === 0) {
+export async function flushCompactionQueue(host: InteractiveHost, options?: { willRetry?: boolean }): Promise<void> {
+	if (host.compactionQueuedMessages.length === 0) {
 		return;
 	}
 
-	const queuedMessages = [...this.compactionQueuedMessages];
-	this.compactionQueuedMessages = [];
-	this.updatePendingMessagesDisplay();
+	const queuedMessages = [...host.compactionQueuedMessages];
+	host.compactionQueuedMessages = [];
+	updatePendingMessagesDisplay(host);
 
 	const restoreQueue = (error: unknown) => {
-		this.session.clearQueue();
-		this.compactionQueuedMessages = queuedMessages;
-		this.updatePendingMessagesDisplay();
-		this.showError(
+		host.session.clearQueue();
+		host.compactionQueuedMessages = queuedMessages;
+		updatePendingMessagesDisplay(host);
+		showError(host, 
 			`Failed to send queued message${queuedMessages.length > 1 ? "s" : ""}: ${
 				error instanceof Error ? error.message : String(error)
 			}`,
@@ -386,24 +415,24 @@ export async function flushCompactionQueue(this: InteractiveHost, options?: { wi
 		if (options?.willRetry) {
 			// When retry is pending, queue messages for the retry turn
 			for (const message of queuedMessages) {
-				if (this.isExtensionCommand(message.text)) {
-					await this.session.prompt(message.text);
+				if (isExtensionCommand(host, message.text)) {
+					await host.session.prompt(message.text);
 				} else if (message.mode === "followUp") {
-					await this.session.followUp(message.text);
+					await host.session.followUp(message.text);
 				} else {
-					await this.session.steer(message.text);
+					await host.session.steer(message.text);
 				}
 			}
-			this.updatePendingMessagesDisplay();
+			updatePendingMessagesDisplay(host);
 			return;
 		}
 
 		// Find first non-extension-command message to use as prompt
-		const firstPromptIndex = queuedMessages.findIndex((message) => !this.isExtensionCommand(message.text));
+		const firstPromptIndex = queuedMessages.findIndex((message) => !isExtensionCommand(host, message.text));
 		if (firstPromptIndex === -1) {
 			// All extension commands - execute them all
 			for (const message of queuedMessages) {
-				await this.session.prompt(message.text);
+				await host.session.prompt(message.text);
 			}
 			return;
 		}
@@ -414,11 +443,11 @@ export async function flushCompactionQueue(this: InteractiveHost, options?: { wi
 		const rest = queuedMessages.slice(firstPromptIndex + 1);
 
 		for (const message of preCommands) {
-			await this.session.prompt(message.text);
+			await host.session.prompt(message.text);
 		}
 
 		// Start a prompt when idle, or queue it into a run still finishing compaction.
-		const promptPromise = this.session
+		const promptPromise = host.session
 			.prompt(firstPrompt.text, { streamingBehavior: firstPrompt.mode })
 			.catch((error) => {
 				restoreQueue(error);
@@ -426,15 +455,15 @@ export async function flushCompactionQueue(this: InteractiveHost, options?: { wi
 
 		// Queue remaining messages
 		for (const message of rest) {
-			if (this.isExtensionCommand(message.text)) {
-				await this.session.prompt(message.text);
+			if (isExtensionCommand(host, message.text)) {
+				await host.session.prompt(message.text);
 			} else if (message.mode === "followUp") {
-				await this.session.followUp(message.text);
+				await host.session.followUp(message.text);
 			} else {
-				await this.session.steer(message.text);
+				await host.session.steer(message.text);
 			}
 		}
-		this.updatePendingMessagesDisplay();
+		updatePendingMessagesDisplay(host);
 		void promptPromise;
 	} catch (error) {
 		restoreQueue(error);
@@ -442,10 +471,10 @@ export async function flushCompactionQueue(this: InteractiveHost, options?: { wi
 }
 
 /** Move pending bash components from pending area to chat */
-export function flushPendingBashComponents(this: InteractiveHost): void {
-	for (const component of this.pendingBashComponents) {
-		this.pendingMessagesContainer.removeChild(component);
-		this.chatContainer.addChild(component);
+export function flushPendingBashComponents(host: InteractiveHost): void {
+	for (const component of host.pendingBashComponents) {
+		host.pendingMessagesContainer.removeChild(component);
+		host.chatContainer.addChild(component);
 	}
-	this.pendingBashComponents = [];
+	host.pendingBashComponents = [];
 }

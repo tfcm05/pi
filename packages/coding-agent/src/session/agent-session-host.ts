@@ -4,6 +4,13 @@
  * Do not import AgentSession here as Host (cycle / loses minimal face).
  */
 
+import type {
+	AgentSessionExtensionState,
+	AgentSessionMappingState,
+	AgentSessionQueueState,
+	AgentSessionRecoveryState,
+	AgentSessionRunState,
+} from "./agent-session-state.ts";
 import type { Agent, AgentTool, ThinkingLevel } from "pi-agent-core";
 import type { AgentMessage } from "pi-agent-core";
 import type {
@@ -46,11 +53,10 @@ import type { CompactionPreparation, CompactionResult } from "./compaction/index
 
 /** Bash helper Host */
 export interface AgentSessionBashHost {
+	_queue: AgentSessionQueueState;
 	readonly settingsManager: SettingsManager;
 	readonly sessionManager: SessionManager;
 	readonly isStreaming: boolean;
-	_bashAbortControllers: Set<AbortController>;
-	_pendingBashMessages: BashExecutionMessage[];
 	_emit(event: AgentSessionEvent): void;
 	_refreshFinalizedContext(): void;
 	recordBashResult(command: string, result: BashResult, options?: { excludeFromContext?: boolean }): void;
@@ -76,6 +82,7 @@ export interface AgentSessionToolsHost {
 
 /** Extensions binding helper Host */
 export interface AgentSessionExtensionsHost {
+	_ext: AgentSessionExtensionState;
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -87,13 +94,6 @@ export interface AgentSessionExtensionsHost {
 	readonly isIdle: boolean;
 	_cwd: string;
 	_extensionRunner: ExtensionRunner;
-	_extensionUIContext?: ExtensionUIContext;
-	_extensionMode: ExtensionMode;
-	_extensionCommandContextActions?: ExtensionCommandContextActions;
-	_extensionAbortHandler?: () => void;
-	_extensionShutdownHandler?: ShutdownHandler;
-	_extensionErrorListener?: ExtensionErrorListener;
-	_extensionErrorUnsubscriber?: () => void;
 	_sessionStartEvent: SessionStartEvent;
 	_resourceLoader: ResourceLoader;
 	_modelRuntime: ModelRuntime;
@@ -103,7 +103,7 @@ export interface AgentSessionExtensionsHost {
 	_rebuildSystemPrompt(toolNames: string[]): void;
 	_refreshToolRegistry(options?: any): Promise<void> | void;
 	_refreshCurrentModelFromRegistry(): void | Promise<void>;
-	_getCallableTools(active?: boolean): AgentTool[];
+	_getCallableTools(active?: ReadonlySet<string>): AgentTool[];
 	_executeNestedToolCall: (...args: any[]) => any;
 	abort(): Promise<void>;
 	compact(...args: any[]): Promise<any>;
@@ -121,6 +121,9 @@ export interface AgentSessionExtensionsHost {
 
 /** Prompting / loadout helper Host */
 export interface AgentSessionPromptingHost {
+	_queue: AgentSessionQueueState;
+	_recovery: AgentSessionRecoveryState;
+	_run: AgentSessionRunState;
 	readonly agent: Agent;
 	readonly settingsManager: SettingsManager;
 	readonly resourceLoader: ResourceLoader;
@@ -129,13 +132,6 @@ export interface AgentSessionPromptingHost {
 	readonly model: Model<any> | undefined;
 	systemPrompt: string;
 	_cwd: string;
-	_agentRunAbortRequested: boolean;
-	_isAgentRunActive: boolean;
-	_isEmittingAgentSettled: boolean;
-	_failedResponse: AssistantMessage | undefined;
-	_compactionAbortController: AbortController | undefined;
-	_deferredSettledActions: Array<() => Promise<void>>;
-	_pendingNextTurnMessages: CustomMessage[];
 	_pendingToolNames: Set<string>;
 	_hiddenDeclarations: ReadonlySet<string>;
 	_toolRegistry: Map<string, AgentTool>;
@@ -179,17 +175,13 @@ export interface AgentSessionPromptingHost {
 
 /** Boundary helper Host */
 export interface AgentSessionBoundaryHost {
+	_mapping: AgentSessionMappingState;
+	_queue: AgentSessionQueueState;
+	_run: AgentSessionRunState;
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	_cwd: string;
-	_turnIndex: number;
-	_lastActivityOutcome: AgentActivityOutcome;
-	_abortDuringBeforeSettle: boolean;
-	_isBeforeSettle: boolean;
 	_extensionRunner: ExtensionRunner;
-	_entryIdsByMessage: WeakMap<object, string>;
-	_boundaryDispatchedMessages: WeakSet<object>;
-	_pendingCustomMessages: CustomMessage[];
 	_emit(event: AgentSessionEvent): void;
 	_applyBoundaryDrafts(manager: SessionManager, drafts: SessionBoundaryDraft[]): import("../persistence/session-manager.ts").SessionEntry[];
 	_buildBoundaryContext(drafts: SessionBoundaryDraft[], boundary: string): BoundaryContextPreview;
@@ -205,16 +197,13 @@ export interface AgentSessionBoundaryHost {
 
 /** Compaction helper Host */
 export interface AgentSessionCompactionHost {
+	_recovery: AgentSessionRecoveryState;
+	_run: AgentSessionRunState;
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
 	readonly model: Model<any> | undefined;
-	_autoCompactionAbortController: AbortController | undefined;
-	_branchSummaryAbortController: AbortController | undefined;
-	_compactionAbortController: AbortController | undefined;
-	_failedResponse: AssistantMessage | undefined;
 	_omitRecoveryAttempt: any;
-	_overflowRecoveryAttempted: boolean;
 	_extensionRunner: ExtensionRunner;
 	_emit(event: AgentSessionEvent): void;
 	_emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void>;
@@ -238,6 +227,8 @@ export interface AgentSessionCompactionHost {
 
 /** Queue / post-run helper Host */
 export interface AgentSessionQueueHost {
+	_queue: AgentSessionQueueState;
+	_run: AgentSessionRunState;
 	readonly agent: {
 		hasQueuedMessages(): boolean;
 		steer(message: any): void;
@@ -246,12 +237,6 @@ export interface AgentSessionQueueHost {
 	};
 	readonly isStreaming: boolean;
 	readonly promptTemplates: ReadonlyArray<PromptTemplate>;
-	_lastAssistantMessage: AssistantMessage | undefined;
-	_agentRunAbortRequested: boolean;
-	_failedResponse: AssistantMessage | undefined;
-	_retryAttempt: number;
-	_steeringMessages: string[];
-	_followUpMessages: string[];
 	_extensionRunner: { getCommand(name: string): unknown };
 	_emit(event: AgentSessionEvent): void;
 	_emitQueueUpdate(): void;

@@ -82,5 +82,20 @@ function resolveSourcePath(replacement: string): string | undefined {
 	for (const candidate of candidates) {
 		if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
 	}
+	// A bare alias may point at a package directory; honor its own entry point
+	// (exports ".", main) the way Node resolution would.
+	if (existsSync(basePath) && statSync(basePath).isDirectory()) {
+		try {
+			const pkg = JSON.parse(readFileSync(resolve(basePath, "package.json"), "utf8")) as {
+				exports?: Record<string, string | { import?: string; default?: string }>;
+				main?: string;
+			};
+			const dot = pkg.exports?.["."];
+			const entry = typeof dot === "string" ? dot : (dot?.import ?? dot?.default) ?? pkg.main;
+			if (entry) return resolveSourcePath(resolve(basePath, entry));
+		} catch {
+			// no or malformed package.json: fall through to unresolvable
+		}
+	}
 	return undefined;
 }

@@ -9,41 +9,41 @@ import type { QueuedInputDisposition } from "./agent-session-types.ts";
 import type { AgentSessionQueueHost } from "./agent-session-host.ts";
 
 export async function session_handlePostAgentRun(session: AgentSessionQueueHost): Promise<boolean> {
-	const message = session._lastAssistantMessage;
-	session._lastAssistantMessage = undefined;
-	if (session._agentRunAbortRequested) {
+	const message = session._run.lastAssistantMessage;
+	session._run.lastAssistantMessage = undefined;
+	if (session._run.agentRunAbortRequested) {
 		session._finishCancelledRetry();
 		return false;
 	}
 	if (!message) return session.agent.hasQueuedMessages();
 
 	if (session._isRetryableError(message) && (await session._prepareRetry(message))) {
-		if (session._agentRunAbortRequested) session._finishCancelledRetry();
-		session._failedResponse = message;
-		return !session._agentRunAbortRequested;
+		if (session._run.agentRunAbortRequested) session._finishCancelledRetry();
+		session._run.failedResponse = message;
+		return !session._run.agentRunAbortRequested;
 	}
-	if (session._agentRunAbortRequested) {
+	if (session._run.agentRunAbortRequested) {
 		session._finishCancelledRetry();
 		return false;
 	}
 
-	if (message.stopReason === "error" && session._retryAttempt > 0) {
+	if (message.stopReason === "error" && session._run.retryAttempt > 0) {
 		session._emit({
 			type: "auto_retry_end",
 			success: false,
-			attempt: session._retryAttempt,
+			attempt: session._run.retryAttempt,
 			finalError: message.errorMessage,
 		});
-		session._retryAttempt = 0;
+		session._run.retryAttempt = 0;
 	}
 
 	if (await session._checkCompaction(message)) {
-		return !session._agentRunAbortRequested;
+		return !session._run.agentRunAbortRequested;
 	}
 
 	// The low-level loop drains both queues before agent_end. Messages queued by
 	// agent_end handlers require a fresh run before pre-settlement handlers fire.
-	return !session._agentRunAbortRequested && session.agent.hasQueuedMessages();
+	return !session._run.agentRunAbortRequested && session.agent.hasQueuedMessages();
 }
 
 export async function session_queueUserInput(
@@ -119,7 +119,7 @@ export async function session_queueSteer(
 	text: string,
 	images?: ImageContent[],
 ): Promise<void> {
-	session._steeringMessages.push(text);
+	session._queue.steeringMessages.push(text);
 	session._emitQueueUpdate();
 	const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 	if (images) {
@@ -140,7 +140,7 @@ export async function session_queueFollowUp(
 	text: string,
 	images?: ImageContent[],
 ): Promise<void> {
-	session._followUpMessages.push(text);
+	session._queue.followUpMessages.push(text);
 	session._emitQueueUpdate();
 	const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 	if (images) {
@@ -167,8 +167,8 @@ export function session_throwIfExtensionCommand(session: AgentSessionQueueHost, 
 export function session_emitQueueUpdate(session: AgentSessionQueueHost): void {
 	session._emit({
 		type: "queue_update",
-		steering: [...session._steeringMessages],
-		followUp: [...session._followUpMessages],
+		steering: [...session._queue.steeringMessages],
+		followUp: [...session._queue.followUpMessages],
 	});
 }
 
@@ -178,10 +178,10 @@ export function session_emitQueueUpdate(session: AgentSessionQueueHost): void {
  * @returns Object with steering and followUp arrays
  */
 export function sessionClearQueue(session: AgentSessionQueueHost): { steering: string[]; followUp: string[] } {
-	const steering = [...session._steeringMessages];
-	const followUp = [...session._followUpMessages];
-	session._steeringMessages = [];
-	session._followUpMessages = [];
+	const steering = [...session._queue.steeringMessages];
+	const followUp = [...session._queue.followUpMessages];
+	session._queue.steeringMessages = [];
+	session._queue.followUpMessages = [];
 	session.agent.clearAllQueues();
 	session._emitQueueUpdate();
 	return { steering, followUp };
@@ -189,15 +189,15 @@ export function sessionClearQueue(session: AgentSessionQueueHost): { steering: s
 
 /** Number of pending messages (includes both steering and follow-up) */
 export function sessionPendingMessageCount(session: AgentSessionQueueHost): number {
-	return session._steeringMessages.length + session._followUpMessages.length;
+	return session._queue.steeringMessages.length + session._queue.followUpMessages.length;
 }
 
 /** Get pending steering messages (read-only) */
 export function sessionGetSteeringMessages(session: AgentSessionQueueHost): readonly string[] {
-	return session._steeringMessages;
+	return session._queue.steeringMessages;
 }
 
 /** Get pending follow-up messages (read-only) */
 export function sessionGetFollowUpMessages(session: AgentSessionQueueHost): readonly string[] {
-	return session._followUpMessages;
+	return session._queue.followUpMessages;
 }

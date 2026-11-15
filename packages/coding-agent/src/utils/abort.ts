@@ -1,15 +1,4 @@
 /**
- * Optional AbortSignal wrapper around pi-ai helpers (call sites may pass undefined).
+ * Abort helpers re-exported from pi-ai (single implementation).
  */
-import {
-	operationSignal,
-	raceWithAbortSignal as raceWithRequiredAbortSignal,
-} from "pi-ai/utils/abort";
-
-export { operationSignal };
-
-/** Stop waiting on abort while observing the abandoned operation through settlement. */
-export function raceWithAbortSignal<T>(operation: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-	if (!signal) return operation;
-	return raceWithRequiredAbortSignal(operation, signal);
-}
+export { operationSignal, raceWithAbortSignal } from "pi-ai/utils/abort";

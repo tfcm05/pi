@@ -9,7 +9,7 @@ import type { SessionEntry, SessionProjection } from "../../persistence/session-
 import {
 	type CompactionPreparation,
 	type CompactionResult,
-	type CompactionSettings,
+	type ResolvedCompactionSettings,
 	compact,
 	estimateProjectedContextTokens,
 	shouldCompact,
@@ -20,7 +20,7 @@ export function exceedsCompactionThreshold(
 	model: Model<any>,
 	projection: SessionProjection,
 	branch: SessionEntry[],
-	settings: CompactionSettings,
+	settings: ResolvedCompactionSettings,
 ): boolean {
 	if (model.contextWindow <= 0) return false;
 	return shouldCompact(

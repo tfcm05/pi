@@ -114,6 +114,24 @@ export interface SessionProjection {
 	model: { provider: string; modelId: string } | null;
 }
 
+/**
+ * Live message object → the id of the persisted entry that owns it.
+ *
+ * A pure view of the projection: projected messages are the same object references the
+ * entries hold (`sessionEntryToContextMessages` returns `entry.message` as-is), and the
+ * synthesized messages (compaction summary, branch summary, custom, context-edit copies)
+ * map to their `sourceEntry.id`. Computed once per projection and memoized alongside it —
+ * it can never go stale or leak, which is what lets the old `_entryIdsByMessage`
+ * WeakMap side channel stay deleted.
+ */
+export function buildEntryIdsByMessage(projection: SessionProjection): Map<object, string> {
+	const ids = new Map<object, string>();
+	for (const entry of projection.entries) {
+		for (const message of entry.messages) ids.set(message, entry.sourceEntry.id);
+	}
+	return ids;
+}
+
 export interface SessionContext {
 	messages: AgentMessage[];
 	thinkingLevel: string;
@@ -357,7 +375,16 @@ export function buildContextEntries(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 ): SessionEntry[] {
-	const path = buildSessionPath(entries, leafId, byId);
+	return selectContextEntries(buildSessionPath(entries, leafId, byId));
+}
+
+/**
+ * Compaction-aware selection over an already-resolved leaf path.
+ *
+ * Split out from buildContextEntries() so a single path walk can serve both the
+ * context entries and the projection settings (thinkingLevel/model).
+ */
+function selectContextEntries(path: SessionEntry[]): SessionEntry[] {
 	let compaction: CompactionEntry | null = null;
 
 	for (const entry of path) {
@@ -426,7 +453,8 @@ export function buildSessionProjection(
 ): SessionProjection {
 	const path = buildSessionPath(entries, leafId, byId);
 	const { thinkingLevel, model } = getSessionContextSettings(path);
-	const contextEntries = buildContextEntries(entries, leafId, byId);
+	// Reuse the path already walked above; buildContextEntries() would walk it a second time.
+	const contextEntries = selectContextEntries(path);
 	const edits = new Map<string, ContextEditEntry>();
 	for (const entry of contextEntries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
@@ -728,6 +756,33 @@ function readSessionIndex(jsonlPath: string): SessionIndexFile | null {
 	}
 }
 
+/**
+ * A deliberately hollow message produced by the working-set index path (§四 cleanup).
+ *
+ * Cold stubs only participate in tree walk / working-set selection — never in model context,
+ * which hydrates them from JSONL first (`parseFull` / `applyWorkingSetHydrate`). Each variant
+ * carries only the fields that selection logic reads (role discriminator + footer usage),
+ * typed honestly instead of cast through `as unknown as AgentMessage`. Any code that consumes
+ * a stub message beyond `role`/`usage` must hydrate first.
+ */
+export type SessionMessageStub =
+	| { role: "assistant"; content: []; stopReason?: never; usage?: Usage }
+	| { role: "toolResult"; content: []; usage?: Usage }
+	| { role: "bashExecution"; command: ""; output: ""; exitCode: undefined; cancelled: false; truncated: false; timestamp: 0 }
+	| { role: "branchSummary"; summary: ""; fromId: null; timestamp: 0 }
+	| { role: "compactionSummary"; summary: ""; tokensBefore: 0; timestamp: 0 }
+	| { role: "system"; content: [] }
+	| { role: "user"; content: []; timestamp: 0 }
+	| { role: "custom"; content: [] };
+
+/**
+ * A stub message is an `AgentMessage` only in the structural sense needed by `SessionEntry`:
+ * it carries a `role` discriminator. This is the single, documented narrowing point —
+ * the five former `as unknown as AgentMessage` casts collapsed into one auditable helper.
+ */
+function stubMessageAsAgentMessage(stub: SessionMessageStub): AgentMessage {
+	return stub as AgentMessage;
+}
 /** Build a light stub sufficient for tree walk / working-set selection (not for model context).
  * Missing tree-authority fields fail closed (return null) — never invent role / firstKept / parentId.
  */
@@ -742,15 +797,15 @@ function stubFromIndexEntry(rec: SessionIndexEntry): SessionEntry | null {
 			// Required: role. Defaulting to "user" would shrink/skew the working set (MF1).
 			if (typeof rec.role !== "string" || rec.role.length === 0) return null;
 			const role = rec.role;
-			// Intentionally incomplete: tree walk / working-set only — cast via unknown.
+			// Intentionally incomplete: tree walk / working-set only — typed as SessionMessageStub.
 			// Shape stubs by role so bashExecution etc. are not given a fake `content`.
-			let message: AgentMessage;
+			let message: SessionMessageStub;
 			if (role === "assistant" || role === "toolResult") {
 				message = {
 					role,
 					content: [],
 					...(rec.usage ? { usage: rec.usage } : {}),
-				} as unknown as AgentMessage;
+				};
 			} else if (role === "bashExecution") {
 				message = {
 					role,
@@ -760,20 +815,25 @@ function stubFromIndexEntry(rec: SessionIndexEntry): SessionEntry | null {
 					cancelled: false,
 					truncated: false,
 					timestamp: 0,
-				} as unknown as AgentMessage;
+				};
 			} else if (role === "branchSummary") {
-				message = { role, summary: "", fromId: null, timestamp: 0 } as unknown as AgentMessage;
+				message = { role, summary: "", fromId: null, timestamp: 0 };
 			} else if (role === "compactionSummary") {
-				message = { role, summary: "", tokensBefore: 0, timestamp: 0 } as unknown as AgentMessage;
+				message = { role, summary: "", tokensBefore: 0, timestamp: 0 };
+			} else if (role === "user") {
+				message = { role, content: [], timestamp: 0 };
+			} else if (role === "system" || role === "custom") {
+				message = { role, content: [] };
 			} else {
-				message = { role, content: [] } as unknown as AgentMessage;
+				// Unknown role in the index: fail closed rather than invent a shape.
+				return null;
 			}
 			return {
 				type: "message",
 				id,
 				parentId,
 				timestamp,
-				message,
+				message: stubMessageAsAgentMessage(message),
 			};
 		}
 		case "compaction":

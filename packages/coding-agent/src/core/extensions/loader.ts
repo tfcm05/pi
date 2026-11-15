@@ -58,11 +58,11 @@ let virtualModulesPromise: Promise<Record<string, unknown>> | undefined;
 function getVirtualModules(): Promise<Record<string, unknown>> {
 	virtualModulesPromise ??= (async () => {
 		const virtual = await import("./virtual-modules.ts");
-		// Bind after virtual-modules finished evaluating — never statically
-		// import the entry from virtual-modules (it re-exports this loader).
-		// Bind the superset: extensions see root contract ∪ long tail.
-		const host = await import("../../api/extension-entry.ts");
-		virtual.bindCodingAgentModule(host);
+		// The host namespace is injected, not imported here: a root entry (cli.ts, rpc-entry.ts,
+		// src/index.ts) registers a lazy provider via setExtensionHostProvider(). Binding stays
+		// deferred until an extension actually resolves `pi-coding-agent`, so cold paths never
+		// evaluate the API surface, and core carries no api/ edge.
+		await virtual.bindHostViaProvider();
 		return virtual.VIRTUAL_MODULES;
 	})();
 	return virtualModulesPromise;

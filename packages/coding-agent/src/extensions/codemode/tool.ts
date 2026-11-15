@@ -25,62 +25,40 @@ import type { AgentTool } from "pi-agent-core";
 import type { CodemodeJsonSchema, CodemodeTool } from "pi-codemode";
 import { renderToolOutputType, renderToolSample, toCodemodeIdentifier } from "pi-codemode/declarations";
 import { CODEMODE_SOURCE_GRAMMAR } from "pi-codemode/source";
-import { type Static, Type } from "typebox";
 import type { ToolDefinition, ToolLoadout, ToolLoadoutChanges, ToolNamespace } from "../../core/extensions/types.ts";
-import type { ModelRegistry } from "../../models/model-registry.ts";
 import { SETTINGS_DEFAULTS } from "../../shared/settings-defaults.ts";
 import type { CodemodeMode } from "../../settings/settings-manager.ts";
 import { wrapToolDefinition } from "../../tools/tool-definition-wrapper.ts";
-import { loadCodemodeExecutor } from "./execute.lazy.ts";
+// The sandbox runtime (execute.ts) is deferred to the first tool call via a dynamic import.
+// Inlined here (instead of a separate execute.lazy.ts re-export) to keep the module graph
+// acyclic: execute.ts imports declarations.ts for the shared helpers, so keeping the value
+// dependency out of tool.ts is what breaks tool ⇄ execute.
+const loadCodemodeExecutor = () => import("./execute.ts");
+import { codemodeSchema, type CodemodeToolInput } from "./codemode-input.ts";
+export { codemodeSchema, type CodemodeToolInput };
+import {
+	CODEMODE_STORE_ENTRY_TYPE,
+	CODEMODE_TOOL_NAME,
+	type CodemodeModelRuntime,
+	type CodemodeStoreEntryData,
+	type CodemodeToolOptions,
+	getCodemodeCallableTools,
+	toCodemodeDeclaration,
+} from "./declarations.ts";
+// Re-exported: part of tool.ts's established surface (execute.ts and extensions import them here).
+export {
+	CODEMODE_STORE_ENTRY_TYPE,
+	CODEMODE_TOOL_NAME,
+	type CodemodeModelRuntime,
+	type CodemodeStoreEntryData,
+	type CodemodeToolOptions,
+	getCodemodeCallableTools,
+	toCodemodeDeclaration,
+};
 import { codemodeRenderers } from "./renderer.ts";
 import type { CodemodeNestedCall, CodemodeNestedCallStatus, CodemodeToolDetails } from "./details.ts";
 
-export const CODEMODE_TOOL_NAME = "codemode";
-
-/** Custom entry type holding one script's `store()` writes: {@link CodemodeStoreEntryData}. */
-export const CODEMODE_STORE_ENTRY_TYPE = "codemode-store";
-
-export interface CodemodeStoreEntryData {
-	set: Record<string, unknown>;
-	delete: string[];
-}
-
-/** The part of the model registry that scripts reach through `models`. */
-export type CodemodeModelRuntime = Pick<
-	ModelRegistry,
-	"getModelsOfType" | "getAvailableOfType" | "getModelOfType" | "classify" | "generateImages"
->;
-
-export interface CodemodeToolOptions {
-	/** Namespace of a tool, for `searchTools()` ranking and its `namespace` filter. */
-	getToolNamespace?: (toolName: string) => ToolNamespace | undefined;
-	/** Prompt guidelines of every tool, by tool name, shown with declarations by `describeTool()` and `ALL_TOOLS`. */
-	getToolGuidelines?: () => ReadonlyMap<string, readonly string[]>;
-	/**
-	 * Expose the `models` namespace to scripts, backed by the session's model registry
-	 * (`ctx.modelRegistry`). Without it, `models` is not declared.
-	 */
-	models?: boolean;
-	/**
-	 * Persists `store()` writes as a session custom entry. Without it, writes last only for the
-	 * current script; `load()` still reads entries already on the branch.
-	 */
-	appendEntry?: (customType: string, data: CodemodeStoreEntryData) => void;
-	/** How the tool presents the loadout while active (the `codemode.mode` setting). Default: `on`. */
-	getMode?: () => CodemodeMode;
-	/** Token budget for tool declarations in the description. Default: {@link DEFAULT_CODEMODE_INLINE_BUDGET}. */
-	getInlineBudget?: () => number | undefined;
-}
-
 const TEXT_OUTPUT_SCHEMA: CodemodeJsonSchema = { type: "string" };
-
-export const codemodeSchema = Type.Object({
-	code: Type.String({
-		description: "Raw JavaScript source.",
-	}),
-});
-
-export type CodemodeToolInput = Static<typeof codemodeSchema>;
 
 export type { CodemodeNestedCall, CodemodeNestedCallStatus, CodemodeToolDetails };
 
@@ -114,27 +92,6 @@ export const DEFAULT_CODEMODE_INLINE_BUDGET = SETTINGS_DEFAULTS.codemode.inlineB
 /** Characters per token when estimating the cost of a tool section. */
 const CHARS_PER_TOKEN = 4;
 
-/**
- * What a script sees of a tool: its description followed by its prompt guidelines, which the system
- * prompt only has for declared tools. Tools without an output schema resolve to their text output.
- */
-export function toCodemodeDeclaration(
-	tool: AgentTool<any>,
-	guidelines: readonly string[] = [],
-): Omit<CodemodeTool, "execute"> {
-	const bullets = guidelines.flatMap((guideline) => (guideline.trim() ? [`- ${guideline.trim()}`] : []));
-	return {
-		name: tool.name,
-		description: bullets.length > 0 ? `${tool.description.trim()}\n\n${bullets.join("\n")}` : tool.description,
-		inputSchema: tool.parameters as CodemodeJsonSchema,
-		outputSchema: (tool.outputSchema as CodemodeJsonSchema | undefined) ?? TEXT_OUTPUT_SCHEMA,
-	};
-}
-
-/** Tools a script may call: every given tool except the codemode tool itself. */
-export function getCodemodeCallableTools(tools: readonly AgentTool<any>[]): AgentTool<any>[] {
-	return tools.filter((tool) => tool.name !== CODEMODE_TOOL_NAME);
-}
 
 export interface CodemodeDescriptionOptions {
 	/** Declare the `models` namespace; only for tools created with model access. */

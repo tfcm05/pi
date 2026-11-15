@@ -116,7 +116,7 @@ import type { TruncationResult } from "../../tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../settings/trust-manager.ts";
 import { getUsageCostBreakdown } from "../../session/usage-totals.ts";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
-import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
+import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 import { ensurePngTranscoder } from "../../utils/image-convert.ts";
 import { getCwdRelativePath } from "../../utils/paths.ts";
@@ -223,11 +223,8 @@ import {
 	quoteIfNeeded,
 } from "./interactive-shared.ts";
 
-import * as extensionHost from "./interactive-extension-host.ts";
-import * as keyHandlers from "./interactive-key-handlers.ts";
+import * as hostOps from "./interactive-controller.ts";
 import * as uiHelpers from "./interactive-ui-helpers.ts";
-import * as selectors from "./interactive-selectors.ts";
-import * as commands from "./interactive-commands.ts";
 import type { InteractiveHost } from "./interactive-host.ts";
 
 export { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
@@ -235,11 +232,7 @@ export type { InteractiveModeOptions } from "./interactive-shared.ts";
 
 export { formatCrashExtensionHint } from "./interactive-shared.ts";
 
-/**
- * `implements InteractiveHost`: the helper modules read this instance through that interface, so
- * any member they need must exist here with a compatible signature.
- */
-export class InteractiveMode implements InteractiveHost {
+export class InteractiveMode {
 	isShuttingDown = false;
 	runtimeHost: AgentSessionRuntime;
 	renderer: TuiMainScreen | TuiAltScreen;
@@ -301,7 +294,7 @@ export class InteractiveMode implements InteractiveHost {
 	readonly entriesRenderedByBoundaryCompaction = new Set<string>();
 	streamingMessage: AssistantMessage | undefined = undefined;
 	readonly streamingContentCoalescer = new StreamingContentCoalescer(() => {
-		this.applyScheduledStreamingContent();
+		hostOps.applyScheduledStreamingContent(this);
 	});
 
 	// Tool execution tracking: toolCallId -> component
@@ -407,10 +400,10 @@ export class InteractiveMode implements InteractiveHost {
 		this.options = { ...options, tuiMode };
 		this.autoTrustOnReloadCwd = options.autoTrustOnReloadCwd;
 		this.runtimeHost.setBeforeSessionInvalidate(() => {
-			this.resetExtensionUI();
+			hostOps.resetExtensionUI(this);
 		});
 		this.runtimeHost.setRebindSession(async () => {
-			await this.rebindCurrentSession({ renderBeforeBind: true });
+			await hostOps.rebindCurrentSession(this, { renderBeforeBind: true });
 			this.themeController.applyFromSettings();
 		});
 		this.version = VERSION;
@@ -461,14 +454,14 @@ export class InteractiveMode implements InteractiveHost {
 		setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
 		this.themeController = new InteractiveThemeController(this.ui, {
 			getSettingsManager: () => this.settingsManager,
-			showError: (message) => this.showError(message),
-			onChanged: () => this.updateEditorBorderColor(),
+			showError: (message) => uiHelpers.showError(this, message),
+			onChanged: () => hostOps.updateEditorBorderColor(this),
 			initialThemeSetting: options.initialThemeSetting,
 		});
 	}
 
 	getAutocompleteSourceTag(sourceInfo?: SourceInfo): string | undefined {
-		// Built-in extension commands are untagged, like built-in commands.
+		// Built-in extension commands are untagged, like built-in slash commands.
 		if (!sourceInfo || sourceInfo.source === "builtin") {
 			return undefined;
 		}
@@ -568,7 +561,7 @@ export class InteractiveMode implements InteractiveHost {
 		const loginCommand = slashCommands.find((command) => command.name === "login");
 		if (loginCommand) {
 			loginCommand.getArgumentCompletions = (prefix: string): AutocompleteItem[] | null => {
-				const providers = getLoginProviderCompletionOptions(this.getLoginProviderOptions());
+				const providers = getLoginProviderCompletionOptions(hostOps.getLoginProviderOptions(this));
 				return createFuzzyAutocompleteItems(providers, prefix, getLoginProviderSearchText, (provider) => ({
 					value: provider.id,
 					label: provider.id,
@@ -708,7 +701,7 @@ export class InteractiveMode implements InteractiveHost {
 		if (!startRenderer) return true;
 		nextUi.start();
 		this.themeController.rebindTui();
-		this.rebindExtensionTerminalInputListeners();
+		hostOps.rebindExtensionTerminalInputListeners(this);
 		if (
 			restoreProgress &&
 			this.settingsManager.getShowTerminalProgress() &&
@@ -722,9 +715,9 @@ export class InteractiveMode implements InteractiveHost {
 	async init(): Promise<void> {
 		if (this.isInitialized) return;
 
-		this.registerSignalHandlers();
+		hostOps.registerSignalHandlers(this);
 
-		if (this.session.scopedModels.length > 0 && this.shouldShowStartupDetails()) {
+		if (this.session.scopedModels.length > 0 && hostOps.shouldShowStartupDetails(this)) {
 			const modelList = this.session.scopedModels
 				.map((sm) => {
 					const thinkingStr = sm.thinkingLevel ? `:${sm.thinkingLevel}` : "";
@@ -740,7 +733,7 @@ export class InteractiveMode implements InteractiveHost {
 		}
 
 		// Keep one component tree and remount it when changing renderers.
-		this.renderWidgets(); // Initialize with default spacer
+		hostOps.renderWidgets(this); // Initialize with default spacer
 		const viewport = createChatViewport({
 			document: this.documentContainer,
 			pendingMessages: this.pendingMessagesContainer,
@@ -757,7 +750,7 @@ export class InteractiveMode implements InteractiveHost {
 		this.fullscreenLayoutRoot = viewport.root;
 		this.unsubscribeTranscriptScroll?.();
 		this.unsubscribeTranscriptScroll = viewport.transcript.onScroll((scrollTop: number) => {
-			this.onTranscriptScroll(scrollTop);
+			hostOps.onTranscriptScroll(this, scrollTop);
 		});
 		this.mountInteractiveTui(this.renderer, [
 			this.documentContainer,
@@ -769,16 +762,16 @@ export class InteractiveMode implements InteractiveHost {
 			this.footerContainer,
 		]);
 		// Accept text while startup completes, but only enable interrupt, exit, and submission feedback.
-		this.defaultEditor.onAction("app.clear", () => this.handleCtrlC());
-		this.defaultEditor.onCtrlD = () => this.handleCtrlD();
-		this.defaultEditor.onSubmit = (text) => this.handleStartupSubmit(text);
+		this.defaultEditor.onAction("app.clear", () => hostOps.handleCtrlC(this));
+		this.defaultEditor.onCtrlD = () => hostOps.handleCtrlD(this);
+		this.defaultEditor.onSubmit = (text) => hostOps.handleStartupSubmit(this, text);
 		this.ui.setFocus(this.editor);
 
 		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
 		this.ui.start();
 		this.isInitialized = true;
 		this.programStatus.report();
-		this.ensurePngTranscoder();
+		hostOps.ensurePngTranscoder(this);
 
 		this.themeController.applyFromSettings();
 		// The header and startup notices bake theme colors into their text, so build them once the terminal
@@ -786,8 +779,8 @@ export class InteractiveMode implements InteractiveHost {
 		await this.themeController.waitForTerminalColors();
 
 		// Add header with keybindings from config (unless silenced)
-		if (this.shouldShowStartupHeader()) {
-			const showDetails = this.shouldShowStartupDetails();
+		if (hostOps.shouldShowStartupHeader(this)) {
+			const showDetails = hostOps.shouldShowStartupDetails(this);
 			// Built on demand so the header follows theme changes. The logo's first line carries the version,
 			// its second line the first line of key hints. Terminals that cannot render the logo get a
 			// "Pi vX" line instead, with the key hints below it.
@@ -844,7 +837,7 @@ export class InteractiveMode implements InteractiveHost {
 			const header = new BuiltInHeader(
 				() => `${withLogo(compactInstructions())}\n${compactOnboarding()}\n\n${onboarding()}`,
 				() => `${withLogo(expandedInstructions())}\n\n${onboarding()}`,
-				this.getStartupExpansionState(),
+				hostOps.getStartupExpansionState(this),
 				1,
 				0,
 			);
@@ -862,19 +855,19 @@ export class InteractiveMode implements InteractiveHost {
 		this.ui.requestRender();
 
 		// Enable input handlers before the first paint; managed tools are ensured after that.
-		this.setupKeyHandlers();
-		this.setupEditorSubmitHandler();
+		hostOps.setupKeyHandlers(this);
+		hostOps.setupEditorSubmitHandler(this);
 		this.ui.requestRender();
 
 		// Paint history before extension bind / session_start so interactive is ready earlier.
 		// Same renderBeforeBind path as hot rebind; resources and dialogs land after the first paint.
-		await this.rebindCurrentSession({ renderBeforeBind: true });
+		await hostOps.rebindCurrentSession(this, { renderBeforeBind: true });
 
 		// Ensure fd and rg after first paint (download into getBinDir; bash env already prepends that dir)
 		// so missing-bin downloads do not block first paint. fd: autocomplete; rg: grep tool and bash.
 		const [fdPath] = await Promise.all([
-			ensureTool("fd", (status) => this.showManagedToolStatus(status)),
-			ensureTool("rg", (status) => this.showManagedToolStatus(status)),
+			ensureTool("fd", (status) => hostOps.showManagedToolStatus(this, status)),
+			ensureTool("rg", (status) => hostOps.showManagedToolStatus(this, status)),
 		]);
 		this.fdPath = fdPath;
 		// rebind ran while fdPath was still undefined; rebuild so path fuzzy uses the resolved binary.
@@ -883,18 +876,18 @@ export class InteractiveMode implements InteractiveHost {
 		// Set up theme file watcher
 		onThemeChange(() => {
 			this.ui.invalidate();
-			this.updateEditorBorderColor();
+			hostOps.updateEditorBorderColor(this);
 			this.ui.requestRender();
 		});
 
 		// Set up git branch watcher (uses provider instead of footer)
 		this.footerDataProvider.onBranchChange(() => {
-			this.invalidateActiveFooter();
+			hostOps.invalidateActiveFooter(this);
 			this.ui.requestRender();
 		});
 
 		// Initialize available provider count for footer display
-		await this.updateAvailableProviderCount();
+		await hostOps.updateAvailableProviderCount(this);
 
 		// Flush the completed startup state before loading the remaining syntax grammars.
 		this.ui.renderNow();
@@ -929,7 +922,7 @@ export class InteractiveMode implements InteractiveHost {
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), 15_000);
 			void refreshModelCatalogs(this.session.modelRuntime, controller.signal)
-				.then(() => this.updateAvailableProviderCount())
+				.then(() => hostOps.updateAvailableProviderCount(this))
 				.catch(() => {})
 				.finally(() => clearTimeout(timeout));
 		}
@@ -937,14 +930,14 @@ export class InteractiveMode implements InteractiveHost {
 		// Start package update check asynchronously
 		this.checkForPackageUpdates().then((updates) => {
 			if (updates.length > 0) {
-				this.showPackageUpdateNotification(updates);
+				uiHelpers.showPackageUpdateNotification(this, updates);
 			}
 		});
 
 		// Check tmux keyboard setup asynchronously
 		this.checkTmuxKeyboardSetup().then((warning) => {
 			if (warning) {
-				this.showWarning(warning);
+				uiHelpers.showWarning(this, warning);
 			}
 		});
 
@@ -960,34 +953,34 @@ export class InteractiveMode implements InteractiveHost {
 
 		for (const diagnostic of startupDiagnostics ?? []) {
 			if (diagnostic.type === "error") {
-				this.showError(diagnostic.message);
+				uiHelpers.showError(this, diagnostic.message);
 			} else if (diagnostic.type === "warning") {
-				this.showWarning(diagnostic.message);
+				uiHelpers.showWarning(this, diagnostic.message);
 			} else {
-				this.showStatus(diagnostic.message);
+				uiHelpers.showStatus(this, diagnostic.message);
 			}
 		}
 
 		if (migratedProviders && migratedProviders.length > 0) {
-			this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
+			uiHelpers.showWarning(this, `Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
 		}
 
 		const modelsJsonError = this.session.modelRuntime.getError();
 		if (modelsJsonError) {
-			this.showError(`models.json error: ${modelsJsonError}`);
+			uiHelpers.showError(this, `models.json error: ${modelsJsonError}`);
 		}
 
 		if (modelFallbackMessage) {
-			this.showWarning(modelFallbackMessage);
+			uiHelpers.showWarning(this, modelFallbackMessage);
 		}
 
 		const crash = takeUnnotifiedCrash();
 		if (crash) {
 			const when = new Date(crash.timestamp).toLocaleString();
-			this.showWarning(`${APP_NAME} crashed on ${when} (${crash.message}).`);
+			uiHelpers.showWarning(this, `${APP_NAME} crashed on ${when} (${crash.message}).`);
 		}
 
-		void this.maybeWarnAboutAnthropicSubscriptionAuth();
+		void hostOps.maybeWarnAboutAnthropicSubscriptionAuth(this);
 
 		// Process initial messages
 		if (initialMessage) {
@@ -995,7 +988,7 @@ export class InteractiveMode implements InteractiveHost {
 				await this.session.prompt(initialMessage, { images: initialImages });
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-				this.showError(errorMessage);
+				uiHelpers.showError(this, errorMessage);
 			}
 		}
 
@@ -1005,19 +998,19 @@ export class InteractiveMode implements InteractiveHost {
 					await this.session.prompt(message);
 				} catch (error: unknown) {
 					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-					this.showError(errorMessage);
+					uiHelpers.showError(this, errorMessage);
 				}
 			}
 		}
 
 		// Main interactive loop
 		while (true) {
-			const userInput = await this.getUserInput();
+			const userInput = await hostOps.getUserInput(this);
 			try {
 				await this.session.prompt(userInput);
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-				this.showError(errorMessage);
+				uiHelpers.showError(this, errorMessage);
 			}
 		}
 	}
@@ -1110,567 +1103,4 @@ export class InteractiveMode implements InteractiveHost {
 	// Command handlers
 
 
-	// --- Partition delegates ---
-	formatDisplayPath(...args: Parameters<typeof extensionHost.formatDisplayPath>): ReturnType<typeof extensionHost.formatDisplayPath> {
-		return extensionHost.formatDisplayPath.call(this, ...args) as ReturnType<typeof extensionHost.formatDisplayPath>;
-	}
-	formatExtensionDisplayPath(...args: Parameters<typeof extensionHost.formatExtensionDisplayPath>): ReturnType<typeof extensionHost.formatExtensionDisplayPath> {
-		return extensionHost.formatExtensionDisplayPath.call(this, ...args) as ReturnType<typeof extensionHost.formatExtensionDisplayPath>;
-	}
-	formatContextPath(...args: Parameters<typeof extensionHost.formatContextPath>): ReturnType<typeof extensionHost.formatContextPath> {
-		return extensionHost.formatContextPath.call(this, ...args) as ReturnType<typeof extensionHost.formatContextPath>;
-	}
-	getStartupExpansionState(...args: Parameters<typeof extensionHost.getStartupExpansionState>): ReturnType<typeof extensionHost.getStartupExpansionState> {
-		return extensionHost.getStartupExpansionState.call(this, ...args) as ReturnType<typeof extensionHost.getStartupExpansionState>;
-	}
-	shouldShowStartupHeader(...args: Parameters<typeof extensionHost.shouldShowStartupHeader>): ReturnType<typeof extensionHost.shouldShowStartupHeader> {
-		return extensionHost.shouldShowStartupHeader.call(this, ...args) as ReturnType<typeof extensionHost.shouldShowStartupHeader>;
-	}
-	shouldShowStartupDetails(...args: Parameters<typeof extensionHost.shouldShowStartupDetails>): ReturnType<typeof extensionHost.shouldShowStartupDetails> {
-		return extensionHost.shouldShowStartupDetails.call(this, ...args) as ReturnType<typeof extensionHost.shouldShowStartupDetails>;
-	}
-	getShortPath(...args: Parameters<typeof extensionHost.getShortPath>): ReturnType<typeof extensionHost.getShortPath> {
-		return extensionHost.getShortPath.call(this, ...args) as ReturnType<typeof extensionHost.getShortPath>;
-	}
-	getCompactPathLabel(...args: Parameters<typeof extensionHost.getCompactPathLabel>): ReturnType<typeof extensionHost.getCompactPathLabel> {
-		return extensionHost.getCompactPathLabel.call(this, ...args) as ReturnType<typeof extensionHost.getCompactPathLabel>;
-	}
-	getCompactPackageSourceLabel(...args: Parameters<typeof extensionHost.getCompactPackageSourceLabel>): ReturnType<typeof extensionHost.getCompactPackageSourceLabel> {
-		return extensionHost.getCompactPackageSourceLabel.call(this, ...args) as ReturnType<typeof extensionHost.getCompactPackageSourceLabel>;
-	}
-	getCompactExtensionLabel(...args: Parameters<typeof extensionHost.getCompactExtensionLabel>): ReturnType<typeof extensionHost.getCompactExtensionLabel> {
-		return extensionHost.getCompactExtensionLabel.call(this, ...args) as ReturnType<typeof extensionHost.getCompactExtensionLabel>;
-	}
-	getCompactDisplayPathSegments(...args: Parameters<typeof extensionHost.getCompactDisplayPathSegments>): ReturnType<typeof extensionHost.getCompactDisplayPathSegments> {
-		return extensionHost.getCompactDisplayPathSegments.call(this, ...args) as ReturnType<typeof extensionHost.getCompactDisplayPathSegments>;
-	}
-	getCompactNonPackageExtensionLabel(...args: Parameters<typeof extensionHost.getCompactNonPackageExtensionLabel>): ReturnType<typeof extensionHost.getCompactNonPackageExtensionLabel> {
-		return extensionHost.getCompactNonPackageExtensionLabel.call(this, ...args) as ReturnType<typeof extensionHost.getCompactNonPackageExtensionLabel>;
-	}
-	getCompactExtensionLabels(...args: Parameters<typeof extensionHost.getCompactExtensionLabels>): ReturnType<typeof extensionHost.getCompactExtensionLabels> {
-		return extensionHost.getCompactExtensionLabels.call(this, ...args) as ReturnType<typeof extensionHost.getCompactExtensionLabels>;
-	}
-	getDisplaySourceInfo(...args: Parameters<typeof extensionHost.getDisplaySourceInfo>): ReturnType<typeof extensionHost.getDisplaySourceInfo> {
-		return extensionHost.getDisplaySourceInfo.call(this, ...args) as ReturnType<typeof extensionHost.getDisplaySourceInfo>;
-	}
-	getScopeGroup(...args: Parameters<typeof extensionHost.getScopeGroup>): ReturnType<typeof extensionHost.getScopeGroup> {
-		return extensionHost.getScopeGroup.call(this, ...args) as ReturnType<typeof extensionHost.getScopeGroup>;
-	}
-	isPackageSource(...args: Parameters<typeof extensionHost.isPackageSource>): ReturnType<typeof extensionHost.isPackageSource> {
-		return extensionHost.isPackageSource.call(this, ...args) as ReturnType<typeof extensionHost.isPackageSource>;
-	}
-	buildScopeGroups(...args: Parameters<typeof extensionHost.buildScopeGroups>): ReturnType<typeof extensionHost.buildScopeGroups> {
-		return extensionHost.buildScopeGroups.call(this, ...args) as ReturnType<typeof extensionHost.buildScopeGroups>;
-	}
-	formatScopeGroups(...args: Parameters<typeof extensionHost.formatScopeGroups>): ReturnType<typeof extensionHost.formatScopeGroups> {
-		return extensionHost.formatScopeGroups.call(this, ...args) as ReturnType<typeof extensionHost.formatScopeGroups>;
-	}
-	findSourceInfoForPath(...args: Parameters<typeof extensionHost.findSourceInfoForPath>): ReturnType<typeof extensionHost.findSourceInfoForPath> {
-		return extensionHost.findSourceInfoForPath.call(this, ...args) as ReturnType<typeof extensionHost.findSourceInfoForPath>;
-	}
-	formatPathWithSource(...args: Parameters<typeof extensionHost.formatPathWithSource>): ReturnType<typeof extensionHost.formatPathWithSource> {
-		return extensionHost.formatPathWithSource.call(this, ...args) as ReturnType<typeof extensionHost.formatPathWithSource>;
-	}
-	formatDiagnostics(...args: Parameters<typeof extensionHost.formatDiagnostics>): ReturnType<typeof extensionHost.formatDiagnostics> {
-		return extensionHost.formatDiagnostics.call(this, ...args) as ReturnType<typeof extensionHost.formatDiagnostics>;
-	}
-	showLoadedResources(...args: Parameters<typeof extensionHost.showLoadedResources>): ReturnType<typeof extensionHost.showLoadedResources> {
-		return extensionHost.showLoadedResources.call(this, ...args) as ReturnType<typeof extensionHost.showLoadedResources>;
-	}
-	bindCurrentSessionExtensions(...args: Parameters<typeof extensionHost.bindCurrentSessionExtensions>): ReturnType<typeof extensionHost.bindCurrentSessionExtensions> {
-		return extensionHost.bindCurrentSessionExtensions.call(this, ...args) as ReturnType<typeof extensionHost.bindCurrentSessionExtensions>;
-	}
-	applyFullscreenScrollbarSetting(...args: Parameters<typeof extensionHost.applyFullscreenScrollbarSetting>): ReturnType<typeof extensionHost.applyFullscreenScrollbarSetting> {
-		return extensionHost.applyFullscreenScrollbarSetting.call(this, ...args) as ReturnType<typeof extensionHost.applyFullscreenScrollbarSetting>;
-	}
-	ensurePngTranscoder(...args: Parameters<typeof extensionHost.ensurePngTranscoder>): ReturnType<typeof extensionHost.ensurePngTranscoder> {
-		return extensionHost.ensurePngTranscoder.call(this, ...args) as ReturnType<typeof extensionHost.ensurePngTranscoder>;
-	}
-	applyRuntimeSettings(...args: Parameters<typeof extensionHost.applyRuntimeSettings>): ReturnType<typeof extensionHost.applyRuntimeSettings> {
-		return extensionHost.applyRuntimeSettings.call(this, ...args) as ReturnType<typeof extensionHost.applyRuntimeSettings>;
-	}
-	rebindCurrentSession(...args: Parameters<typeof extensionHost.rebindCurrentSession>): ReturnType<typeof extensionHost.rebindCurrentSession> {
-		return extensionHost.rebindCurrentSession.call(this, ...args) as ReturnType<typeof extensionHost.rebindCurrentSession>;
-	}
-	handleFatalRuntimeError(...args: Parameters<typeof extensionHost.handleFatalRuntimeError>): ReturnType<typeof extensionHost.handleFatalRuntimeError> {
-		return extensionHost.handleFatalRuntimeError.call(this, ...args) as ReturnType<typeof extensionHost.handleFatalRuntimeError>;
-	}
-	getCrashExtensionHint(...args: Parameters<typeof extensionHost.getCrashExtensionHint>): ReturnType<typeof extensionHost.getCrashExtensionHint> {
-		return extensionHost.getCrashExtensionHint.call(this, ...args) as ReturnType<typeof extensionHost.getCrashExtensionHint>;
-	}
-	recordCrash(...args: Parameters<typeof extensionHost.recordCrash>): ReturnType<typeof extensionHost.recordCrash> {
-		return extensionHost.recordCrash.call(this, ...args) as ReturnType<typeof extensionHost.recordCrash>;
-	}
-	maybeWarnInstallChanged(...args: Parameters<typeof extensionHost.maybeWarnInstallChanged>): ReturnType<typeof extensionHost.maybeWarnInstallChanged> {
-		return extensionHost.maybeWarnInstallChanged.call(this, ...args) as ReturnType<typeof extensionHost.maybeWarnInstallChanged>;
-	}
-	maybeShowInstallChangeWarning(...args: Parameters<typeof extensionHost.maybeShowInstallChangeWarning>): ReturnType<typeof extensionHost.maybeShowInstallChangeWarning> {
-		return extensionHost.maybeShowInstallChangeWarning.call(this, ...args) as ReturnType<typeof extensionHost.maybeShowInstallChangeWarning>;
-	}
-	applyScheduledStreamingContent(...args: Parameters<typeof extensionHost.applyScheduledStreamingContent>): ReturnType<typeof extensionHost.applyScheduledStreamingContent> {
-		return extensionHost.applyScheduledStreamingContent.call(this, ...args) as ReturnType<typeof extensionHost.applyScheduledStreamingContent>;
-	}
-	settleStreamingOutputPaints(...args: Parameters<typeof extensionHost.settleStreamingOutputPaints>): ReturnType<typeof extensionHost.settleStreamingOutputPaints> {
-		return extensionHost.settleStreamingOutputPaints.call(this, ...args) as ReturnType<typeof extensionHost.settleStreamingOutputPaints>;
-	}
-	dropStreamingOutputPaints(...args: Parameters<typeof extensionHost.dropStreamingOutputPaints>): ReturnType<typeof extensionHost.dropStreamingOutputPaints> {
-		return extensionHost.dropStreamingOutputPaints.call(this, ...args) as ReturnType<typeof extensionHost.dropStreamingOutputPaints>;
-	}
-	renderCurrentSessionState(...args: Parameters<typeof extensionHost.renderCurrentSessionState>): ReturnType<typeof extensionHost.renderCurrentSessionState> {
-		return extensionHost.renderCurrentSessionState.call(this, ...args) as ReturnType<typeof extensionHost.renderCurrentSessionState>;
-	}
-	getRegisteredToolDefinition(...args: Parameters<typeof extensionHost.getRegisteredToolDefinition>): ReturnType<typeof extensionHost.getRegisteredToolDefinition> {
-		return extensionHost.getRegisteredToolDefinition.call(this, ...args) as ReturnType<typeof extensionHost.getRegisteredToolDefinition>;
-	}
-	getMarkdownTransformers(...args: Parameters<typeof extensionHost.getMarkdownTransformers>): ReturnType<typeof extensionHost.getMarkdownTransformers> {
-		return extensionHost.getMarkdownTransformers.call(this, ...args) as ReturnType<typeof extensionHost.getMarkdownTransformers>;
-	}
-	setupExtensionShortcuts(...args: Parameters<typeof extensionHost.setupExtensionShortcuts>): ReturnType<typeof extensionHost.setupExtensionShortcuts> {
-		return extensionHost.setupExtensionShortcuts.call(this, ...args) as ReturnType<typeof extensionHost.setupExtensionShortcuts>;
-	}
-	invalidateActiveFooter(...args: Parameters<typeof extensionHost.invalidateActiveFooter>): ReturnType<typeof extensionHost.invalidateActiveFooter> {
-		return extensionHost.invalidateActiveFooter.call(this, ...args) as ReturnType<typeof extensionHost.invalidateActiveFooter>;
-	}
-	setExtensionStatus(...args: Parameters<typeof extensionHost.setExtensionStatus>): ReturnType<typeof extensionHost.setExtensionStatus> {
-		return extensionHost.setExtensionStatus.call(this, ...args) as ReturnType<typeof extensionHost.setExtensionStatus>;
-	}
-	setEditorWorkingStatusIndicator(...args: Parameters<typeof extensionHost.setEditorWorkingStatusIndicator>): ReturnType<typeof extensionHost.setEditorWorkingStatusIndicator> {
-		return extensionHost.setEditorWorkingStatusIndicator.call(this, ...args) as ReturnType<typeof extensionHost.setEditorWorkingStatusIndicator>;
-	}
-	showStatusIndicator(...args: Parameters<typeof extensionHost.showStatusIndicator>): ReturnType<typeof extensionHost.showStatusIndicator> {
-		return extensionHost.showStatusIndicator.call(this, ...args) as ReturnType<typeof extensionHost.showStatusIndicator>;
-	}
-	clearStatusIndicator(...args: Parameters<typeof extensionHost.clearStatusIndicator>): ReturnType<typeof extensionHost.clearStatusIndicator> {
-		return extensionHost.clearStatusIndicator.call(this, ...args) as ReturnType<typeof extensionHost.clearStatusIndicator>;
-	}
-	showWorkingStatusIndicator(...args: Parameters<typeof extensionHost.showWorkingStatusIndicator>): ReturnType<typeof extensionHost.showWorkingStatusIndicator> {
-		return extensionHost.showWorkingStatusIndicator.call(this, ...args) as ReturnType<typeof extensionHost.showWorkingStatusIndicator>;
-	}
-	setWorkingVisible(...args: Parameters<typeof extensionHost.setWorkingVisible>): ReturnType<typeof extensionHost.setWorkingVisible> {
-		return extensionHost.setWorkingVisible.call(this, ...args) as ReturnType<typeof extensionHost.setWorkingVisible>;
-	}
-	setWorkingIndicator(...args: Parameters<typeof extensionHost.setWorkingIndicator>): ReturnType<typeof extensionHost.setWorkingIndicator> {
-		return extensionHost.setWorkingIndicator.call(this, ...args) as ReturnType<typeof extensionHost.setWorkingIndicator>;
-	}
-	setHiddenThinkingLabel(...args: Parameters<typeof extensionHost.setHiddenThinkingLabel>): ReturnType<typeof extensionHost.setHiddenThinkingLabel> {
-		return extensionHost.setHiddenThinkingLabel.call(this, ...args) as ReturnType<typeof extensionHost.setHiddenThinkingLabel>;
-	}
-	setExtensionWidget(...args: Parameters<typeof extensionHost.setExtensionWidget>): ReturnType<typeof extensionHost.setExtensionWidget> {
-		return extensionHost.setExtensionWidget.call(this, ...args) as ReturnType<typeof extensionHost.setExtensionWidget>;
-	}
-	clearExtensionWidgets(...args: Parameters<typeof extensionHost.clearExtensionWidgets>): ReturnType<typeof extensionHost.clearExtensionWidgets> {
-		return extensionHost.clearExtensionWidgets.call(this, ...args) as ReturnType<typeof extensionHost.clearExtensionWidgets>;
-	}
-	resetExtensionUI(...args: Parameters<typeof extensionHost.resetExtensionUI>): ReturnType<typeof extensionHost.resetExtensionUI> {
-		return extensionHost.resetExtensionUI.call(this, ...args) as ReturnType<typeof extensionHost.resetExtensionUI>;
-	}
-	renderWidgets(...args: Parameters<typeof extensionHost.renderWidgets>): ReturnType<typeof extensionHost.renderWidgets> {
-		return extensionHost.renderWidgets.call(this, ...args) as ReturnType<typeof extensionHost.renderWidgets>;
-	}
-	renderWidgetContainer(...args: Parameters<typeof extensionHost.renderWidgetContainer>): ReturnType<typeof extensionHost.renderWidgetContainer> {
-		return extensionHost.renderWidgetContainer.call(this, ...args) as ReturnType<typeof extensionHost.renderWidgetContainer>;
-	}
-	setExtensionFooter(...args: Parameters<typeof extensionHost.setExtensionFooter>): ReturnType<typeof extensionHost.setExtensionFooter> {
-		return extensionHost.setExtensionFooter.call(this, ...args) as ReturnType<typeof extensionHost.setExtensionFooter>;
-	}
-	setExtensionHeader(...args: Parameters<typeof extensionHost.setExtensionHeader>): ReturnType<typeof extensionHost.setExtensionHeader> {
-		return extensionHost.setExtensionHeader.call(this, ...args) as ReturnType<typeof extensionHost.setExtensionHeader>;
-	}
-	addExtensionTerminalInputListener(...args: Parameters<typeof extensionHost.addExtensionTerminalInputListener>): ReturnType<typeof extensionHost.addExtensionTerminalInputListener> {
-		return extensionHost.addExtensionTerminalInputListener.call(this, ...args) as ReturnType<typeof extensionHost.addExtensionTerminalInputListener>;
-	}
-	rebindExtensionTerminalInputListeners(...args: Parameters<typeof extensionHost.rebindExtensionTerminalInputListeners>): ReturnType<typeof extensionHost.rebindExtensionTerminalInputListeners> {
-		return extensionHost.rebindExtensionTerminalInputListeners.call(this, ...args) as ReturnType<typeof extensionHost.rebindExtensionTerminalInputListeners>;
-	}
-	clearExtensionTerminalInputListeners(...args: Parameters<typeof extensionHost.clearExtensionTerminalInputListeners>): ReturnType<typeof extensionHost.clearExtensionTerminalInputListeners> {
-		return extensionHost.clearExtensionTerminalInputListeners.call(this, ...args) as ReturnType<typeof extensionHost.clearExtensionTerminalInputListeners>;
-	}
-	createProjectTrustContext(...args: Parameters<typeof extensionHost.createProjectTrustContext>): ReturnType<typeof extensionHost.createProjectTrustContext> {
-		return extensionHost.createProjectTrustContext.call(this, ...args) as ReturnType<typeof extensionHost.createProjectTrustContext>;
-	}
-	createExtensionUIContext(...args: Parameters<typeof extensionHost.createExtensionUIContext>): ReturnType<typeof extensionHost.createExtensionUIContext> {
-		return extensionHost.createExtensionUIContext.call(this, ...args) as ReturnType<typeof extensionHost.createExtensionUIContext>;
-	}
-	setEditorSlotDialogFocus(...args: Parameters<typeof extensionHost.setEditorSlotDialogFocus>): ReturnType<typeof extensionHost.setEditorSlotDialogFocus> {
-		return extensionHost.setEditorSlotDialogFocus.call(this, ...args) as ReturnType<typeof extensionHost.setEditorSlotDialogFocus>;
-	}
-	pushExtensionDialog(...args: Parameters<typeof extensionHost.pushExtensionDialog>): ReturnType<typeof extensionHost.pushExtensionDialog> {
-		return extensionHost.pushExtensionDialog.call(this, ...args) as ReturnType<typeof extensionHost.pushExtensionDialog>;
-	}
-	removeExtensionDialog(...args: Parameters<typeof extensionHost.removeExtensionDialog>): ReturnType<typeof extensionHost.removeExtensionDialog> {
-		return extensionHost.removeExtensionDialog.call(this, ...args) as ReturnType<typeof extensionHost.removeExtensionDialog>;
-	}
-	showTopExtensionDialog(...args: Parameters<typeof extensionHost.showTopExtensionDialog>): ReturnType<typeof extensionHost.showTopExtensionDialog> {
-		return extensionHost.showTopExtensionDialog.call(this, ...args) as ReturnType<typeof extensionHost.showTopExtensionDialog>;
-	}
-	showExtensionSelector(...args: Parameters<typeof extensionHost.showExtensionSelector>): ReturnType<typeof extensionHost.showExtensionSelector> {
-		return extensionHost.showExtensionSelector.call(this, ...args) as ReturnType<typeof extensionHost.showExtensionSelector>;
-	}
-	showExtensionConfirm(...args: Parameters<typeof extensionHost.showExtensionConfirm>): ReturnType<typeof extensionHost.showExtensionConfirm> {
-		return extensionHost.showExtensionConfirm.call(this, ...args) as ReturnType<typeof extensionHost.showExtensionConfirm>;
-	}
-	promptForMissingSessionCwd(...args: Parameters<typeof extensionHost.promptForMissingSessionCwd>): ReturnType<typeof extensionHost.promptForMissingSessionCwd> {
-		return extensionHost.promptForMissingSessionCwd.call(this, ...args) as ReturnType<typeof extensionHost.promptForMissingSessionCwd>;
-	}
-	showExtensionInput(...args: Parameters<typeof extensionHost.showExtensionInput>): ReturnType<typeof extensionHost.showExtensionInput> {
-		return extensionHost.showExtensionInput.call(this, ...args) as ReturnType<typeof extensionHost.showExtensionInput>;
-	}
-	showExtensionEditor(...args: Parameters<typeof extensionHost.showExtensionEditor>): ReturnType<typeof extensionHost.showExtensionEditor> {
-		return extensionHost.showExtensionEditor.call(this, ...args) as ReturnType<typeof extensionHost.showExtensionEditor>;
-	}
-	setCustomEditorComponent(...args: Parameters<typeof extensionHost.setCustomEditorComponent>): ReturnType<typeof extensionHost.setCustomEditorComponent> {
-		return extensionHost.setCustomEditorComponent.call(this, ...args) as ReturnType<typeof extensionHost.setCustomEditorComponent>;
-	}
-	showExtensionNotify(...args: Parameters<typeof extensionHost.showExtensionNotify>): ReturnType<typeof extensionHost.showExtensionNotify> {
-		return extensionHost.showExtensionNotify.call(this, ...args) as ReturnType<typeof extensionHost.showExtensionNotify>;
-	}
-	showExtensionError(...args: Parameters<typeof extensionHost.showExtensionError>): ReturnType<typeof extensionHost.showExtensionError> {
-		return extensionHost.showExtensionError.call(this, ...args) as ReturnType<typeof extensionHost.showExtensionError>;
-	}
-	setupKeyHandlers(...args: Parameters<typeof keyHandlers.setupKeyHandlers>): ReturnType<typeof keyHandlers.setupKeyHandlers> {
-		return keyHandlers.setupKeyHandlers.call(this, ...args) as ReturnType<typeof keyHandlers.setupKeyHandlers>;
-	}
-	handleClipboardPaste(...args: Parameters<typeof keyHandlers.handleClipboardPaste>): ReturnType<typeof keyHandlers.handleClipboardPaste> {
-		return keyHandlers.handleClipboardPaste.call(this, ...args) as ReturnType<typeof keyHandlers.handleClipboardPaste>;
-	}
-	handleStartupSubmit(...args: Parameters<typeof keyHandlers.handleStartupSubmit>): ReturnType<typeof keyHandlers.handleStartupSubmit> {
-		return keyHandlers.handleStartupSubmit.call(this, ...args) as ReturnType<typeof keyHandlers.handleStartupSubmit>;
-	}
-	setupEditorSubmitHandler(...args: Parameters<typeof keyHandlers.setupEditorSubmitHandler>): ReturnType<typeof keyHandlers.setupEditorSubmitHandler> {
-		return keyHandlers.setupEditorSubmitHandler.call(this, ...args) as ReturnType<typeof keyHandlers.setupEditorSubmitHandler>;
-	}
-	subscribeToAgent(...args: Parameters<typeof keyHandlers.subscribeToAgent>): ReturnType<typeof keyHandlers.subscribeToAgent> {
-		return keyHandlers.subscribeToAgent.call(this, ...args) as ReturnType<typeof keyHandlers.subscribeToAgent>;
-	}
-	handleEvent(...args: Parameters<typeof keyHandlers.handleEvent>): ReturnType<typeof keyHandlers.handleEvent> {
-		return keyHandlers.handleEvent.call(this, ...args) as ReturnType<typeof keyHandlers.handleEvent>;
-	}
-	getUserMessageText(...args: Parameters<typeof keyHandlers.getUserMessageText>): ReturnType<typeof keyHandlers.getUserMessageText> {
-		return keyHandlers.getUserMessageText.call(this, ...args) as ReturnType<typeof keyHandlers.getUserMessageText>;
-	}
-	showManagedToolStatus(...args: Parameters<typeof keyHandlers.showManagedToolStatus>): ReturnType<typeof keyHandlers.showManagedToolStatus> {
-		return keyHandlers.showManagedToolStatus.call(this, ...args) as ReturnType<typeof keyHandlers.showManagedToolStatus>;
-	}
-	showStatus(...args: Parameters<typeof keyHandlers.showStatus>): ReturnType<typeof keyHandlers.showStatus> {
-		return keyHandlers.showStatus.call(this, ...args) as ReturnType<typeof keyHandlers.showStatus>;
-	}
-	addCustomEntryToChat(...args: Parameters<typeof keyHandlers.addCustomEntryToChat>): ReturnType<typeof keyHandlers.addCustomEntryToChat> {
-		return keyHandlers.addCustomEntryToChat.call(this, ...args) as ReturnType<typeof keyHandlers.addCustomEntryToChat>;
-	}
-	addMessageToChat(...args: Parameters<typeof keyHandlers.addMessageToChat>): ReturnType<typeof keyHandlers.addMessageToChat> {
-		return keyHandlers.addMessageToChat.call(this, ...args) as ReturnType<typeof keyHandlers.addMessageToChat>;
-	}
-	renderSessionItems(...args: Parameters<typeof keyHandlers.renderSessionItems>): ReturnType<typeof keyHandlers.renderSessionItems> {
-		return keyHandlers.renderSessionItems.call(this, ...args) as ReturnType<typeof keyHandlers.renderSessionItems>;
-	}
-	entriesToRenderItems(...args: Parameters<typeof keyHandlers.entriesToRenderItems>): ReturnType<typeof keyHandlers.entriesToRenderItems> {
-		return keyHandlers.entriesToRenderItems.call(this, ...args) as ReturnType<typeof keyHandlers.entriesToRenderItems>;
-	}
-	renderSessionEntries(...args: Parameters<typeof keyHandlers.renderSessionEntries>): ReturnType<typeof keyHandlers.renderSessionEntries> {
-		return keyHandlers.renderSessionEntries.call(this, ...args) as ReturnType<typeof keyHandlers.renderSessionEntries>;
-	}
-	syncContextUiState(...args: Parameters<typeof keyHandlers.syncContextUiState>): ReturnType<typeof keyHandlers.syncContextUiState> {
-		return keyHandlers.syncContextUiState.call(this, ...args) as ReturnType<typeof keyHandlers.syncContextUiState>;
-	}
-	mountContextUiWindow(...args: Parameters<typeof keyHandlers.mountContextUiWindow>): ReturnType<typeof keyHandlers.mountContextUiWindow> {
-		return keyHandlers.mountContextUiWindow.call(this, ...args) as ReturnType<typeof keyHandlers.mountContextUiWindow>;
-	}
-	onTranscriptScroll(...args: Parameters<typeof keyHandlers.onTranscriptScroll>): ReturnType<typeof keyHandlers.onTranscriptScroll> {
-		return keyHandlers.onTranscriptScroll.call(this, ...args) as ReturnType<typeof keyHandlers.onTranscriptScroll>;
-	}
-	loadOlderContextUi(...args: Parameters<typeof keyHandlers.loadOlderContextUi>): ReturnType<typeof keyHandlers.loadOlderContextUi> {
-		return keyHandlers.loadOlderContextUi.call(this, ...args) as ReturnType<typeof keyHandlers.loadOlderContextUi>;
-	}
-	addCacheWarmingUsage(...args: Parameters<typeof keyHandlers.addCacheWarmingUsage>): ReturnType<typeof keyHandlers.addCacheWarmingUsage> {
-		return keyHandlers.addCacheWarmingUsage.call(this, ...args) as ReturnType<typeof keyHandlers.addCacheWarmingUsage>;
-	}
-	addCompactionCostNotice(...args: Parameters<typeof keyHandlers.addCompactionCostNotice>): ReturnType<typeof keyHandlers.addCompactionCostNotice> {
-		return keyHandlers.addCompactionCostNotice.call(this, ...args) as ReturnType<typeof keyHandlers.addCompactionCostNotice>;
-	}
-	maybeShowThinkingDropNotice(...args: Parameters<typeof keyHandlers.maybeShowThinkingDropNotice>): ReturnType<typeof keyHandlers.maybeShowThinkingDropNotice> {
-		return keyHandlers.maybeShowThinkingDropNotice.call(this, ...args) as ReturnType<typeof keyHandlers.maybeShowThinkingDropNotice>;
-	}
-	maybeShowCacheMissNotice(...args: Parameters<typeof keyHandlers.maybeShowCacheMissNotice>): ReturnType<typeof keyHandlers.maybeShowCacheMissNotice> {
-		return keyHandlers.maybeShowCacheMissNotice.call(this, ...args) as ReturnType<typeof keyHandlers.maybeShowCacheMissNotice>;
-	}
-	addCacheMissNotice(...args: Parameters<typeof keyHandlers.addCacheMissNotice>): ReturnType<typeof keyHandlers.addCacheMissNotice> {
-		return keyHandlers.addCacheMissNotice.call(this, ...args) as ReturnType<typeof keyHandlers.addCacheMissNotice>;
-	}
-	renderInitialMessages(...args: Parameters<typeof keyHandlers.renderInitialMessages>): ReturnType<typeof keyHandlers.renderInitialMessages> {
-		return keyHandlers.renderInitialMessages.call(this, ...args) as ReturnType<typeof keyHandlers.renderInitialMessages>;
-	}
-	renderProjectTrustWarningIfNeeded(...args: Parameters<typeof keyHandlers.renderProjectTrustWarningIfNeeded>): ReturnType<typeof keyHandlers.renderProjectTrustWarningIfNeeded> {
-		return keyHandlers.renderProjectTrustWarningIfNeeded.call(this, ...args) as ReturnType<typeof keyHandlers.renderProjectTrustWarningIfNeeded>;
-	}
-	getUserInput(...args: Parameters<typeof keyHandlers.getUserInput>): ReturnType<typeof keyHandlers.getUserInput> {
-		return keyHandlers.getUserInput.call(this, ...args) as ReturnType<typeof keyHandlers.getUserInput>;
-	}
-	rebuildChatFromMessages(...args: Parameters<typeof keyHandlers.rebuildChatFromMessages>): ReturnType<typeof keyHandlers.rebuildChatFromMessages> {
-		return keyHandlers.rebuildChatFromMessages.call(this, ...args) as ReturnType<typeof keyHandlers.rebuildChatFromMessages>;
-	}
-	handleCtrlC(...args: Parameters<typeof keyHandlers.handleCtrlC>): ReturnType<typeof keyHandlers.handleCtrlC> {
-		return keyHandlers.handleCtrlC.call(this, ...args) as ReturnType<typeof keyHandlers.handleCtrlC>;
-	}
-	handleCtrlD(...args: Parameters<typeof keyHandlers.handleCtrlD>): ReturnType<typeof keyHandlers.handleCtrlD> {
-		return keyHandlers.handleCtrlD.call(this, ...args) as ReturnType<typeof keyHandlers.handleCtrlD>;
-	}
-	shutdown(...args: Parameters<typeof keyHandlers.shutdown>): ReturnType<typeof keyHandlers.shutdown> {
-		return keyHandlers.shutdown.call(this, ...args) as ReturnType<typeof keyHandlers.shutdown>;
-	}
-	emergencyTerminalExit(...args: Parameters<typeof keyHandlers.emergencyTerminalExit>): ReturnType<typeof keyHandlers.emergencyTerminalExit> {
-		return keyHandlers.emergencyTerminalExit.call(this, ...args) as ReturnType<typeof keyHandlers.emergencyTerminalExit>;
-	}
-	uncaughtCrash(...args: Parameters<typeof keyHandlers.uncaughtCrash>): ReturnType<typeof keyHandlers.uncaughtCrash> {
-		return keyHandlers.uncaughtCrash.call(this, ...args) as ReturnType<typeof keyHandlers.uncaughtCrash>;
-	}
-	checkShutdownRequested(...args: Parameters<typeof keyHandlers.checkShutdownRequested>): ReturnType<typeof keyHandlers.checkShutdownRequested> {
-		return keyHandlers.checkShutdownRequested.call(this, ...args) as ReturnType<typeof keyHandlers.checkShutdownRequested>;
-	}
-	registerSignalHandlers(...args: Parameters<typeof keyHandlers.registerSignalHandlers>): ReturnType<typeof keyHandlers.registerSignalHandlers> {
-		return keyHandlers.registerSignalHandlers.call(this, ...args) as ReturnType<typeof keyHandlers.registerSignalHandlers>;
-	}
-	unregisterSignalHandlers(...args: Parameters<typeof keyHandlers.unregisterSignalHandlers>): ReturnType<typeof keyHandlers.unregisterSignalHandlers> {
-		return keyHandlers.unregisterSignalHandlers.call(this, ...args) as ReturnType<typeof keyHandlers.unregisterSignalHandlers>;
-	}
-	handleCtrlZ(...args: Parameters<typeof keyHandlers.handleCtrlZ>): ReturnType<typeof keyHandlers.handleCtrlZ> {
-		return keyHandlers.handleCtrlZ.call(this, ...args) as ReturnType<typeof keyHandlers.handleCtrlZ>;
-	}
-	handleFollowUp(...args: Parameters<typeof keyHandlers.handleFollowUp>): ReturnType<typeof keyHandlers.handleFollowUp> {
-		return keyHandlers.handleFollowUp.call(this, ...args) as ReturnType<typeof keyHandlers.handleFollowUp>;
-	}
-	handleDequeue(...args: Parameters<typeof keyHandlers.handleDequeue>): ReturnType<typeof keyHandlers.handleDequeue> {
-		return keyHandlers.handleDequeue.call(this, ...args) as ReturnType<typeof keyHandlers.handleDequeue>;
-	}
-	updateEditorBorderColor(...args: Parameters<typeof keyHandlers.updateEditorBorderColor>): ReturnType<typeof keyHandlers.updateEditorBorderColor> {
-		return keyHandlers.updateEditorBorderColor.call(this, ...args) as ReturnType<typeof keyHandlers.updateEditorBorderColor>;
-	}
-	cycleThinkingLevel(...args: Parameters<typeof keyHandlers.cycleThinkingLevel>): ReturnType<typeof keyHandlers.cycleThinkingLevel> {
-		return keyHandlers.cycleThinkingLevel.call(this, ...args) as ReturnType<typeof keyHandlers.cycleThinkingLevel>;
-	}
-	cycleModel(...args: Parameters<typeof keyHandlers.cycleModel>): ReturnType<typeof keyHandlers.cycleModel> {
-		return keyHandlers.cycleModel.call(this, ...args) as ReturnType<typeof keyHandlers.cycleModel>;
-	}
-	toggleToolOutputExpansion(...args: Parameters<typeof keyHandlers.toggleToolOutputExpansion>): ReturnType<typeof keyHandlers.toggleToolOutputExpansion> {
-		return keyHandlers.toggleToolOutputExpansion.call(this, ...args) as ReturnType<typeof keyHandlers.toggleToolOutputExpansion>;
-	}
-	setToolsExpanded(...args: Parameters<typeof keyHandlers.setToolsExpanded>): ReturnType<typeof keyHandlers.setToolsExpanded> {
-		return keyHandlers.setToolsExpanded.call(this, ...args) as ReturnType<typeof keyHandlers.setToolsExpanded>;
-	}
-	updateThinkingBlockVisibility(...args: Parameters<typeof keyHandlers.updateThinkingBlockVisibility>): ReturnType<typeof keyHandlers.updateThinkingBlockVisibility> {
-		return keyHandlers.updateThinkingBlockVisibility.call(this, ...args) as ReturnType<typeof keyHandlers.updateThinkingBlockVisibility>;
-	}
-	toggleThinkingBlockVisibility(...args: Parameters<typeof keyHandlers.toggleThinkingBlockVisibility>): ReturnType<typeof keyHandlers.toggleThinkingBlockVisibility> {
-		return keyHandlers.toggleThinkingBlockVisibility.call(this, ...args) as ReturnType<typeof keyHandlers.toggleThinkingBlockVisibility>;
-	}
-	handleOpenExternalEditor(...args: Parameters<typeof keyHandlers.handleOpenExternalEditor>): ReturnType<typeof keyHandlers.handleOpenExternalEditor> {
-		return keyHandlers.handleOpenExternalEditor.call(this, ...args) as ReturnType<typeof keyHandlers.handleOpenExternalEditor>;
-	}
-	clearEditor(...args: Parameters<typeof uiHelpers.clearEditor>): ReturnType<typeof uiHelpers.clearEditor> {
-		return uiHelpers.clearEditor.call(this, ...args) as ReturnType<typeof uiHelpers.clearEditor>;
-	}
-	showError(...args: Parameters<typeof uiHelpers.showError>): ReturnType<typeof uiHelpers.showError> {
-		return uiHelpers.showError.call(this, ...args) as ReturnType<typeof uiHelpers.showError>;
-	}
-	showWarning(...args: Parameters<typeof uiHelpers.showWarning>): ReturnType<typeof uiHelpers.showWarning> {
-		return uiHelpers.showWarning.call(this, ...args) as ReturnType<typeof uiHelpers.showWarning>;
-	}
-	showPackageUpdateNotification(...args: Parameters<typeof uiHelpers.showPackageUpdateNotification>): ReturnType<typeof uiHelpers.showPackageUpdateNotification> {
-		return uiHelpers.showPackageUpdateNotification.call(this, ...args) as ReturnType<typeof uiHelpers.showPackageUpdateNotification>;
-	}
-	getAllQueuedMessages(...args: Parameters<typeof uiHelpers.getAllQueuedMessages>): ReturnType<typeof uiHelpers.getAllQueuedMessages> {
-		return uiHelpers.getAllQueuedMessages.call(this, ...args) as ReturnType<typeof uiHelpers.getAllQueuedMessages>;
-	}
-	clearAllQueues(...args: Parameters<typeof uiHelpers.clearAllQueues>): ReturnType<typeof uiHelpers.clearAllQueues> {
-		return uiHelpers.clearAllQueues.call(this, ...args) as ReturnType<typeof uiHelpers.clearAllQueues>;
-	}
-	updatePendingMessagesDisplay(...args: Parameters<typeof uiHelpers.updatePendingMessagesDisplay>): ReturnType<typeof uiHelpers.updatePendingMessagesDisplay> {
-		return uiHelpers.updatePendingMessagesDisplay.call(this, ...args) as ReturnType<typeof uiHelpers.updatePendingMessagesDisplay>;
-	}
-	restoreQueuedMessagesToEditor(...args: Parameters<typeof uiHelpers.restoreQueuedMessagesToEditor>): ReturnType<typeof uiHelpers.restoreQueuedMessagesToEditor> {
-		return uiHelpers.restoreQueuedMessagesToEditor.call(this, ...args) as ReturnType<typeof uiHelpers.restoreQueuedMessagesToEditor>;
-	}
-	queueCompactionMessage(...args: Parameters<typeof uiHelpers.queueCompactionMessage>): ReturnType<typeof uiHelpers.queueCompactionMessage> {
-		return uiHelpers.queueCompactionMessage.call(this, ...args) as ReturnType<typeof uiHelpers.queueCompactionMessage>;
-	}
-	isExtensionCommand(...args: Parameters<typeof uiHelpers.isExtensionCommand>): ReturnType<typeof uiHelpers.isExtensionCommand> {
-		return uiHelpers.isExtensionCommand.call(this, ...args) as ReturnType<typeof uiHelpers.isExtensionCommand>;
-	}
-	flushCompactionQueue(...args: Parameters<typeof uiHelpers.flushCompactionQueue>): ReturnType<typeof uiHelpers.flushCompactionQueue> {
-		return uiHelpers.flushCompactionQueue.call(this, ...args) as ReturnType<typeof uiHelpers.flushCompactionQueue>;
-	}
-	flushPendingBashComponents(...args: Parameters<typeof uiHelpers.flushPendingBashComponents>): ReturnType<typeof uiHelpers.flushPendingBashComponents> {
-		return uiHelpers.flushPendingBashComponents.call(this, ...args) as ReturnType<typeof uiHelpers.flushPendingBashComponents>;
-	}
-	clearEditorSlotDialogs(...args: Parameters<typeof selectors.clearEditorSlotDialogs>): ReturnType<typeof selectors.clearEditorSlotDialogs> {
-		return selectors.clearEditorSlotDialogs.call(this, ...args) as ReturnType<typeof selectors.clearEditorSlotDialogs>;
-	}
-	showSelector(...args: Parameters<typeof selectors.showSelector>): ReturnType<typeof selectors.showSelector> {
-		return selectors.showSelector.call(this, ...args) as ReturnType<typeof selectors.showSelector>;
-	}
-	showSettingsSelector(...args: Parameters<typeof selectors.showSettingsSelector>): ReturnType<typeof selectors.showSettingsSelector> {
-		return selectors.showSettingsSelector.call(this, ...args) as ReturnType<typeof selectors.showSettingsSelector>;
-	}
-	handleThinkingCommand(...args: Parameters<typeof selectors.handleThinkingCommand>): ReturnType<typeof selectors.handleThinkingCommand> {
-		return selectors.handleThinkingCommand.call(this, ...args) as ReturnType<typeof selectors.handleThinkingCommand>;
-	}
-	selectThinkingLevel(...args: Parameters<typeof selectors.selectThinkingLevel>): ReturnType<typeof selectors.selectThinkingLevel> {
-		return selectors.selectThinkingLevel.call(this, ...args) as ReturnType<typeof selectors.selectThinkingLevel>;
-	}
-	showThinkingSelector(...args: Parameters<typeof selectors.showThinkingSelector>): ReturnType<typeof selectors.showThinkingSelector> {
-		return selectors.showThinkingSelector.call(this, ...args) as ReturnType<typeof selectors.showThinkingSelector>;
-	}
-	handleModelCommand(...args: Parameters<typeof selectors.handleModelCommand>): ReturnType<typeof selectors.handleModelCommand> {
-		return selectors.handleModelCommand.call(this, ...args) as ReturnType<typeof selectors.handleModelCommand>;
-	}
-	findExactModelMatch(...args: Parameters<typeof selectors.findExactModelMatch>): ReturnType<typeof selectors.findExactModelMatch> {
-		return selectors.findExactModelMatch.call(this, ...args) as ReturnType<typeof selectors.findExactModelMatch>;
-	}
-	updateAvailableProviderCount(...args: Parameters<typeof selectors.updateAvailableProviderCount>): ReturnType<typeof selectors.updateAvailableProviderCount> {
-		return selectors.updateAvailableProviderCount.call(this, ...args) as ReturnType<typeof selectors.updateAvailableProviderCount>;
-	}
-	maybeWarnAboutAnthropicSubscriptionAuth(...args: Parameters<typeof selectors.maybeWarnAboutAnthropicSubscriptionAuth>): ReturnType<typeof selectors.maybeWarnAboutAnthropicSubscriptionAuth> {
-		return selectors.maybeWarnAboutAnthropicSubscriptionAuth.call(this, ...args) as ReturnType<typeof selectors.maybeWarnAboutAnthropicSubscriptionAuth>;
-	}
-	maybeSaveImplicitProjectTrustAfterReload(...args: Parameters<typeof selectors.maybeSaveImplicitProjectTrustAfterReload>): ReturnType<typeof selectors.maybeSaveImplicitProjectTrustAfterReload> {
-		return selectors.maybeSaveImplicitProjectTrustAfterReload.call(this, ...args) as ReturnType<typeof selectors.maybeSaveImplicitProjectTrustAfterReload>;
-	}
-	showTrustSelector(...args: Parameters<typeof selectors.showTrustSelector>): ReturnType<typeof selectors.showTrustSelector> {
-		return selectors.showTrustSelector.call(this, ...args) as ReturnType<typeof selectors.showTrustSelector>;
-	}
-	showModelSelector(...args: Parameters<typeof selectors.showModelSelector>): ReturnType<typeof selectors.showModelSelector> {
-		return selectors.showModelSelector.call(this, ...args) as ReturnType<typeof selectors.showModelSelector>;
-	}
-	showModelsSelector(...args: Parameters<typeof selectors.showModelsSelector>): ReturnType<typeof selectors.showModelsSelector> {
-		return selectors.showModelsSelector.call(this, ...args) as ReturnType<typeof selectors.showModelsSelector>;
-	}
-	showUserMessageSelector(...args: Parameters<typeof selectors.showUserMessageSelector>): ReturnType<typeof selectors.showUserMessageSelector> {
-		return selectors.showUserMessageSelector.call(this, ...args) as ReturnType<typeof selectors.showUserMessageSelector>;
-	}
-	handleCloneCommand(...args: Parameters<typeof selectors.handleCloneCommand>): ReturnType<typeof selectors.handleCloneCommand> {
-		return selectors.handleCloneCommand.call(this, ...args) as ReturnType<typeof selectors.handleCloneCommand>;
-	}
-	showTreeSelector(...args: Parameters<typeof selectors.showTreeSelector>): ReturnType<typeof selectors.showTreeSelector> {
-		return selectors.showTreeSelector.call(this, ...args) as ReturnType<typeof selectors.showTreeSelector>;
-	}
-	showSessionSelector(...args: Parameters<typeof selectors.showSessionSelector>): ReturnType<typeof selectors.showSessionSelector> {
-		return selectors.showSessionSelector.call(this, ...args) as ReturnType<typeof selectors.showSessionSelector>;
-	}
-	handleResumeSession(...args: Parameters<typeof selectors.handleResumeSession>): ReturnType<typeof selectors.handleResumeSession> {
-		return selectors.handleResumeSession.call(this, ...args) as ReturnType<typeof selectors.handleResumeSession>;
-	}
-	getLoginProviderOptions(...args: Parameters<typeof selectors.getLoginProviderOptions>): ReturnType<typeof selectors.getLoginProviderOptions> {
-		return selectors.getLoginProviderOptions.call(this, ...args) as ReturnType<typeof selectors.getLoginProviderOptions>;
-	}
-	getLogoutProviderOptions(...args: Parameters<typeof selectors.getLogoutProviderOptions>): ReturnType<typeof selectors.getLogoutProviderOptions> {
-		return selectors.getLogoutProviderOptions.call(this, ...args) as ReturnType<typeof selectors.getLogoutProviderOptions>;
-	}
-	findLoginProviderOptions(...args: Parameters<typeof selectors.findLoginProviderOptions>): ReturnType<typeof selectors.findLoginProviderOptions> {
-		return selectors.findLoginProviderOptions.call(this, ...args) as ReturnType<typeof selectors.findLoginProviderOptions>;
-	}
-	handleLoginCommand(...args: Parameters<typeof selectors.handleLoginCommand>): ReturnType<typeof selectors.handleLoginCommand> {
-		return selectors.handleLoginCommand.call(this, ...args) as ReturnType<typeof selectors.handleLoginCommand>;
-	}
-	startProviderLogin(...args: Parameters<typeof selectors.startProviderLogin>): ReturnType<typeof selectors.startProviderLogin> {
-		return selectors.startProviderLogin.call(this, ...args) as ReturnType<typeof selectors.startProviderLogin>;
-	}
-	showLoginAuthTypeSelector(...args: Parameters<typeof selectors.showLoginAuthTypeSelector>): ReturnType<typeof selectors.showLoginAuthTypeSelector> {
-		return selectors.showLoginAuthTypeSelector.call(this, ...args) as ReturnType<typeof selectors.showLoginAuthTypeSelector>;
-	}
-	showLoginProviderSelector(...args: Parameters<typeof selectors.showLoginProviderSelector>): ReturnType<typeof selectors.showLoginProviderSelector> {
-		return selectors.showLoginProviderSelector.call(this, ...args) as ReturnType<typeof selectors.showLoginProviderSelector>;
-	}
-	showOAuthSelector(...args: Parameters<typeof selectors.showOAuthSelector>): ReturnType<typeof selectors.showOAuthSelector> {
-		return selectors.showOAuthSelector.call(this, ...args) as ReturnType<typeof selectors.showOAuthSelector>;
-	}
-	completeProviderAuthentication(...args: Parameters<typeof selectors.completeProviderAuthentication>): ReturnType<typeof selectors.completeProviderAuthentication> {
-		return selectors.completeProviderAuthentication.call(this, ...args) as ReturnType<typeof selectors.completeProviderAuthentication>;
-	}
-	showAmbientAuthDialog(...args: Parameters<typeof selectors.showAmbientAuthDialog>): ReturnType<typeof selectors.showAmbientAuthDialog> {
-		return selectors.showAmbientAuthDialog.call(this, ...args) as ReturnType<typeof selectors.showAmbientAuthDialog>;
-	}
-	showApiKeyLoginDialog(...args: Parameters<typeof selectors.showApiKeyLoginDialog>): ReturnType<typeof selectors.showApiKeyLoginDialog> {
-		return selectors.showApiKeyLoginDialog.call(this, ...args) as ReturnType<typeof selectors.showApiKeyLoginDialog>;
-	}
-	showAuthSelect(...args: Parameters<typeof selectors.showAuthSelect>): ReturnType<typeof selectors.showAuthSelect> {
-		return selectors.showAuthSelect.call(this, ...args) as ReturnType<typeof selectors.showAuthSelect>;
-	}
-	showAuthPrompt(...args: Parameters<typeof selectors.showAuthPrompt>): ReturnType<typeof selectors.showAuthPrompt> {
-		return selectors.showAuthPrompt.call(this, ...args) as ReturnType<typeof selectors.showAuthPrompt>;
-	}
-	notifyAuthDialog(...args: Parameters<typeof selectors.notifyAuthDialog>): ReturnType<typeof selectors.notifyAuthDialog> {
-		return selectors.notifyAuthDialog.call(this, ...args) as ReturnType<typeof selectors.notifyAuthDialog>;
-	}
-	loginProvider(...args: Parameters<typeof selectors.loginProvider>): ReturnType<typeof selectors.loginProvider> {
-		return selectors.loginProvider.call(this, ...args) as ReturnType<typeof selectors.loginProvider>;
-	}
-	showLoginDialog(...args: Parameters<typeof selectors.showLoginDialog>): ReturnType<typeof selectors.showLoginDialog> {
-		return selectors.showLoginDialog.call(this, ...args) as ReturnType<typeof selectors.showLoginDialog>;
-	}
-	handleReloadCommand(...args: Parameters<typeof commands.handleReloadCommand>): ReturnType<typeof commands.handleReloadCommand> {
-		return commands.handleReloadCommand.call(this, ...args) as ReturnType<typeof commands.handleReloadCommand>;
-	}
-	handleExportCommand(...args: Parameters<typeof commands.handleExportCommand>): ReturnType<typeof commands.handleExportCommand> {
-		return commands.handleExportCommand.call(this, ...args) as ReturnType<typeof commands.handleExportCommand>;
-	}
-	getPathCommandArgument(...args: Parameters<typeof commands.getPathCommandArgument>): ReturnType<typeof commands.getPathCommandArgument> {
-		return commands.getPathCommandArgument.call(this, ...args) as ReturnType<typeof commands.getPathCommandArgument>;
-	}
-	handleImportCommand(...args: Parameters<typeof commands.handleImportCommand>): ReturnType<typeof commands.handleImportCommand> {
-		return commands.handleImportCommand.call(this, ...args) as ReturnType<typeof commands.handleImportCommand>;
-	}
-	handleCopyCommand(...args: Parameters<typeof commands.handleCopyCommand>): ReturnType<typeof commands.handleCopyCommand> {
-		return commands.handleCopyCommand.call(this, ...args) as ReturnType<typeof commands.handleCopyCommand>;
-	}
-	handleNameCommand(...args: Parameters<typeof commands.handleNameCommand>): ReturnType<typeof commands.handleNameCommand> {
-		return commands.handleNameCommand.call(this, ...args) as ReturnType<typeof commands.handleNameCommand>;
-	}
-	handleSessionCommand(...args: Parameters<typeof commands.handleSessionCommand>): ReturnType<typeof commands.handleSessionCommand> {
-		return commands.handleSessionCommand.call(this, ...args) as ReturnType<typeof commands.handleSessionCommand>;
-	}
-	getAppKeyDisplay(...args: Parameters<typeof commands.getAppKeyDisplay>): ReturnType<typeof commands.getAppKeyDisplay> {
-		return commands.getAppKeyDisplay.call(this, ...args) as ReturnType<typeof commands.getAppKeyDisplay>;
-	}
-	getEditorKeyDisplay(...args: Parameters<typeof commands.getEditorKeyDisplay>): ReturnType<typeof commands.getEditorKeyDisplay> {
-		return commands.getEditorKeyDisplay.call(this, ...args) as ReturnType<typeof commands.getEditorKeyDisplay>;
-	}
-	handleHotkeysCommand(...args: Parameters<typeof commands.handleHotkeysCommand>): ReturnType<typeof commands.handleHotkeysCommand> {
-		return commands.handleHotkeysCommand.call(this, ...args) as ReturnType<typeof commands.handleHotkeysCommand>;
-	}
-	handleClearCommand(...args: Parameters<typeof commands.handleClearCommand>): ReturnType<typeof commands.handleClearCommand> {
-		return commands.handleClearCommand.call(this, ...args) as ReturnType<typeof commands.handleClearCommand>;
-	}
-	handleDebugCommand(...args: Parameters<typeof commands.handleDebugCommand>): ReturnType<typeof commands.handleDebugCommand> {
-		return commands.handleDebugCommand.call(this, ...args) as ReturnType<typeof commands.handleDebugCommand>;
-	}
-	handleArminSaysHi(...args: Parameters<typeof commands.handleArminSaysHi>): ReturnType<typeof commands.handleArminSaysHi> {
-		return commands.handleArminSaysHi.call(this, ...args) as ReturnType<typeof commands.handleArminSaysHi>;
-	}
-	handleBashCommand(...args: Parameters<typeof commands.handleBashCommand>): ReturnType<typeof commands.handleBashCommand> {
-		return commands.handleBashCommand.call(this, ...args) as ReturnType<typeof commands.handleBashCommand>;
-	}
-	handleCompactCommand(...args: Parameters<typeof commands.handleCompactCommand>): ReturnType<typeof commands.handleCompactCommand> {
-		return commands.handleCompactCommand.call(this, ...args) as ReturnType<typeof commands.handleCompactCommand>;
-	}
-	stop(...args: Parameters<typeof commands.stop>): ReturnType<typeof commands.stop> {
-		return commands.stop.call(this, ...args) as ReturnType<typeof commands.stop>;
-	}
-	showExtensionCustom<T>(
-		factory: (
-			tui: TUI,
-			theme: Theme,
-			keybindings: KeybindingsManager,
-			done: (result: T) => void,
-		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
-		options?: {
-			overlay?: boolean;
-			overlayOptions?: OverlayOptions | (() => OverlayOptions);
-			onHandle?: (handle: OverlayHandle) => void;
-		},
-	): Promise<T> {
-		return extensionHost.showExtensionCustom.call(this, factory, options) as Promise<T>;
-	}
-	countDroppedThinkingBlocks(...args: Parameters<typeof keyHandlers.countDroppedThinkingBlocks>): ReturnType<typeof keyHandlers.countDroppedThinkingBlocks> {
-		return keyHandlers.countDroppedThinkingBlocks.call(this, ...args) as ReturnType<typeof keyHandlers.countDroppedThinkingBlocks>;
-	}
 }
-

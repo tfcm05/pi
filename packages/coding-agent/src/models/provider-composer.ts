@@ -113,6 +113,12 @@ export type AuthStatus = {
 	label?: string;
 };
 
+/**
+ * Deprecated alias for {@link clearConfigValueCache} — kept only for extension-API compatibility.
+ * The name was misleading: the function clears the whole config-value cache, not just API keys.
+ * Remove in the next major version.
+ * @deprecated Use `clearConfigValueCache()` instead.
+ */
 export const clearApiKeyCache = clearConfigValueCache;
 
 function getAllProviderModels(provider: Provider | undefined): readonly AnyModel[] {

@@ -2,7 +2,7 @@ import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve as nodeResolvePath, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnProcessSync } from "./child-process.ts";
+import { spawnSync } from "node:child_process";
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
@@ -112,7 +112,7 @@ export function formatPathRelativeToCwdOrAbsolute(filePath: string, cwd: string)
 
 export function markPathIgnoredByCloudSync(path: string): void {
 	if (process.platform !== "linux") return;
-	spawnProcessSync("setfattr", ["-n", "user.com.dropbox.ignored", "-v", "1", path], {
+	spawnSync("setfattr", ["-n", "user.com.dropbox.ignored", "-v", "1", path], {
 		encoding: "utf-8",
 		stdio: "ignore",
 	});

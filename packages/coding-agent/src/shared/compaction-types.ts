@@ -13,8 +13,8 @@ export interface FileOperations {
 	edited: Set<string>;
 }
 
-/** The compaction knobs that shape one summarization pass. */
-export interface CompactionSettings {
+/** The resolved compaction knobs for one summarization pass (after model overrides and defaults). */
+export interface ResolvedCompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
 	keepRecentTokens: number;
@@ -38,7 +38,7 @@ export interface CompactionPreparation {
 	/** File operations extracted from messagesToSummarize */
 	fileOps: FileOperations;
 	/** Compaction settings from settings.jsonl */
-	settings: CompactionSettings;
+	settings: ResolvedCompactionSettings;
 }
 
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */

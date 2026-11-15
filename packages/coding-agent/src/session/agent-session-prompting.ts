@@ -178,13 +178,13 @@ export async function session_startRun(
 	session: AgentSessionPromptingHost,
 	trigger: BeforeAgentStartTrigger, onStarted?: () => void
 ): Promise<void> {
-	session._isAgentRunActive = true;
-	session._agentRunAbortRequested = false;
+	session._run.isAgentRunActive = true;
+	session._run.agentRunAbortRequested = false;
 	let messages: AgentMessage[];
 	try {
 		messages = await session._prepareRun(trigger);
 	} catch (error) {
-		session._isAgentRunActive = false;
+		session._run.isAgentRunActive = false;
 		session._flushPendingBashMessages();
 		session._flushPendingCustomMessages();
 		session._resolveIdleWaitIfIdle();
@@ -197,26 +197,26 @@ export async function session_startRun(
 	onStarted?.();
 
 	// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
-	session._failedResponse = undefined;
+	session._run.failedResponse = undefined;
 	session._recordSelection();
 	// The run records the loadout in the transcript; restored tools that did not register by now
 	// are dropped, so a tool that never registers does not stay pending.
 	session._pendingToolNames.clear();
 	try {
 		await session.agent.prompt(messages);
-		while (!session._agentRunAbortRequested) {
+		while (!session._run.agentRunAbortRequested) {
 			if (await session._handlePostAgentRun()) {
-				if (session._agentRunAbortRequested) break;
+				if (session._run.agentRunAbortRequested) break;
 				await session.agent.continue();
 				continue;
 			}
-			if (session._agentRunAbortRequested || !(await session._runBeforeSettleBoundary())) break;
-			if (session._agentRunAbortRequested) break;
+			if (session._run.agentRunAbortRequested || !(await session._runBeforeSettleBoundary())) break;
+			if (session._run.agentRunAbortRequested) break;
 			await session.agent.continue();
 		}
 	} finally {
-		if (session._agentRunAbortRequested) session._finishCancelledRetry();
-		session._failedResponse = undefined;
+		if (session._run.agentRunAbortRequested) session._finishCancelledRetry();
+		session._run.failedResponse = undefined;
 		session._runSystemPromptOptions = undefined;
 		session._flushPendingBashMessages();
 		session._flushPendingCustomMessages();
@@ -267,8 +267,8 @@ export async function session_prepareRun(
 		});
 	}
 	// Inject any pending "nextTurn" messages as context alongside the starting message
-	messages.push(...session._pendingNextTurnMessages);
-	session._pendingNextTurnMessages = [];
+	messages.push(...session._queue.pendingNextTurnMessages);
+	session._queue.pendingNextTurnMessages = [];
 	for (const msg of result.messages) {
 		messages.push({
 			role: "custom",
@@ -343,8 +343,8 @@ export async function sessionPrompt(
 	session: AgentSessionPromptingHost,
 	text: string, options?: PromptOptions
 ): Promise<void> {
-	if (session._isEmittingAgentSettled) {
-		session._deferredSettledActions.push(async () => await session.prompt(text, options));
+	if (session._run.isEmittingAgentSettled) {
+		session._run.deferredSettledActions.push(async () => await session.prompt(text, options));
 		return;
 	}
 	const expandPromptTemplates = options?.expandPromptTemplates ?? true;
@@ -360,7 +360,7 @@ export async function sessionPrompt(
 		}
 	}
 
-	if (session._compactionAbortController !== undefined) {
+	if (session._recovery.compactionAbortController !== undefined) {
 		throw new Error(
 			"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
 		);

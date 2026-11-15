@@ -44,22 +44,64 @@ export { clearApiKeyCache } from "./provider-composer.ts";
 /**
  * Synchronous compatibility facade exposed to extensions.
  * Coding-agent internals use ModelRuntime directly.
+ *
+ * The constructor signature (`constructor(runtime: ModelRuntime)`) and the set of public methods
+ * are ABI: extensions receive this instance as `ctx.modelRegistry` and installed extensions may
+ * call any of its methods. Methods with pure pass-through semantics are `declare` fields (no
+ * runtime code); the constructor installs a Proxy that forwards them to the runtime, so the class
+ * body only carries the methods with real semantics.
  */
 export class ModelRegistry {
 	private readonly runtime: ModelRuntime;
 
 	constructor(runtime: ModelRuntime) {
 		this.runtime = runtime;
+		return new Proxy(this, {
+			get(target, property, receiver) {
+				const own = Reflect.get(target, property, receiver) as unknown;
+				if (own !== undefined || typeof property !== "string") return own;
+				const forwarded = Reflect.get(target.runtime, property) as unknown;
+				return typeof forwarded === "function" ? (forwarded as (...args: unknown[]) => unknown).bind(target.runtime) : forwarded;
+			},
+		});
 	}
 
-	/** Reload models.json asynchronously. Await before making synchronous registry reads. */
-	refresh(options?: ModelsRefreshOptions): Promise<ModelsRefreshResult> {
-		return this.runtime.refresh(options);
-	}
+	// --- Pass-through methods (forwarded to the runtime by the Proxy) ---
+	declare refresh: (options?: ModelsRefreshOptions) => Promise<ModelsRefreshResult>;
+	declare getError: () => string | undefined;
+	declare getProviderAuthStatus: (provider: string) => AuthStatus;
+	declare getProvider: (provider: string) => Provider | undefined;
+	declare stream: <TApi extends Api>(
+		model: Model<TApi>,
+		context: Context,
+		options?: ModelsApiStreamOptions<TApi>,
+	) => AssistantMessageEventStream;
+	declare streamSimple: (model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions) => AssistantMessageEventStream;
+	declare complete: <TApi extends Api>(
+		model: Model<TApi>,
+		context: Context,
+		options?: ModelsApiStreamOptions<TApi>,
+	) => Promise<AssistantMessage>;
+	declare getModelsOfType: <TType extends ModelType>(type: TType, provider?: string) => readonly ModelTypeMap[TType][];
+	declare getAvailableOfType: <TType extends ModelType>(
+		type: TType,
+		provider?: string,
+		options?: AuthOperationOptions,
+	) => Promise<readonly ModelTypeMap[TType][]>;
+	declare getModelOfType: <TType extends ModelType>(type: TType, provider: string, modelId: string) => ModelTypeMap[TType] | undefined;
+	declare classify: (
+		model: ClassifierModel<ClassifierApi>,
+		context: ClassifierContext,
+		options?: ModelsClassifierOptions,
+	) => Promise<ClassifierResult>;
+	declare generateImages: (model: ImageModel<ImageApi>, context: ImagesContext, options?: ModelsImagesOptions) => Promise<AssistantImages>;
+	declare unregisterProvider: (providerName: string) => void;
+	declare unregisterVirtualModel: (providerName: string, id: string) => void;
+	declare getRegisteredProviderConfig: (providerName: string) => ProviderConfigInput | undefined;
+	declare getRegisteredNativeProvider: (providerName: string) => Provider | undefined;
+	declare getRegisteredProviderIds: () => readonly string[];
 
-	getError(): string | undefined {
-		return this.runtime.getError();
-	}
+	// --- Methods with real semantics ---
 
 	getAll(): Model<Api>[] {
 		return [...this.runtime.getModels()];
@@ -74,11 +116,7 @@ export class ModelRegistry {
 	}
 
 	/** Find a model of a non-chat type, e.g. `findOfType("classifier", "typesafe", "jev-latest")`. */
-	findOfType<TType extends ModelType>(
-		type: TType,
-		provider: string,
-		modelId: string,
-	): ModelTypeMap[TType] | undefined {
+	findOfType<TType extends ModelType>(type: TType, provider: string, modelId: string): ModelTypeMap[TType] | undefined {
 		return this.runtime.getModelOfType(type, provider, modelId);
 	}
 
@@ -117,76 +155,6 @@ export class ModelRegistry {
 		}
 	}
 
-	getProviderAuthStatus(provider: string): AuthStatus {
-		return this.runtime.getProviderAuthStatus(provider);
-	}
-
-	getProvider(provider: string): Provider | undefined {
-		return this.runtime.getProvider(provider);
-	}
-
-	/** Stream through the configured provider with request-time authentication. */
-	stream<TApi extends Api>(
-		model: Model<TApi>,
-		context: Context,
-		options?: ModelsApiStreamOptions<TApi>,
-	): AssistantMessageEventStream {
-		return this.runtime.stream(model, context, options);
-	}
-
-	/** Stream with provider-neutral options and request-time authentication. */
-	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
-		return this.runtime.streamSimple(model, context, options);
-	}
-
-	complete<TApi extends Api>(
-		model: Model<TApi>,
-		context: Context,
-		options?: ModelsApiStreamOptions<TApi>,
-	): Promise<AssistantMessage> {
-		return this.runtime.complete(model, context, options);
-	}
-
-	/** Every known model of a type (chat, image, classifier), optionally for one provider. */
-	getModelsOfType<TType extends ModelType>(type: TType, provider?: string): readonly ModelTypeMap[TType][] {
-		return this.runtime.getModelsOfType(type, provider);
-	}
-
-	/** Models of a type whose provider has working credentials. */
-	getAvailableOfType<TType extends ModelType>(
-		type: TType,
-		provider?: string,
-		options?: AuthOperationOptions,
-	): Promise<readonly ModelTypeMap[TType][]> {
-		return this.runtime.getAvailableOfType(type, provider, options);
-	}
-
-	getModelOfType<TType extends ModelType>(
-		type: TType,
-		provider: string,
-		modelId: string,
-	): ModelTypeMap[TType] | undefined {
-		return this.runtime.getModelOfType(type, provider, modelId);
-	}
-
-	/** Classify structured state with request-time authentication. Never rejects. */
-	classify(
-		model: ClassifierModel<ClassifierApi>,
-		context: ClassifierContext,
-		options?: ModelsClassifierOptions,
-	): Promise<ClassifierResult> {
-		return this.runtime.classify(model, context, options);
-	}
-
-	/** Generate images with request-time authentication. Never rejects. */
-	generateImages(
-		model: ImageModel<ImageApi>,
-		context: ImagesContext,
-		options?: ModelsImagesOptions,
-	): Promise<AssistantImages> {
-		return this.runtime.generateImages(model, context, options);
-	}
-
 	getProviderDisplayName(provider: string): string {
 		return this.runtime.getProvider(provider)?.name ?? provider;
 	}
@@ -218,27 +186,7 @@ export class ModelRegistry {
 		this.runtime.registerNativeProvider(providerOrName);
 	}
 
-	unregisterProvider(providerName: string): void {
-		this.runtime.unregisterProvider(providerName);
-	}
-
 	registerVirtualModel(definition: VirtualModelDefinition): void {
 		this.runtime.registerVirtualModel(definition);
-	}
-
-	unregisterVirtualModel(providerName: string, id: string): void {
-		this.runtime.unregisterVirtualModel(providerName, id);
-	}
-
-	getRegisteredProviderConfig(providerName: string): ProviderConfigInput | undefined {
-		return this.runtime.getRegisteredProviderConfig(providerName);
-	}
-
-	getRegisteredNativeProvider(providerName: string): Provider | undefined {
-		return this.runtime.getRegisteredNativeProvider(providerName);
-	}
-
-	getRegisteredProviderIds(): readonly string[] {
-		return this.runtime.getRegisteredProviderIds();
 	}
 }

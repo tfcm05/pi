@@ -1,16 +1,21 @@
 import { parentPort } from "node:worker_threads";
-import {
-	IMAGE_RESIZE_WORKER_RESPONSE_TYPE,
-	type ImageResizeOptions,
-	type ResizeImageWorkerResponse,
-	resizeImageInProcess,
-} from "./image-resize-core.ts";
+import { type ImageResizeOptions, type ResizedImage, resizeImageInProcess } from "./image-resize.ts";
+
+/**
+ * Worker reply tag. Kept in sync with `image-resize.ts`; Node posts its own messages on the worker
+ * channel (for example under `node --watch`), so replies must be identifiable.
+ */
+const IMAGE_RESIZE_WORKER_RESPONSE_TYPE = "pi:image-resize-response";
 
 interface ResizeImageWorkerRequest {
 	inputBytes: Uint8Array;
 	mimeType: string;
 	options?: ImageResizeOptions;
 }
+
+type ResizeImageWorkerResponse =
+	| { type: typeof IMAGE_RESIZE_WORKER_RESPONSE_TYPE; result: ResizedImage | null }
+	| { type: typeof IMAGE_RESIZE_WORKER_RESPONSE_TYPE; error: string };
 
 function isResizeImageWorkerRequest(value: unknown): value is ResizeImageWorkerRequest {
 	if (!value || typeof value !== "object") return false;

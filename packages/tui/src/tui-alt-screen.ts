@@ -24,15 +24,17 @@ import {
 import { getLayoutNode } from "./layout-node.ts";
 import type { Terminal } from "./terminal.ts";
 import {
-	deleteAllKittyImages,
 	deleteAllKittyPlacements,
-	deleteKittyImage,
 	getCapabilities,
-	getKittyImagePlacement,
 	getKittyImagePlacementRows,
 	type ImageProtocol,
 	isImageLine,
 } from "./terminal-image.ts";
+import {
+	type CachedKittyImage,
+	deleteKittyImagesForProtocol,
+	prepareKittyScreen,
+} from "./kitty-image-lifecycle.ts";
 import {
 	type Component,
 	Container,
@@ -77,21 +79,12 @@ const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 const OSC133_PROMPT_START = /^\x1b\]133;A(?:\x07|\x1b\\)/;
 const PAGE_SCROLL_OVERLAP = 4;
 const ALT_WHEEL_SCROLL_MULTIPLIER = 5;
-const MAX_CACHED_OFFSCREEN_KITTY_IMAGES = 16;
-const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES = 32 * 1024 * 1024;
-const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES = 64 * 1024 * 1024;
 const DOUBLE_CLICK_INTERVAL_MS = 500;
 const COPY_ERROR_FLASH_DURATION_MS = 5000;
 // Regular mode delegates double-click selection to the terminal emulator. Fullscreen owns mouse selection,
 // so mirror common terminal word-selection behavior by keeping paths and kebab-case tokens whole.
 const TERMINAL_WORD_SELECTION_JOINERS = new Set(["/", "-"]);
 const wordSegmenter = getWordSegmenter();
-
-interface CachedKittyImage {
-	transmissionGeneration: number;
-	transmissionBytes: number;
-	estimatedDecodedBytes: number;
-}
 
 interface SelectionPoint {
 	row: number;
@@ -458,57 +451,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private deleteKittyImages(): string {
-		return this.imageProtocol === "kitty" ? deleteAllKittyImages() : "";
+		return deleteKittyImagesForProtocol(this.imageProtocol);
 	}
 
 	private prepareKittyScreen(screen: string[]): { lines: string[]; evictedImageDeletion: string } {
-		const visibleImageIds = new Set<number>();
-		const lines = screen.map((line) => {
-			const placement = getKittyImagePlacement(line);
-			if (!placement) return line;
-			visibleImageIds.add(placement.imageId);
-
-			const cachedImage = this.uploadedKittyImages.get(placement.imageId);
-			const nextCachedImage = {
-				transmissionGeneration: placement.transmissionGeneration,
-				transmissionBytes: placement.transmissionBytes,
-				estimatedDecodedBytes: placement.estimatedDecodedBytes,
-			};
-			if (cachedImage) this.uploadedKittyImages.delete(placement.imageId);
-			this.uploadedKittyImages.set(placement.imageId, nextCachedImage);
-
-			return cachedImage?.transmissionGeneration === placement.transmissionGeneration
-				? placement.replacementLine
-				: line;
-		});
-
-		let cachedOffscreenImageCount = 0;
-		let cachedOffscreenTransmissionBytes = 0;
-		let cachedOffscreenDecodedBytes = 0;
-		for (const [imageId, cachedImage] of this.uploadedKittyImages) {
-			if (visibleImageIds.has(imageId)) continue;
-			cachedOffscreenImageCount += 1;
-			cachedOffscreenTransmissionBytes += cachedImage.transmissionBytes;
-			cachedOffscreenDecodedBytes += cachedImage.estimatedDecodedBytes;
-		}
-
-		let evictedImageDeletion = "";
-		for (const [imageId, cachedImage] of this.uploadedKittyImages) {
-			if (
-				cachedOffscreenImageCount <= MAX_CACHED_OFFSCREEN_KITTY_IMAGES &&
-				cachedOffscreenTransmissionBytes <= MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES &&
-				cachedOffscreenDecodedBytes <= MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES
-			) {
-				break;
-			}
-			if (visibleImageIds.has(imageId)) continue;
-			evictedImageDeletion += deleteKittyImage(imageId);
-			this.uploadedKittyImages.delete(imageId);
-			cachedOffscreenImageCount -= 1;
-			cachedOffscreenTransmissionBytes -= cachedImage.transmissionBytes;
-			cachedOffscreenDecodedBytes -= cachedImage.estimatedDecodedBytes;
-		}
-		return { lines, evictedImageDeletion };
+		return prepareKittyScreen(screen, this.uploadedKittyImages);
 	}
 
 	protected override resetRenderState(): void {

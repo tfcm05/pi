@@ -1,5 +1,5 @@
 import { getCapabilities, type ImageTranscoder, setImageTranscoder } from "pi-tui";
-import { applyExifOrientation } from "./exif-orientation.ts";
+import { applyExifOrientation } from "./image-resize.ts";
 import { loadPhoton } from "./photon.ts";
 
 type Photon = NonNullable<Awaited<ReturnType<typeof loadPhoton>>>;

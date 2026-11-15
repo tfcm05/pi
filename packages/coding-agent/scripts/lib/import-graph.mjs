@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-/** Strip comments; the scanners below work line-wise on the result. */
+/** Strip comments; edge scanners fold line breaks before matching (see edgesOf). */
 export const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 
 /**
@@ -16,20 +16,18 @@ export const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").rep
  */
 export function edgesOf(text) {
 	const out = [];
-	for (const line of stripComments(text).split("\n")) {
-		const sideEffect = line.match(/^\s*import\s+["'](\.[^"']+)["']\s*;/);
-		if (sideEffect) {
-			out.push({ spec: sideEffect[1], kind: "runtime" });
-			continue;
-		}
-		const from = line.match(/^\s*(?:import|export)\s+(type\s+)?[^;]*?\sfrom\s+["'](\.[^"']+)["']/);
-		if (from) {
-			out.push({ spec: from[2], kind: from[1] ? "type" : "runtime" });
-			continue;
-		}
-		const dynamic = line.match(/(?<!\btypeof\s*)\bimport\s*\(\s*["'](\.[^"']+)["']\s*\)/);
-		if (dynamic) out.push({ spec: dynamic[1], kind: "runtime", dynamic: true });
+	// Fold line breaks BEFORE matching: `import {\n A,\n B,\n} from "./x.ts"` spans lines and
+	// line-wise scanning used to miss it entirely (~200 such edges in src/). Specifiers come
+	// from string literals, so folding newlines into spaces cannot corrupt a match.
+	const flat = stripComments(text).replace(/\\\r?\n/g, " ").replace(/[\t ]*\r?\n[\t ]*/g, " ");
+	const sideEffect = /(?<![\w$."'])(?<!\btype\s)\bimport\s*["'](\.[^"']+)['"]/g;
+	for (const m of flat.matchAll(sideEffect)) out.push({ spec: m[1], kind: "runtime" });
+	const fromRe = /(?<![\w$."'])(?:import|export)\s+(type\s+)?[\w$*{},\s]+?\s*from\s*["'](\.[^"']+)['"]/g;
+	for (const m of flat.matchAll(fromRe)) {
+		out.push({ spec: m[2], kind: m[1] ? "type" : "runtime" });
 	}
+	const dynamic = /(?<!\btypeof\s*)\bimport\s*\(\s*["'](\.[^"']+)['"]\s*\)/g;
+	for (const m of flat.matchAll(dynamic)) out.push({ spec: m[1], kind: "runtime", dynamic: true });
 	return out;
 }
 

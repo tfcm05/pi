@@ -22,14 +22,45 @@ import * as bundledTypeboxValue from "typebox/value";
  * The bound namespace is the superset entry (root contract ∪ long tail), so the
  * committed keep.json can never strand an extension at runtime.
  *
- * `bindCodingAgentModule` is called from `getVirtualModules()` after both sides
- * have finished evaluating, using the already-loaded host entry.
+ * have finished evaluating, using the namespace returned by the provider that a
+ * root entry registered via `setExtensionHostProvider` (or directly by tests).
  */
 let bundledPiCodingAgent: object | undefined;
+
+/**
+ * Deferred provider for the host namespace, registered by the process entry points that are
+ * allowed to import `api/` (root entries: cli.ts, rpc-entry.ts, src/index.ts). Keeping the
+ * provider out of core removes the last core → api edge: the loader no longer imports the
+ * entry itself, it only asks the registered provider when an extension actually resolves
+ * `pi-coding-agent`. The import stays lazy (an arrow returning a dynamic `import()`), so
+ * cold paths (print / rpc) still never evaluate the API surface.
+ */
+let hostProvider: (() => Promise<object>) | undefined;
+
+/** Register the lazy provider that resolves the host `pi-coding-agent` namespace. Last registration wins. */
+export function setExtensionHostProvider(provider: () => Promise<object>): void {
+	hostProvider = provider;
+}
 
 /** Bind the host coding-agent namespace once the host graph is ready. */
 export function bindCodingAgentModule(moduleNamespace: object): void {
 	bundledPiCodingAgent = moduleNamespace;
+}
+
+/** True once the host namespace is bound (by provider or direct bind). */
+export function isHostBound(): boolean {
+	return bundledPiCodingAgent !== undefined;
+}
+
+/** Resolve and bind the host namespace through the registered provider. Throws if none is registered. */
+export async function bindHostViaProvider(): Promise<void> {
+	if (bundledPiCodingAgent) return;
+	if (!hostProvider) {
+		throw new Error(
+			"No extension host provider registered. Import the package root ('pi-coding-agent') or run through the pi CLI so the host namespace is bound before loading extensions.",
+		);
+	}
+	bindCodingAgentModule(await hostProvider());
 }
 
 function codingAgentModule(): object {

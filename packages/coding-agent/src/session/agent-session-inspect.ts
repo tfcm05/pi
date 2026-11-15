@@ -86,7 +86,7 @@ export async function sessionNavigateTree(session: AgentSessionInspectHost, targ
 	};
 
 	// Set up abort controller for summarization
-	session._branchSummaryAbortController = new AbortController();
+	session._recovery.branchSummaryAbortController = new AbortController();
 
 	try {
 		let extensionSummary: { summary: string; details?: unknown; usage?: Usage } | undefined;
@@ -97,7 +97,7 @@ export async function sessionNavigateTree(session: AgentSessionInspectHost, targ
 			const result = (await session._extensionRunner.emit({
 				type: "session_before_tree",
 				preparation,
-				signal: session._branchSummaryAbortController.signal,
+				signal: session._recovery.branchSummaryAbortController.signal,
 			})) as SessionBeforeTreeResult | undefined;
 
 			if (result?.cancel) {
@@ -126,7 +126,7 @@ export async function sessionNavigateTree(session: AgentSessionInspectHost, targ
 		let summaryDetails: unknown;
 		let summaryUsage: Usage | undefined;
 		if (options.summarize && entriesToSummarize.length > 0 && !extensionSummary) {
-			const signal = session._branchSummaryAbortController.signal;
+			const signal = session._recovery.branchSummaryAbortController.signal;
 			const branchSummarySettings = session.settingsManager.getBranchSummarySettings();
 			const result = await generateBranchSummary(entriesToSummarize, {
 				...(await session._getSummarizationRequestAuth(session.model!, signal)),
@@ -221,7 +221,7 @@ export async function sessionNavigateTree(session: AgentSessionInspectHost, targ
 
 		return { editorText, cancelled: false, summaryEntry };
 	} finally {
-		session._branchSummaryAbortController = undefined;
+		session._recovery.branchSummaryAbortController = undefined;
 		session._resolveIdleWaitIfIdle();
 	}
 }

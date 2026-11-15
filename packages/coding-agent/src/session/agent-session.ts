@@ -51,8 +51,8 @@ import {
 	type Usage,
 } from "pi-ai";
 import { resetApiProviders, streamSimple } from "pi-ai/compat";
-import { sleep } from "../utils/sleep.ts";
-import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
+import { sleep } from "pi-ai/utils/sleep";
+import { normalizeToolResultImages } from "../utils/image-process.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "../models/auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "../tools/bash-executor.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "../models/observability/cache-warmer.ts";
@@ -77,11 +77,7 @@ import {
 	type BoundaryContextPreview,
 	type ContextUsage,
 	type ExecuteToolOptions,
-	type ExtensionCommandContextActions,
-	type ExtensionErrorListener,
-	type ExtensionMode,
 	ExtensionRunner,
-	type ExtensionUIContext,
 	type InputSource,
 	type MessageEndEvent,
 	type MessageStartEvent,
@@ -92,7 +88,6 @@ import {
 	type SessionBoundaryDraft,
 	type SessionCompactFailedEvent,
 	type SessionStartEvent,
-	type ShutdownHandler,
 	type ToolDefinition,
 	type ToolExecutionEndEvent,
 	type ToolExecutionStartEvent,
@@ -284,121 +279,85 @@ import {
 	sessionGetSteeringMessages,
 	sessionGetFollowUpMessages,
 } from "./agent-session-queue.ts";
-import type {
-	AgentSessionBashHost,
-	AgentSessionToolsHost,
-	AgentSessionExtensionsHost,
-	AgentSessionPromptingHost,
-	AgentSessionBoundaryHost,
-	AgentSessionCompactionHost,
-	AgentSessionQueueHost,
-} from "./agent-session-host.ts";
+import { createAgentSessionState } from "./agent-session-state.ts";
 
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
 
-	private _scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
+	_scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
 
 	// Event subscription state
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
-	private _isAgentRunActive = false;
-	private _agentRunAbortRequested = false;
-	private _idleWaitPromise: Promise<void> | undefined;
-	private _resolveIdleWait: (() => void) | undefined;
 
-	/** Tracks pending steering messages for UI display. Removed when delivered. */
-	private _steeringMessages: string[] = [];
-	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
-	private _followUpMessages: string[] = [];
-	/** Messages queued to be included with the next user prompt as context ("asides"). */
-	private _pendingNextTurnMessages: CustomMessage[] = [];
-	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
-	private _pendingCustomMessages: CustomMessage[] = [];
+	/** Grouped per-ownership state (§2.1) — see agent-session-state.ts for the ownership map. */
+	readonly _state = createAgentSessionState();
+	/** Run lifecycle state (§2.1 run group). */
+	get _run() {
+		return this._state.run;
+	}
+	/** Pending-message queues (§2.1 queue group). */
+	get _queue() {
+		return this._state.queue;
+	}
+	/** Recovery task abort handles (§2.1 recovery group). */
+	get _recovery() {
+		return this._state.recovery;
+	}
+	/** message→entry mapping side channel (§2.1 mapping group). */
+	get _mapping() {
+		return this._state.mapping;
+	}
+	/** Extension callback bindings (§2.1 ext group). */
+	get _ext() {
+		return this._state.extension;
+	}
 
-	// Compaction state
-	private _compactionAbortController: AbortController | undefined = undefined;
-	private _autoCompactionAbortController: AbortController | undefined = undefined;
-	private _overflowRecoveryAttempted = false;
-
-	// Branch summarization state
-	private _branchSummaryAbortController: AbortController | undefined = undefined;
-
-	// Retry state
-	private _retryAbortController: AbortController | undefined = undefined;
-	private _retryAttempt = 0;
-	/**
-	 * Failed response that the next request repeats, set by auto-retry and overflow recovery. The
-	 * retry is routed with it as `failed`, since the context no longer contains it.
-	 */
-	private _failedResponse: AssistantMessage | undefined;
-
-	// Bash execution state
-	private readonly _bashAbortControllers = new Set<AbortController>();
-	private _pendingBashMessages: BashExecutionMessage[] = [];
-
-	// Extension system
-	private _extensionRunner!: ExtensionRunner;
-	private _turnIndex = 0;
-	private readonly _entryIdsByMessage = new WeakMap<object, string>();
-	private readonly _boundaryDispatchedMessages = new WeakSet<object>();
-	private _lastAssistantMessage: AssistantMessage | undefined;
-	private _lastActivityOutcome: AgentActivityOutcome = "completed";
-	private _isBeforeSettle = false;
-	private _abortDuringBeforeSettle = false;
-	private _isEmittingAgentSettled = false;
-	private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
-
-	private _resourceLoader: ResourceLoader;
-	private _customTools: ToolDefinition[];
-	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
-	private _cwd: string;
+	_resourceLoader: ResourceLoader;
+	_customTools: ToolDefinition[];
+	_baseToolDefinitions: Map<string, ToolDefinition> = new Map();
+	_cwd: string;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
+	/** Extension runner; replaced wholesale on extension reload (see `reloadExtensions()`). */
+	_extensionRunner!: ExtensionRunner;
 	private _initialActiveToolNames?: string[];
 	/**
 	 * Tools of the restored or reloaded loadout that are not registered yet, such as tools of MCP
 	 * servers that are still connecting. They are activated when they are registered, and dropped when
 	 * `setActiveToolsByName()` deactivates a tool or the next agent run starts.
 	 */
-	private _pendingToolNames = new Set<string>();
+	_pendingToolNames = new Set<string>();
 	private _usesDefaultTools: boolean;
 	private _defaultToolModifiers: string[];
 	/** Matches the `--tools` entries: tool names or patterns. */
-	private _allowedTools?: (name: string) => boolean;
+	_allowedTools?: (name: string) => boolean;
 	/**
 	 * Whether the allowlist filters MCP tools: it is empty (`--no-tools`) or names an MCP tool
 	 * (`mcp__*`). Otherwise it keeps MCP tools registered for codemode and tool_search.
 	 */
-	private _allowlistFiltersMcp = false;
-	private _excludedTools?: (name: string) => boolean;
+	_allowlistFiltersMcp = false;
+	_excludedTools?: (name: string) => boolean;
 	private _baseToolsOverride?: Record<string, AgentTool>;
-	private _sessionStartEvent: SessionStartEvent;
-	private _extensionUIContext?: ExtensionUIContext;
-	private _extensionMode: ExtensionMode = "print";
-	private _extensionCommandContextActions?: ExtensionCommandContextActions;
-	private _extensionAbortHandler?: () => void;
-	private _extensionShutdownHandler?: ShutdownHandler;
-	private _extensionErrorListener?: ExtensionErrorListener;
-	private _extensionErrorUnsubscriber?: () => void;
+	_sessionStartEvent: SessionStartEvent;
 
-	private _modelRuntime: ModelRuntime;
+	_modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
 
 	// Tool registry for extension getTools/setTools
-	private _toolRegistry: Map<string, AgentTool> = new Map();
+	_toolRegistry: Map<string, AgentTool> = new Map();
 	/** Created on the first `ctx.executeTool()` call. */
 	private _nestedToolCalls: NestedToolCallRunner | undefined;
 	/** Declared tools whose declarations requests leave out, from `prepareLoadout` hooks. */
-	private _hiddenDeclarations: ReadonlySet<string> = new Set();
-	private _toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
-	private _toolPromptSnippets: Map<string, string> = new Map();
-	private _toolPromptGuidelines: Map<string, string[]> = new Map();
+	_hiddenDeclarations: ReadonlySet<string> = new Set();
+	_toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
+	_toolPromptSnippets: Map<string, string> = new Map();
+	_toolPromptGuidelines: Map<string, string[]> = new Map();
 
-	private _baseSystemPromptOptions!: NormalizedBuildSystemPromptOptions;
+	_baseSystemPromptOptions!: NormalizedBuildSystemPromptOptions;
 	/** Prompt options after before_agent_start mutations for the active run. */
-	private _runSystemPromptOptions?: NormalizedBuildSystemPromptOptions;
+	_runSystemPromptOptions?: NormalizedBuildSystemPromptOptions;
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
@@ -487,7 +446,7 @@ export class AgentSession {
 		throw new Error(formatNoApiKeyFoundMessage(model.provider));
 	}
 
-	private async _getSummarizationRequestAuth(
+	async _getSummarizationRequestAuth(
 		selectedModel: Model<any>,
 		signal?: AbortSignal,
 	): Promise<{
@@ -530,7 +489,7 @@ export class AgentSession {
 	 * The model whose limits apply to `message`, or undefined when the message came from another
 	 * model. Under a virtual selection, that is the physical model that produced it.
 	 */
-	private _modelForMessage(message: AssistantMessage): Model<any> | undefined {
+	_modelForMessage(message: AssistantMessage): Model<any> | undefined {
 		const model = this.model;
 		if (model && isVirtualModel(model)) return this._modelRuntime.getPhysicalModel(message.provider, message.model);
 		return model?.provider === message.provider && model.id === message.model ? model : undefined;
@@ -543,7 +502,7 @@ export class AgentSession {
 	 * physical selection unless the branch holds a virtual one; checking a physical selection against
 	 * responses would record it on every prompt while `prepareRequest` redirects to another model.
 	 */
-	private _recordSelection(): void {
+	_recordSelection(): void {
 		const model = this.model;
 		if (!model) return;
 		const getModel = (provider: string, modelId: string) => this._modelRuntime.getModel(provider, modelId);
@@ -555,7 +514,7 @@ export class AgentSession {
 	}
 
 	/** The model whose limits apply to the conversation. */
-	private _limitsModel(): Model<any> | undefined {
+	_limitsModel(): Model<any> | undefined {
 		return this.routedModel?.model ?? this.model;
 	}
 
@@ -645,7 +604,7 @@ export class AgentSession {
 	 * Run a call that the tool call `parentToolCallId` made through `ctx.executeTool()`. It goes
 	 * through the agent's tool pipeline with the session's hooks, against the callable tools.
 	 */
-	private async _executeNestedToolCall(
+	async _executeNestedToolCall(
 		parentToolCallId: string,
 		name: string,
 		args: unknown,
@@ -691,7 +650,13 @@ export class AgentSession {
 		);
 	}
 
-	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
+	async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
+	/**
+	 * Read path = projection (§2.2): request/compaction contexts always take messages from the
+	 * SessionManager projection (persisted source of truth), deliberately overriding agent
+	 * state. Streaming-tail messages are re-added by the boundary refresh
+	 * (`session_refreshFinalizedContext`). Do NOT simplify these to `agent.state.messages`.
+	 */
 		const projection = this.sessionManager.buildSessionProjection();
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
@@ -705,8 +670,8 @@ export class AgentSession {
 	private _installAgentRequestProjection(): void {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
-			const failed = this._failedResponse;
-			this._failedResponse = undefined;
+			const failed = this._run.failedResponse;
+			this._run.failedResponse = undefined;
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
 				const canonicalContext = {
@@ -761,105 +726,105 @@ export class AgentSession {
 		};
 	}
 
-	private async _dispatchTurnEndBoundary(
+	async _dispatchTurnEndBoundary(
 		message: AssistantMessage,
 		toolResults: ToolResultMessage[],
 	): Promise<boolean> {
-		return session_dispatchTurnEndBoundary(this as unknown as AgentSessionBoundaryHost, message, toolResults);
+		return session_dispatchTurnEndBoundary(this, message, toolResults);
 	}
 
 	private _installAgentBoundaryHooks(): void {
-		return session_installAgentBoundaryHooks(this as unknown as AgentSessionBoundaryHost);
+		return session_installAgentBoundaryHooks(this);
 	}
 
 	private _installAgentNextTurnRefresh(): void {
-		return session_installAgentNextTurnRefresh(this as unknown as AgentSessionPromptingHost);
+		return session_installAgentNextTurnRefresh(this);
 	}
 
 	// =========================================================================
 	// Event Subscription
 	// =========================================================================
 
-	private _refreshFinalizedContext(): void {
-		return session_refreshFinalizedContext(this as unknown as AgentSessionBoundaryHost);
+	_refreshFinalizedContext(): void {
+		return session_refreshFinalizedContext(this);
 	}
 
-	private _applyBoundaryDrafts(manager: SessionManager, drafts: SessionBoundaryDraft[]): SessionEntry[] {
-		return session_applyBoundaryDrafts(this as unknown as AgentSessionBoundaryHost, manager, drafts);
+	_applyBoundaryDrafts(manager: SessionManager, drafts: SessionBoundaryDraft[]): SessionEntry[] {
+		return session_applyBoundaryDrafts(this, manager, drafts);
 	}
 
-	private _createBoundaryPreviewManager(drafts: SessionBoundaryDraft[]): SessionManager {
-		return session_createBoundaryPreviewManager(this as unknown as AgentSessionBoundaryHost, drafts);
+	_createBoundaryPreviewManager(drafts: SessionBoundaryDraft[]): SessionManager {
+		return session_createBoundaryPreviewManager(this, drafts);
 	}
 
-	private _getPendingBoundaryMessages(): AgentMessage[] {
-		return session_getPendingBoundaryMessages(this as unknown as AgentSessionBoundaryHost);
+	_getPendingBoundaryMessages(): AgentMessage[] {
+		return session_getPendingBoundaryMessages(this);
 	}
 
-	private _buildBoundaryContext(
+	_buildBoundaryContext(
 		drafts: SessionBoundaryDraft[],
 		boundary: "turn_end" | "agent_before_settle",
 	): BoundaryContextPreview {
-		return session_buildBoundaryContext(this as unknown as AgentSessionBoundaryHost, drafts, boundary);
+		return session_buildBoundaryContext(this, drafts, boundary);
 	}
 
-	private _commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
-		return session_commitBoundaryDrafts(this as unknown as AgentSessionBoundaryHost, drafts);
+	_commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
+		return session_commitBoundaryDrafts(this, drafts);
 	}
 
-	private _reportInvalidBoundaryContinuation(event: "turn_end" | "agent_before_settle"): void {
-		return session_reportInvalidBoundaryContinuation(this as unknown as AgentSessionBoundaryHost, event);
+	_reportInvalidBoundaryContinuation(event: "turn_end" | "agent_before_settle"): void {
+		return session_reportInvalidBoundaryContinuation(this, event);
 	}
 
 	/** Emit an event to all listeners */
-	private _emit(event: AgentSessionEvent): void {
+	_emit(event: AgentSessionEvent): void {
 		for (const l of this._eventListeners) {
 			l(event);
 		}
 	}
 
-	private _emitQueueUpdate(): void {
-		session_emitQueueUpdate(this as unknown as AgentSessionQueueHost);
+	_emitQueueUpdate(): void {
+		session_emitQueueUpdate(this);
 	}
 
-	private async _emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void> {
+	async _emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void> {
 		if (this._extensionRunner.hasHandlers("session_compact_failed")) {
 			await this._extensionRunner.emit({ type: "session_compact_failed", ...event });
 		}
 	}
 
 	private _getIdleWaitPromise(): Promise<void> {
-		if (!this._idleWaitPromise) {
-			this._idleWaitPromise = new Promise((resolve) => {
-				this._resolveIdleWait = resolve;
+		if (!this._run.idleWaitPromise) {
+			this._run.idleWaitPromise = new Promise((resolve) => {
+				this._run.resolveIdleWait = resolve;
 			});
 		}
-		return this._idleWaitPromise;
+		return this._run.idleWaitPromise;
 	}
 
-	private _resolveIdleWaitIfIdle(): void {
-		if (!this.isIdle || !this._resolveIdleWait) {
+	_resolveIdleWaitIfIdle(): void {
+		if (!this.isIdle || !this._run.resolveIdleWait) {
 			return;
 		}
-		const resolve = this._resolveIdleWait;
-		this._idleWaitPromise = undefined;
-		this._resolveIdleWait = undefined;
+		const resolve = this._run.resolveIdleWait;
+		this._run.idleWaitPromise = undefined;
+		this._run.resolveIdleWait = undefined;
 		resolve();
 	}
 
-	private async _emitAgentSettled(): Promise<void> {
+	async _emitAgentSettled(): Promise<void> {
 		this._cacheWarmer?.onAgentSettled();
-		this._isAgentRunActive = false;
-		this._isEmittingAgentSettled = true;
+		this._run.isAgentRunActive = false;
+		this._run.isEmittingAgentSettled = true;
 		try {
-			const aborted = this._agentRunAbortRequested;
+			const aborted = this._run.agentRunAbortRequested;
 			await this._extensionRunner.emit({ type: "agent_settled", aborted });
 			this._emit({ type: "agent_settled", aborted });
 		} finally {
-			this._isEmittingAgentSettled = false;
+			this._run.isEmittingAgentSettled = false;
 		}
 
-		const deferred = this._deferredSettledActions.splice(0);
+		const deferred = this._run.deferredSettledActions.splice(0);
 		if (deferred.length > 0) {
 			try {
 				for (const action of deferred) await action();
@@ -875,7 +840,7 @@ export class AgentSession {
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
-		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
+		if (event.type === "agent_start" && this._run.agentRunAbortRequested) this.agent.abort();
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 		if (this._nestedToolCalls) {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
@@ -892,19 +857,19 @@ export class AgentSession {
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
-			this._overflowRecoveryAttempted = false;
+			this._run.overflowRecoveryAttempted = false;
 			const messageText = contentText(event.message.content, "");
 			if (messageText) {
 				// Check steering queue first
-				const steeringIndex = this._steeringMessages.indexOf(messageText);
+				const steeringIndex = this._queue.steeringMessages.indexOf(messageText);
 				if (steeringIndex !== -1) {
-					this._steeringMessages.splice(steeringIndex, 1);
+					this._queue.steeringMessages.splice(steeringIndex, 1);
 					this._emitQueueUpdate();
 				} else {
 					// Check follow-up queue
-					const followUpIndex = this._followUpMessages.indexOf(messageText);
+					const followUpIndex = this._queue.followUpMessages.indexOf(messageText);
 					if (followUpIndex !== -1) {
-						this._followUpMessages.splice(followUpIndex, 1);
+						this._queue.followUpMessages.splice(followUpIndex, 1);
 						this._emitQueueUpdate();
 					}
 				}
@@ -936,25 +901,27 @@ export class AgentSession {
 				// Regular LLM message - persist as SessionMessageEntry
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
-			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
+			// §2.2 write path: appendMessage returns the entry id directly, and the message→entryId
+			// mapping is the memoized projection view (sessionManager.getEntryIdByMessage) — appending
+			// bumps the projection, so the view picks this message up with no side channel needed.
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
-				this._lastAssistantMessage = assistantMsg;
+				this._run.lastAssistantMessage = assistantMsg;
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
-					this._overflowRecoveryAttempted = false;
+					this._run.overflowRecoveryAttempted = false;
 				}
 
 				// Reset retry counter immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
-				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
+				if (assistantMsg.stopReason !== "error" && this._run.retryAttempt > 0) {
 					this._emit({
 						type: "auto_retry_end",
 						success: true,
-						attempt: this._retryAttempt,
+						attempt: this._run.retryAttempt,
 					});
-					this._retryAttempt = 0;
+					this._run.retryAttempt = 0;
 				}
 			}
 		}
@@ -970,9 +937,9 @@ export class AgentSession {
 	};
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		if (this._agentRunAbortRequested) return false;
+		if (this._run.agentRunAbortRequested) return false;
 		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
+		if (!settings.enabled || this._run.retryAttempt >= settings.maxRetries) {
 			return false;
 		}
 
@@ -985,27 +952,13 @@ export class AgentSession {
 		return false;
 	}
 
-	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
-		const mapped = this._entryIdsByMessage.get(message);
-		if (mapped) return mapped;
-		for (const entry of [...this.sessionManager.getBranch()].reverse()) {
-			if (entry.type === "message" && entry.message === message) return entry.id;
-		}
-
-		const messageIndex = this.agent.state.messages.indexOf(message);
-		if (messageIndex < 0) return undefined;
-		const projection = this.sessionManager.buildSessionProjection();
-		let projectedIndex = 0;
-		for (const entry of projection.entries) {
-			for (let i = 0; i < entry.messages.length; i++) {
-				if (projectedIndex === messageIndex) {
-					this._entryIdsByMessage.set(message, entry.sourceEntry.id);
-					return entry.sourceEntry.id;
-				}
-				projectedIndex++;
-			}
-		}
-		return undefined;
+	/**
+	 * §2.2: the message→entryId mapping is now a memoized view of the SessionManager
+	 * projection (`getEntryIdByMessage`), not a WeakMap side channel. Unpersisted
+	 * streaming-tail messages resolve to undefined, same as before.
+	 */
+	_findPersistedMessageEntryId(message: AgentMessage): string | undefined {
+		return this.sessionManager.getEntryIdByMessage(message);
 	}
 
 	/**
@@ -1013,13 +966,14 @@ export class AgentSession {
 	 * found in the projected context, so the pair stays together whether the attempt comes from
 	 * the current run or a resumed session. An unpaired result fails the next request (#11227).
 	 */
-	private _omitRecoveryAttempt(message: AssistantMessage): void {
+	_omitRecoveryAttempt(message: AssistantMessage): void {
 		const toolCallIds = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
-		// A context edit replaces the projected copy, so match it by source entry as well.
+		// A context edit replaces the projected copy with a new object, so also match any other
+		// live message that maps to the same source entry (§2.2: mapping is now the projection view).
 		const entryId = this._findPersistedMessageEntryId(message);
 		const messages = this.agent.state.messages;
 		const index = messages.findIndex(
-			(m) => m === message || (entryId !== undefined && this._entryIdsByMessage.get(m) === entryId),
+			(m) => m === message || (entryId !== undefined && this.sessionManager.getEntryIdByMessage(m) === entryId),
 		);
 		const toolResults: AgentMessage[] = [];
 		for (const m of index < 0 ? [] : messages.slice(index + 1)) {
@@ -1044,7 +998,7 @@ export class AgentSession {
 	}
 
 	/** Find the last assistant message in agent state (including aborted ones) */
-	private _findLastAssistantMessage(): AssistantMessage | undefined {
+	_findLastAssistantMessage(): AssistantMessage | undefined {
 		const messages = this.agent.state.messages;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const msg = messages[i];
@@ -1074,22 +1028,22 @@ export class AgentSession {
 	/** Emit extension events based on agent events */
 	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
 		if (event.type === "agent_start") {
-			this._turnIndex = 0;
+			this._run.turnIndex = 0;
 			await this._extensionRunner.emit({ type: "agent_start" });
 		} else if (event.type === "agent_end") {
 			await this._extensionRunner.emit({ type: "agent_end", messages: event.messages });
 		} else if (event.type === "turn_start") {
 			const extensionEvent: TurnStartEvent = {
 				type: "turn_start",
-				turnIndex: this._turnIndex,
+				turnIndex: this._run.turnIndex,
 				timestamp: Date.now(),
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "turn_end") {
-			if (event.message.role === "assistant" && !this._boundaryDispatchedMessages.delete(event.message)) {
+			if (event.message.role === "assistant" && !this._mapping.boundaryDispatchedMessages.delete(event.message)) {
 				await this._dispatchTurnEndBoundary(event.message, event.toolResults);
 			}
-			this._turnIndex++;
+			this._run.turnIndex++;
 		} else if (event.type === "message_start") {
 			const extensionEvent: MessageStartEvent = {
 				type: "message_start",
@@ -1249,12 +1203,12 @@ export class AgentSession {
 
 	/** Whether the session is currently processing an agent run or post-run continuation. */
 	get isStreaming(): boolean {
-		return this._isAgentRunActive;
+		return this._run.isAgentRunActive;
 	}
 
 	/** Whether the session has no active agent run, compaction, branch summary, retry, or queued continuation. */
 	get isIdle(): boolean {
-		return !this._isAgentRunActive && !this.isCompacting;
+		return !this._run.isAgentRunActive && !this.isCompacting;
 	}
 
 	/** Current effective system prompt, including changes not yet sent to the model. */
@@ -1264,7 +1218,7 @@ export class AgentSession {
 
 	/** Current retry attempt (0 if not retrying) */
 	get retryAttempt(): number {
-		return this._retryAttempt;
+		return this._run.retryAttempt;
 	}
 
 	/**
@@ -1272,23 +1226,23 @@ export class AgentSession {
 	 * Tools with `codemode` or `deferred` exposure are callable from other tools without being active.
 	 */
 	getActiveToolNames(): string[] {
-		return sessionGetActiveToolNames(this as unknown as AgentSessionToolsHost);
+		return sessionGetActiveToolNames(this);
 	}
 
 	/** Get the names of the tools that tools can call through `ctx.executeTool()`. */
 	getCallableToolNames(): string[] {
-		return sessionGetCallableToolNames(this as unknown as AgentSessionToolsHost);
+		return sessionGetCallableToolNames(this);
 	}
 
 	/**
 	 * Get all configured tools with name, description, parameter schema, prompt guidelines, and source metadata.
 	 */
 	getAllTools(): ToolInfo[] {
-		return sessionGetAllTools(this as unknown as AgentSessionToolsHost);
+		return sessionGetAllTools(this);
 	}
 
 	getToolDefinition(name: string): ToolDefinition | undefined {
-		return sessionGetToolDefinition(this as unknown as AgentSessionToolsHost, name);
+		return sessionGetToolDefinition(this, name);
 	}
 
 	/**
@@ -1298,11 +1252,11 @@ export class AgentSession {
 	 * Changes take effect on the next agent turn.
 	 */
 	setActiveToolsByName(toolNames: string[]): void {
-		return sessionSetActiveToolsByName(this as unknown as AgentSessionToolsHost, toolNames);
+		return sessionSetActiveToolsByName(this, toolNames);
 	}
 
 	private _setActiveTools(toolNames: string[]): void {
-		return session_setActiveTools(this as unknown as AgentSessionToolsHost, toolNames);
+		return session_setActiveTools(this, toolNames);
 	}
 
 	/**
@@ -1310,7 +1264,7 @@ export class AgentSession {
 	 * unless the allowlist filters them (see `_allowlistFiltersMcp`).
 	 */
 	private _isAllowedTool(name: string): boolean {
-		return session_isAllowedTool(this as unknown as AgentSessionToolsHost, name);
+		return session_isAllowedTool(this, name);
 	}
 
 	/**
@@ -1320,19 +1274,19 @@ export class AgentSession {
 	 * to tools restored from the transcript or set by extensions.
 	 */
 	private _isActivatable(name: string): boolean {
-		return session_isActivatable(this as unknown as AgentSessionToolsHost, name);
+		return session_isActivatable(this, name);
 	}
 
 	private _getToolExposure(name: string): ToolExposure {
-		return session_getToolExposure(this as unknown as AgentSessionToolsHost, name);
+		return session_getToolExposure(this, name);
 	}
 
 	/**
 	 * Tools callable through `ctx.executeTool()`: the active `direct` tools and every registered
 	 * `codemode` or `deferred` tool.
 	 */
-	private _getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
-		return session_getCallableTools(this as unknown as AgentSessionToolsHost, active);
+	_getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
+		return session_getCallableTools(this, active);
 	}
 
 	/**
@@ -1341,16 +1295,16 @@ export class AgentSession {
 	 * `prepareLoadout` hook can change the declared descriptions and hide declarations from
 	 * requests (see {@link _installHiddenDeclarationsProjection}).
 	 */
-	private _applyToolLoadout(toolNames: string[]): AgentTool[] {
-		return session_applyToolLoadout(this as unknown as AgentSessionToolsHost, toolNames);
+	_applyToolLoadout(toolNames: string[]): AgentTool[] {
+		return session_applyToolLoadout(this, toolNames);
 	}
 
 	/** Whether compaction or branch summarization is currently running */
 	get isCompacting(): boolean {
 		return (
-			this._autoCompactionAbortController !== undefined ||
-			this._compactionAbortController !== undefined ||
-			this._branchSummaryAbortController !== undefined
+			this._recovery.autoCompactionAbortController !== undefined ||
+			this._recovery.compactionAbortController !== undefined ||
+			this._recovery.branchSummaryAbortController !== undefined
 		);
 	}
 
@@ -1400,30 +1354,30 @@ export class AgentSession {
 	}
 
 	private _normalizePromptSnippet(text: string | undefined): string | undefined {
-		return session_normalizePromptSnippet(this as unknown as AgentSessionToolsHost, text);
+		return session_normalizePromptSnippet(this, text);
 	}
 
 	private _normalizePromptGuidelines(guidelines: string[] | undefined): string[] {
-		return session_normalizePromptGuidelines(this as unknown as AgentSessionToolsHost, guidelines);
+		return session_normalizePromptGuidelines(this, guidelines);
 	}
 
-	private _rebuildSystemPrompt(toolNames: string[]): void {
-		return session_rebuildSystemPrompt(this as unknown as AgentSessionPromptingHost, toolNames);
+	_rebuildSystemPrompt(toolNames: string[]): void {
+		return session_rebuildSystemPrompt(this, toolNames);
 	}
 
-	private _preparePromptAndToolLoadout(
+	_preparePromptAndToolLoadout(
 		options: NormalizedBuildSystemPromptOptions,
 		messages: AgentMessage[] = this.agent.state.messages,
 	): SystemMessage | undefined {
-		return session_preparePromptAndToolLoadout(this as unknown as AgentSessionPromptingHost, options, messages);
+		return session_preparePromptAndToolLoadout(this, options, messages);
 	}
 
 	private _installHiddenDeclarationsProjection(): void {
-		return session_installHiddenDeclarationsProjection(this as unknown as AgentSessionPromptingHost);
+		return session_installHiddenDeclarationsProjection(this);
 	}
 
 	private _installAgentForcedPromptProjection(): void {
-		return session_installAgentForcedPromptProjection(this as unknown as AgentSessionPromptingHost);
+		return session_installAgentForcedPromptProjection(this);
 	}
 
 	/**
@@ -1469,35 +1423,35 @@ export class AgentSession {
 	// Prompting
 	// =========================================================================
 
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
-		return session_startRun(this as unknown as AgentSessionPromptingHost, trigger, onStarted);
+	async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+		return session_startRun(this, trigger, onStarted);
 	}
 
-	private async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
-		return session_prepareRun(this as unknown as AgentSessionPromptingHost, trigger);
+	async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
+		return session_prepareRun(this, trigger);
 	}
 
-	private async _handlePostAgentRun(): Promise<boolean> {
-		return session_handlePostAgentRun(this as unknown as AgentSessionQueueHost);
+	async _handlePostAgentRun(): Promise<boolean> {
+		return session_handlePostAgentRun(this);
 	}
 
-	private async _runBeforeSettleBoundary(): Promise<boolean> {
-		return session_runBeforeSettleBoundary(this as unknown as AgentSessionBoundaryHost);
+	async _runBeforeSettleBoundary(): Promise<boolean> {
+		return session_runBeforeSettleBoundary(this);
 	}
 
-	private async _runInputHandlers(
+	async _runInputHandlers(
 		text: string,
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
-		return session_runInputHandlers(this as unknown as AgentSessionPromptingHost, text, images, source, streamingBehavior);
+		return session_runInputHandlers(this, text, images, source, streamingBehavior);
 	}
 
-	private async _normalizePromptImages(
+	async _normalizePromptImages(
 		images: ImageContent[] | undefined,
 	): Promise<{ images: ImageContent[]; hints: string[] }> {
-		return session_normalizePromptImages(this as unknown as AgentSessionPromptingHost, images);
+		return session_normalizePromptImages(this, images);
 	}
 
 	/**
@@ -1510,24 +1464,24 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
-		return sessionPrompt(this as unknown as AgentSessionPromptingHost, text, options);
+		return sessionPrompt(this, text, options);
 	}
 
-	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
-		return session_tryExecuteExtensionCommand(this as unknown as AgentSessionPromptingHost, text);
+	async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
+		return session_tryExecuteExtensionCommand(this, text);
 	}
 
-	private _expandSkillCommand(text: string): string {
-		return session_expandSkillCommand(this as unknown as AgentSessionPromptingHost, text);
+	_expandSkillCommand(text: string): string {
+		return session_expandSkillCommand(this, text);
 	}
 
-	private async _queueUserInput(
+	async _queueUserInput(
 		text: string,
 		images: ImageContent[] | undefined,
 		behavior: "steer" | "followUp",
 		source: InputSource,
 	): Promise<QueuedInputDisposition> {
-		return session_queueUserInput(this as unknown as AgentSessionQueueHost, text, images, behavior, source);
+		return session_queueUserInput(this, text, images, behavior, source);
 	}
 
 	/**
@@ -1544,7 +1498,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
-		return sessionSteer(this as unknown as AgentSessionQueueHost, text, images, options);
+		return sessionSteer(this, text, images, options);
 	}
 
 	/**
@@ -1560,28 +1514,28 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
-		return sessionFollowUp(this as unknown as AgentSessionQueueHost, text, images, options);
+		return sessionFollowUp(this, text, images, options);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		return session_queueSteer(this as unknown as AgentSessionQueueHost, text, images);
+	async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+		return session_queueSteer(this, text, images);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		return session_queueFollowUp(this as unknown as AgentSessionQueueHost, text, images);
+	async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+		return session_queueFollowUp(this, text, images);
 	}
 
 	/**
 	 * Throw an error if the text is an extension command.
 	 */
-	private _throwIfExtensionCommand(text: string): void {
-		session_throwIfExtensionCommand(this as unknown as AgentSessionQueueHost, text);
+	_throwIfExtensionCommand(text: string): void {
+		session_throwIfExtensionCommand(this, text);
 	}
 
 	/**
@@ -1611,7 +1565,7 @@ export class AgentSession {
 			timestamp: Date.now(),
 		} satisfies CustomMessage<T>;
 		if (options?.deliverAs === "nextTurn") {
-			this._pendingNextTurnMessages.push(appMessage);
+			this._queue.pendingNextTurnMessages.push(appMessage);
 		} else if (this.isStreaming && options?.triggerTurn !== false) {
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(appMessage);
@@ -1619,8 +1573,8 @@ export class AgentSession {
 				this.agent.steer(appMessage);
 			}
 		} else if (options?.triggerTurn) {
-			if (this._isEmittingAgentSettled) {
-				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
+			if (this._run.isEmittingAgentSettled) {
+				this._run.deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
 				return;
 			}
 			await this._startRun({ messageType: "custom", message: appMessage });
@@ -1629,7 +1583,7 @@ export class AgentSession {
 			// result, which providers that validate message order reject on replay. Defer
 			// to the end of the turn. Nothing is emitted yet: message events must not
 			// describe messages the session tree does not contain.
-			this._pendingCustomMessages.push(appMessage);
+			this._queue.pendingCustomMessages.push(appMessage);
 		} else {
 			this._appendCustomMessage(appMessage);
 		}
@@ -1651,11 +1605,11 @@ export class AgentSession {
 	 * Append custom messages queued while the agent was running.
 	 * Called once the current turn's tool results are in agent state and session history.
 	 */
-	private _flushPendingCustomMessages(): void {
-		if (this._pendingCustomMessages.length === 0) return;
+	_flushPendingCustomMessages(): void {
+		if (this._queue.pendingCustomMessages.length === 0) return;
 
-		const pending = this._pendingCustomMessages;
-		this._pendingCustomMessages = [];
+		const pending = this._queue.pendingCustomMessages;
+		this._queue.pendingCustomMessages = [];
 		for (const appMessage of pending) {
 			this._appendCustomMessage(appMessage);
 		}
@@ -1707,22 +1661,22 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		return sessionClearQueue(this as unknown as AgentSessionQueueHost);
+		return sessionClearQueue(this);
 	}
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return sessionPendingMessageCount(this as unknown as AgentSessionQueueHost);
+		return sessionPendingMessageCount(this);
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return sessionGetSteeringMessages(this as unknown as AgentSessionQueueHost);
+		return sessionGetSteeringMessages(this);
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return sessionGetFollowUpMessages(this as unknown as AgentSessionQueueHost);
+		return sessionGetFollowUpMessages(this);
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -1733,13 +1687,13 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
-		if (this._isAgentRunActive) {
-			this._agentRunAbortRequested = true;
+		if (this._run.isAgentRunActive) {
+			this._run.agentRunAbortRequested = true;
 		}
 		this.abortRetry();
 		this.abortCompaction();
 		this.abortBranchSummary();
-		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
+		if (this._run.isBeforeSettle) this._run.abortDuringBeforeSettle = true;
 		this.agent.abort();
 		await this.waitForIdle();
 	}
@@ -2016,72 +1970,72 @@ export class AgentSession {
 	// Compaction (impl in agent-session-compaction.ts)
 	// =========================================================================
 
-	private async _runDefaultCompaction(
+	async _runDefaultCompaction(
 		preparation: CompactionPreparation,
 		model: Model<any>,
 		customInstructions: string | undefined,
 		signal: AbortSignal,
 		reason: "manual" | "threshold" | "overflow",
 	): Promise<CompactionResult> {
-		return session_runDefaultCompaction(this as unknown as AgentSessionCompactionHost, preparation, model, customInstructions, signal, reason);
+		return session_runDefaultCompaction(this, preparation, model, customInstructions, signal, reason);
 	}
 
-	private _clearManualCompactionState(): void {
-		session_clearManualCompactionState(this as unknown as AgentSessionCompactionHost);
+	_clearManualCompactionState(): void {
+		session_clearManualCompactionState(this);
 	}
 
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		return sessionCompact(this as unknown as AgentSessionCompactionHost, customInstructions);
+		return sessionCompact(this, customInstructions);
 	}
 
 	abortCompaction(): void {
-		sessionAbortCompaction(this as unknown as AgentSessionCompactionHost);
+		sessionAbortCompaction(this);
 	}
 
 	abortBranchSummary(): void {
-		sessionAbortBranchSummary(this as unknown as AgentSessionCompactionHost);
+		sessionAbortBranchSummary(this);
 	}
 
-	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
-		return session_checkCompaction(this as unknown as AgentSessionCompactionHost, assistantMessage, skipAbortedCheck);
+	async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+		return session_checkCompaction(this, assistantMessage, skipAbortedCheck);
 	}
 
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
-		return session_runAutoCompaction(this as unknown as AgentSessionCompactionHost, reason, willRetry);
+	async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+		return session_runAutoCompaction(this, reason, willRetry);
 	}
 
 	setAutoCompactionEnabled(enabled: boolean): void {
-		sessionSetAutoCompactionEnabled(this as unknown as AgentSessionCompactionHost, enabled);
+		sessionSetAutoCompactionEnabled(this, enabled);
 	}
 
 	get autoCompactionEnabled(): boolean {
-		return sessionAutoCompactionEnabled(this as unknown as AgentSessionCompactionHost);
+		return sessionAutoCompactionEnabled(this);
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
-		return sessionBindExtensions(this as unknown as AgentSessionExtensionsHost, bindings);
+		return sessionBindExtensions(this, bindings);
 	}
 
 	private async extendResourcesFromExtensions(reason: "startup" | "reload"): Promise<void> {
-		return sessionExtendResourcesFromExtensions(this as unknown as AgentSessionExtensionsHost, reason);
+		return sessionExtendResourcesFromExtensions(this, reason);
 	}
 
 	private buildExtensionResourcePaths(entries: Array<{ path: string; extensionPath: string }>): Array<{
 		path: string;
 		metadata: { source: string; scope: "temporary"; origin: "top-level"; baseDir?: string };
 	}> {
-		return sessionBuildExtensionResourcePaths(this as unknown as AgentSessionExtensionsHost, entries);
+		return sessionBuildExtensionResourcePaths(this, entries);
 	}
 
 	private getExtensionSourceLabel(extensionPath: string): string {
-		return sessionGetExtensionSourceLabel(this as unknown as AgentSessionExtensionsHost, extensionPath);
+		return sessionGetExtensionSourceLabel(this, extensionPath);
 	}
 
 	private _applyExtensionBindings(runner: ExtensionRunner): void {
-		return session_applyExtensionBindings(this as unknown as AgentSessionExtensionsHost, runner);
+		return session_applyExtensionBindings(this, runner);
 	}
 
-	private _refreshCurrentModelFromRegistry(): void {
+	_refreshCurrentModelFromRegistry(): void {
 		const currentModel = this.model;
 		if (!currentModel) {
 			return;
@@ -2096,21 +2050,21 @@ export class AgentSession {
 	}
 
 	private _bindExtensionCore(runner: ExtensionRunner): void {
-		return session_bindExtensionCore(this as unknown as AgentSessionExtensionsHost, runner);
+		return session_bindExtensionCore(this, runner);
 	}
 
-	private _refreshToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
-		return session_refreshToolRegistry(this as unknown as AgentSessionToolsHost, options);
+	_refreshToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
+		return session_refreshToolRegistry(this, options);
 	}
 
 	/** Whether activating the tool declares it to the model. */
 	private _isDeclarable(name: string): boolean {
-		return session_isDeclarable(this as unknown as AgentSessionToolsHost, name);
+		return session_isDeclarable(this, name);
 	}
 
 	/** Whether registering the tool activates it, which declares it to the model. */
 	private _isActivatedOnRegistration(name: string): boolean {
-		return session_isActivatedOnRegistration(this as unknown as AgentSessionToolsHost, name);
+		return session_isActivatedOnRegistration(this, name);
 	}
 
 	private _buildRuntime(options: {
@@ -2196,10 +2150,10 @@ export class AgentSession {
 		});
 
 		const hasBindings =
-			this._extensionUIContext ||
-			this._extensionCommandContextActions ||
-			this._extensionShutdownHandler ||
-			this._extensionErrorListener;
+			this._ext.extensionUIContext ||
+			this._ext.extensionCommandContextActions ||
+			this._ext.extensionShutdownHandler ||
+			this._ext.extensionErrorListener;
 		if (hasBindings) {
 			await options?.beforeSessionStart?.();
 			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
@@ -2216,7 +2170,7 @@ export class AgentSession {
 	 * Check if an error is retryable (overloaded, rate limit, server errors).
 	 * Context overflow errors are NOT retryable (handled by compaction instead).
 	 */
-	private _isRetryableError(message: AssistantMessage): boolean {
+	_isRetryableError(message: AssistantMessage): boolean {
 		// Context overflow is handled by compaction, not retry.
 		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
 		return isRetryableAssistantError(message);
@@ -2228,7 +2182,7 @@ export class AgentSession {
 	 * stream drop no longer fails the whole operation. `source` carries the context
 	 * the TUI needs to render the retry and recreate the underlying indicator.
 	 */
-	private _summarizationRetryCallbacks(
+	_summarizationRetryCallbacks(
 		source: { source: "branchSummary" } | { source: "compaction"; reason: "manual" | "threshold" | "overflow" },
 	): RetryCallbacks {
 		return {
@@ -2253,10 +2207,10 @@ export class AgentSession {
 		};
 	}
 
-	private _finishCancelledRetry(): void {
-		if (this._retryAttempt === 0) return;
-		const attempt = this._retryAttempt;
-		this._retryAttempt = 0;
+	_finishCancelledRetry(): void {
+		if (this._run.retryAttempt === 0) return;
+		const attempt = this._run.retryAttempt;
+		this._run.retryAttempt = 0;
 		this._emit({
 			type: "auto_retry_end",
 			success: false,
@@ -2269,25 +2223,25 @@ export class AgentSession {
 	 * Prepare a retryable error for continuation with exponential backoff.
 	 * @returns true if the caller should continue the agent, false otherwise
 	 */
-	private async _prepareRetry(message: AssistantMessage): Promise<boolean> {
+	async _prepareRetry(message: AssistantMessage): Promise<boolean> {
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled) {
 			return false;
 		}
 
-		this._retryAttempt++;
+		this._run.retryAttempt++;
 
-		if (this._retryAttempt > settings.maxRetries) {
+		if (this._run.retryAttempt > settings.maxRetries) {
 			// Preserve the completed attempt count so post-run handling can emit the final failure.
-			this._retryAttempt--;
+			this._run.retryAttempt--;
 			return false;
 		}
 
-		const delayMs = retryDelayMs(settings, this._retryAttempt);
+		const delayMs = retryDelayMs(settings, this._run.retryAttempt);
 
 		this._emit({
 			type: "auto_retry_start",
-			attempt: this._retryAttempt,
+			attempt: this._run.retryAttempt,
 			maxAttempts: settings.maxRetries,
 			delayMs,
 			errorMessage: message.errorMessage || "Unknown error",
@@ -2297,15 +2251,15 @@ export class AgentSession {
 		this._omitRecoveryAttempt(message);
 
 		// Wait with exponential backoff (abortable)
-		this._retryAbortController = new AbortController();
+		this._run.retryAbortController = new AbortController();
 		try {
-			await sleep(delayMs, this._retryAbortController.signal);
+			await sleep(delayMs, this._run.retryAbortController.signal);
 		} catch {
 			// Aborted during sleep - emit end event so UI can clean up
 			this._finishCancelledRetry();
 			return false;
 		} finally {
-			this._retryAbortController = undefined;
+			this._run.retryAbortController = undefined;
 		}
 
 		return true;
@@ -2315,12 +2269,12 @@ export class AgentSession {
 	 * Cancel in-progress retry.
 	 */
 	abortRetry(): void {
-		this._retryAbortController?.abort();
+		this._run.retryAbortController?.abort();
 	}
 
 	/** Whether auto-retry is currently in progress */
 	get isRetrying(): boolean {
-		return this._retryAbortController !== undefined;
+		return this._run.retryAbortController !== undefined;
 	}
 
 	/** Whether auto-retry is enabled */
@@ -2344,27 +2298,27 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
 	): Promise<BashResult> {
-		return sessionExecuteBash(this as unknown as AgentSessionBashHost, command, onChunk, options);
+		return sessionExecuteBash(this, command, onChunk, options);
 	}
 
 	recordBashResult(command: string, result: BashResult, options?: { excludeFromContext?: boolean }): void {
-		sessionRecordBashResult(this as unknown as AgentSessionBashHost, command, result, options);
+		sessionRecordBashResult(this, command, result, options);
 	}
 
 	abortBash(): void {
-		sessionAbortBash(this as unknown as AgentSessionBashHost);
+		sessionAbortBash(this);
 	}
 
 	get isBashRunning(): boolean {
-		return sessionIsBashRunning(this as unknown as AgentSessionBashHost);
+		return sessionIsBashRunning(this);
 	}
 
 	get hasPendingBashMessages(): boolean {
-		return sessionHasPendingBashMessages(this as unknown as AgentSessionBashHost);
+		return sessionHasPendingBashMessages(this);
 	}
 
-	private _flushPendingBashMessages(): void {
-		session_flushPendingBashMessages(this as unknown as AgentSessionBashHost);
+	_flushPendingBashMessages(): void {
+		session_flushPendingBashMessages(this);
 	}
 
 	// Session tree / stats / export (impl in agent-session-inspect.ts)

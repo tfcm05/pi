@@ -46,6 +46,7 @@ import {
 	applyWorkingSetHydrate,
 	assertValidSessionId,
 	buildContextEntries,
+	buildEntryIdsByMessage,
 	buildSessionContext,
 	buildSessionInfosWithConcurrency,
 	buildSessionProjection,
@@ -186,6 +187,24 @@ export class SessionManager {
 	private coldIds: Set<string> = new Set();
 	/** N7: after a cold hydrate miss we rebuild locations from JSONL at most once per open. */
 	private entryLocationsRepaired = false;
+	/**
+	 * Memoized projection for the current leaf, plus the state fingerprint it was
+	 * computed from. Bumped by invalidateProjection() on every mutation that can
+	 * change the resolved context (append, branch, reset, hydrate, index rebuild).
+	 */
+	private projectionCache: SessionProjection | null = null;
+	private projectionFingerprint = "";
+	private projectionRevision = 0;
+	/** Live message → entry id, memoized alongside the projection (see buildEntryIdsByMessage). */
+	private entryIdsByMessageCache: Map<object, string> | null = null;
+
+	/** Drop the memoized projection. Safe to call unconditionally. */
+	private invalidateProjection(): void {
+		this.projectionCache = null;
+		this.projectionRevision++;
+		this.entryIdsByMessageCache = null;
+		this.projectionRevision++;
+	}
 
 	private constructor(
 		cwd: string,
@@ -272,6 +291,7 @@ export class SessionManager {
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
+		this.invalidateProjection();
 		this.entryLocations = null;
 		this.coldIds.clear();
 		this.entryLocationsRepaired = false;
@@ -329,6 +349,7 @@ export class SessionManager {
 	}
 
 	private _buildIndex(): void {
+		this.invalidateProjection();
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
@@ -479,6 +500,7 @@ export class SessionManager {
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
 		this.leafId = entry.id;
+		this.invalidateProjection();
 		this._persist(entry);
 	}
 
@@ -714,6 +736,7 @@ export class SessionManager {
 			const index = this.fileEntries.findIndex((e) => e.type !== "session" && e.id === id);
 			if (index >= 0) this.fileEntries[index] = full;
 			this.byId.set(id, full);
+			this.invalidateProjection();
 			this.coldIds.delete(id);
 			this.entryLocations!.set(id, location);
 			return full;
@@ -815,6 +838,20 @@ export class SessionManager {
 	}
 
 	/**
+	 * Resolve a live message object to the id of the persisted entry that owns it.
+	 *
+	 * O(1) against the memoized projection view (see buildEntryIdsByMessage). Returns
+	 * undefined for messages not in the persisted projection — i.e. the streaming tail
+	 * that has not reached appendMessage yet — which callers already treat as "not
+	 * persisted".
+	 */
+	getEntryIdByMessage(message: object): string | undefined {
+		if (!this.entryIdsByMessageCache) {
+			this.entryIdsByMessageCache = buildEntryIdsByMessage(this.buildSessionProjection());
+		}
+		return this.entryIdsByMessageCache.get(message);
+	}
+	/**
 	 * Get all direct children of an entry.
 	 */
 	getChildren(parentId: string): SessionEntry[] {
@@ -894,7 +931,19 @@ export class SessionManager {
 	 * Uses tree traversal from current leaf.
 	 */
 	buildSessionProjection(): SessionProjection {
-		return buildSessionProjection([], this.leafId, this.byId);
+		// Memoized: the walk from leaf to root is O(depth) and callers hit this on
+		// every request path (compaction checks, prepareRequest), sometimes twice
+		// in one frame. Every mutation that can change the resolved context bumps
+		// projectionRevision; the size fingerprint additionally self-heals if a
+		// future mutation path forgets to.
+		const fingerprint = `${this.leafId ?? ""}\u0000${this.byId.size}\u0000${this.fileEntries.length}\u0000${this.projectionRevision}`;
+		if (this.projectionCache && this.projectionFingerprint === fingerprint) {
+			return this.projectionCache;
+		}
+		const projection = buildSessionProjection([], this.leafId, this.byId);
+		this.projectionCache = projection;
+		this.projectionFingerprint = fingerprint;
+		return projection;
 	}
 
 	buildSessionContext(): SessionContext {
@@ -985,6 +1034,7 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
+		this.invalidateProjection();
 	}
 
 	/**
@@ -994,6 +1044,7 @@ export class SessionManager {
 	 */
 	resetLeaf(): void {
 		this.leafId = null;
+		this.invalidateProjection();
 	}
 
 	/**

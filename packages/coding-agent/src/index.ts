@@ -13,3 +13,11 @@
  * under-reports the committed contract.
  */
 export * from "./api/public-surface.ts";
+
+// Root entry duty (see cli.ts): SDK consumers reach extension loading through createAgentSession,
+// so importing the package root must also arm the lazy host-namespace provider. Registered here
+// rather than in main.ts: compat-surface re-exports `main`, and a main.ts → api edge would close
+// a runtime cycle through the API façade.
+import { setExtensionHostProvider } from "./core/extensions/virtual-modules.ts";
+
+setExtensionHostProvider(() => import("./api/extension-entry.ts"));

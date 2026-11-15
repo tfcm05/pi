@@ -24,14 +24,14 @@ import {
 import { completeSimple } from "pi-ai/compat";
 import {
 	calculateContextTokens,
-	estimateContextTokens as estimateContextTokensFromAi,
 	estimateMessageTokens,
 	type ContextUsageEstimate,
+	estimateContextTokens as estimateContextTokensAi,
 } from "pi-ai/utils/estimate";
 import type {
 	CompactionPreparation,
 	CompactionResult,
-	CompactionSettings,
+	ResolvedCompactionSettings,
 } from "../../shared/compaction-types.ts";
 import { convertToLlm } from "../../shared/messages.ts";
 import {
@@ -110,7 +110,7 @@ function getMessagesFromProjectedEntryForCompaction(entry: ProjectedSessionEntry
 	return entry.messages.filter((message) => message.role !== "system");
 }
 
-export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
+export const DEFAULT_COMPACTION_SETTINGS: ResolvedCompactionSettings = {
 	enabled: true,
 	reserveTokens: 16384,
 	keepRecentTokens: 20000,
@@ -175,7 +175,7 @@ export function estimateTokens(message: AgentMessage): number {
  * Adapts Agent-only roles 1:1 so lastUsageIndex stays aligned with the input array.
  */
 export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
-	return estimateContextTokensFromAi(messages.map(toEstimateMessage));
+	return estimateContextTokensAi(messages.map(toEstimateMessage));
 }
 
 /** Estimate projected context without trusting usage captured before a later edit or compaction. */
@@ -219,7 +219,7 @@ export function estimateProjectedContextTokens(
 /**
  * Check if compaction should trigger based on context usage.
  */
-export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
+export function shouldCompact(contextTokens: number, contextWindow: number, settings: ResolvedCompactionSettings): boolean {
 	if (!settings.enabled) return false;
 	return contextTokens > contextWindow - settings.reserveTokens;
 }
@@ -716,7 +716,7 @@ function findProjectedCutPoint(
 
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
-	settings: CompactionSettings,
+	settings: ResolvedCompactionSettings,
 ): CompactionPreparation | undefined {
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
@@ -960,4 +960,4 @@ async function generateTurnPrefixSummary(
 		usage: response.usage,
 	};
 }
-export type { CompactionPreparation, CompactionResult, CompactionSettings };
+export type { CompactionPreparation, CompactionResult, ResolvedCompactionSettings };

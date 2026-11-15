@@ -1,6 +1,6 @@
 /**
  * Runs one codemode script in the sandbox. Split from tool.ts and loaded through
- * execute.lazy.ts so the sandbox runtime only loads when a script runs.
+ * dynamic import (see the comment in tool.ts) so the sandbox runtime only loads when a script runs.
  */
 
 import type { AgentTool, AgentToolCallOutcome, AgentToolResult } from "pi-agent-core";
@@ -31,17 +31,10 @@ import { formatSize } from "../../tools/truncate.ts";
 import { combineUsage } from "../../session/usage-totals.ts";
 import { writeOutputFile } from "../../utils/output-files.ts";
 import { Bm25Ranker, createToolSearchDocument, DEFAULT_TOOL_SEARCH_LIMIT } from "../tool-search/tool.ts";
-import {
-	CODEMODE_STORE_ENTRY_TYPE,
-	type CodemodeModelRuntime,
-	type CodemodeNestedCall,
-	type CodemodeStoreEntryData,
-	type CodemodeToolDetails,
-	type CodemodeToolInput,
-	type CodemodeToolOptions,
-	getCodemodeCallableTools,
-	toCodemodeDeclaration,
-} from "./tool.ts";
+import { CODEMODE_STORE_ENTRY_TYPE, getCodemodeCallableTools, toCodemodeDeclaration } from "./declarations.ts";
+import type { CodemodeModelRuntime, CodemodeStoreEntryData, CodemodeToolOptions } from "./declarations.ts";
+import type { CodemodeNestedCall, CodemodeToolDetails } from "./details.ts";
+import type { CodemodeToolInput } from "./codemode-input.ts";
 
 const ARGS_PREVIEW_CHARS = 200;
 const ERROR_PREVIEW_CHARS = 500;

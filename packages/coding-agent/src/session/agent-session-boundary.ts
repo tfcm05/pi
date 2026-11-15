@@ -18,7 +18,7 @@ export async function session_dispatchTurnEndBoundary(
 	message: AssistantMessage,
 	toolResults: ToolResultMessage[],
 ): Promise<boolean> {
-	session._lastActivityOutcome =
+	session._run.lastActivityOutcome =
 		message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" ? "error" : "completed";
 	const messageEntryId = session._findPersistedMessageEntryId(message);
 	if (!session._extensionRunner.hasHandlers("turn_end")) return false;
@@ -37,12 +37,12 @@ export async function session_dispatchTurnEndBoundary(
 	const boundary = await session._extensionRunner.emitBoundary(
 		{
 			type: "turn_end",
-			turnIndex: session._turnIndex,
+			turnIndex: session._run.turnIndex,
 			message,
 			toolResults,
 			messageEntryId,
 			toolResultEntryIds,
-			outcome: session._lastActivityOutcome,
+			outcome: session._run.lastActivityOutcome,
 		},
 		(entries: any) => session._buildBoundaryContext(entries, "turn_end"),
 	);
@@ -57,7 +57,7 @@ export async function session_dispatchTurnEndBoundary(
 export function session_installAgentBoundaryHooks(session: AgentSessionBoundaryHost): void {
 	const previousFinishTurn = session.agent.finishTurn;
 	session.agent.finishTurn = async (turn: any, signal: any) => {
-		session._boundaryDispatchedMessages.add(turn.message);
+		session._mapping.boundaryDispatchedMessages.add(turn.message);
 		const extensionContinue = await session._dispatchTurnEndBoundary(turn.message, turn.toolResults);
 		const previousDecision = await previousFinishTurn?.(turn, signal);
 		if (previousDecision?.action === "end") return previousDecision;
@@ -67,11 +67,9 @@ export function session_installAgentBoundaryHooks(session: AgentSessionBoundaryH
 }
 
 export function session_refreshFinalizedContext(session: AgentSessionBoundaryHost): void {
-	const projection = session.sessionManager.buildSessionProjection();
-	for (const entry of projection.entries) {
-		for (const message of entry.messages) session._entryIdsByMessage.set(message, entry.sourceEntry.id);
-	}
-	session.agent.state.messages = projection.messages;
+	// §2.2: the message→entryId mapping is the memoized projection view
+	// (sessionManager.getEntryIdByMessage); no WeakMap backfill needed here anymore.
+	session.agent.state.messages = session.sessionManager.buildSessionProjection().messages;
 }
 
 export function session_applyBoundaryDrafts(
@@ -130,7 +128,7 @@ export function session_createBoundaryPreviewManager(
 }
 
 export function session_getPendingBoundaryMessages(session: AgentSessionBoundaryHost): AgentMessage[] {
-	return [...session.agent.peekQueuedMessages(), ...session._pendingCustomMessages];
+	return [...session.agent.peekQueuedMessages(), ...session._queue.pendingCustomMessages];
 }
 
 export function session_buildBoundaryContext(
@@ -144,7 +142,7 @@ export function session_buildBoundaryContext(
 	const finalRole = llmMessages[llmMessages.length - 1]?.role;
 	const hasNonSystemContext = llmMessages.some((message) => message.role !== "system");
 	const contextCanContinue = hasNonSystemContext && finalRole !== "assistant";
-	const pendingCustomContext = session._pendingCustomMessages.length > 0;
+	const pendingCustomContext = session._queue.pendingCustomMessages.length > 0;
 	return {
 		contextEntries: projection.entries,
 		contextMessages: projection.messages,
@@ -181,17 +179,17 @@ export function session_reportInvalidBoundaryContinuation(
 
 export async function session_runBeforeSettleBoundary(session: AgentSessionBoundaryHost): Promise<boolean> {
 	if (!session._extensionRunner.hasHandlers("agent_before_settle")) return session.agent.hasQueuedMessages();
-	session._isBeforeSettle = true;
-	session._abortDuringBeforeSettle = false;
+	session._run.isBeforeSettle = true;
+	session._run.abortDuringBeforeSettle = false;
 	try {
 		const result = await session._extensionRunner.emitBoundary(
-			{ type: "agent_before_settle", outcome: session._lastActivityOutcome },
+			{ type: "agent_before_settle", outcome: session._run.lastActivityOutcome },
 			(entries: any) => session._buildBoundaryContext(entries, "agent_before_settle"),
 		);
 		session._commitBoundaryDrafts(result.entries);
 		session._flushPendingCustomMessages();
 		const finalContext = session._buildBoundaryContext([], "agent_before_settle");
-		if (session._abortDuringBeforeSettle) return false;
+		if (session._run.abortDuringBeforeSettle) return false;
 		const shouldContinue = result.continue || session.agent.hasQueuedMessages();
 		if (shouldContinue && !finalContext.canContinue) {
 			if (result.continue) session._reportInvalidBoundaryContinuation("agent_before_settle");
@@ -199,7 +197,7 @@ export async function session_runBeforeSettleBoundary(session: AgentSessionBound
 		}
 		return shouldContinue;
 	} finally {
-		session._isBeforeSettle = false;
+		session._run.isBeforeSettle = false;
 	}
 }
 

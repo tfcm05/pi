@@ -14,7 +14,7 @@ export async function sessionExecuteBash(session: AgentSessionBashHost, command:
 		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },): Promise<BashResult> {
 
 	const abortController = new AbortController();
-	session._bashAbortControllers.add(abortController);
+	session._queue.bashAbortControllers.add(abortController);
 
 	// Apply command prefix if configured (e.g., "shopt -s expand_aliases" for alias support)
 	const prefix = session.settingsManager.getShellCommandPrefix();
@@ -38,7 +38,7 @@ export async function sessionExecuteBash(session: AgentSessionBashHost, command:
 		session.recordBashResult(command, result, options);
 		return result;
 	} finally {
-		session._bashAbortControllers.delete(abortController);
+		session._queue.bashAbortControllers.delete(abortController);
 	}
 }
 
@@ -59,7 +59,7 @@ export function sessionRecordBashResult(session: AgentSessionBashHost, command: 
 	// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering
 	if (session.isStreaming) {
 		// Queue for later - will be flushed on agent_end
-		session._pendingBashMessages.push(bashMessage);
+		session._queue.pendingBashMessages.push(bashMessage);
 	} else {
 		session.sessionManager.appendMessage(bashMessage);
 		session._refreshFinalizedContext();
@@ -68,29 +68,29 @@ export function sessionRecordBashResult(session: AgentSessionBashHost, command: 
 
 export function sessionAbortBash(session: AgentSessionBashHost): void {
 
-	for (const abortController of [...session._bashAbortControllers]) {
+	for (const abortController of [...session._queue.bashAbortControllers]) {
 		abortController.abort();
 	}
 }
 
 export function sessionIsBashRunning(session: AgentSessionBashHost): boolean {
 
-	return session._bashAbortControllers.size > 0;
+	return session._queue.bashAbortControllers.size > 0;
 }
 
 export function sessionHasPendingBashMessages(session: AgentSessionBashHost): boolean {
 
-	return session._pendingBashMessages.length > 0;
+	return session._queue.pendingBashMessages.length > 0;
 }
 
 export function session_flushPendingBashMessages(session: AgentSessionBashHost): void {
 
-	if (session._pendingBashMessages.length === 0) return;
+	if (session._queue.pendingBashMessages.length === 0) return;
 
-	for (const bashMessage of session._pendingBashMessages) {
+	for (const bashMessage of session._queue.pendingBashMessages) {
 		session.sessionManager.appendMessage(bashMessage);
 	}
-	session._pendingBashMessages = [];
+	session._queue.pendingBashMessages = [];
 	session._refreshFinalizedContext();
 }
 

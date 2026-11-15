@@ -53,7 +53,7 @@ export type { TruncationResult } from "../../tools/truncate.ts";
 export { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../settings/trust-manager.ts";
 export { getUsageCostBreakdown } from "../../session/usage-totals.ts";
 export { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
-export { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
+export { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard.ts";
 export { parseGitUrl } from "../../utils/git.ts";
 export { ensurePngTranscoder } from "../../utils/image-convert.ts";
 export { getCwdRelativePath } from "../../utils/paths.ts";

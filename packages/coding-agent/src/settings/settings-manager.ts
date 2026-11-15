@@ -10,6 +10,7 @@ import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "../models/observability/http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "../shared/settings-defaults.ts";
+import type { ResolvedCompactionSettings } from "../shared/compaction-types.ts";
 import type {
 	CacheWarmingMode,
 	CompactionModelOverride,
@@ -267,6 +268,10 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	}
 }
 
+/** SettingsManager structurally satisfies SettingsPort (shared/settings-port.ts); the port exists
+ * so layers below `settings/` (package-manager, resource-loader) do not import the class.
+ * (§四 audit item — documented, no code change: collapsing the port into the class would make
+ * those layers depend on `settings/`, recreating the edge the port removes.) */
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
@@ -842,11 +847,7 @@ export class SettingsManager {
 	}
 
 	/** Resolve each token setting through model override, ordinary setting, then built-in default. */
-	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): {
-		enabled: boolean;
-		reserveTokens: number;
-		keepRecentTokens: number;
-	} {
+	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): ResolvedCompactionSettings {
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(model),

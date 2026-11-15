@@ -5,7 +5,7 @@ function sessionAffinityFormat(options?: TSchemaOptions) {
 	return Type.Union([Type.Literal("openai"), Type.Literal("openai-nosession"), Type.Literal("openrouter")], options);
 }
 
-export const SessionAffinityFormatSchema = sessionAffinityFormat({
+const SessionAffinityFormatSchema = sessionAffinityFormat({
 	description: "Session-affinity header format used to route related requests consistently.",
 });
 
@@ -16,12 +16,12 @@ function thinkingTokenBudgetField(options?: TSchemaOptions) {
 	);
 }
 
-export const ThinkingTokenBudgetFieldSchema = thinkingTokenBudgetField({
+const ThinkingTokenBudgetFieldSchema = thinkingTokenBudgetField({
 	description:
 		'Top-level request field name used by OpenAI-compatible endpoints to cap reasoning tokens. "thinking_token_budget" is used by vLLM, "thinking_budget" by Qwen, DashScope, or SGLang, and "thinking_budget_tokens" by llama.cpp-style servers.',
 });
 
-export const ChatTemplateKwargValueSchema = Type.Union([
+const ChatTemplateKwargValueSchema = Type.Union([
 	Type.String(),
 	Type.Number(),
 	Type.Boolean(),
@@ -45,7 +45,7 @@ function percentileCutoffs(metric: string) {
 	});
 }
 
-export const OpenRouterRoutingSchema = Type.Object(
+const OpenRouterRoutingSchema = Type.Object(
 	{
 		allow_fallbacks: Type.Optional(
 			Type.Boolean({ description: "Whether to allow backup providers to serve requests.", default: true }),
@@ -148,7 +148,7 @@ export const OpenRouterRoutingSchema = Type.Object(
 	},
 );
 
-export const VercelGatewayRoutingSchema = Type.Object(
+const VercelGatewayRoutingSchema = Type.Object(
 	{
 		only: Type.Optional(
 			Type.Array(Type.String(), {
@@ -168,7 +168,7 @@ export const VercelGatewayRoutingSchema = Type.Object(
 	},
 );
 
-export const AnthropicAllowedFallbackModelSchema = Type.Object(
+const AnthropicAllowedFallbackModelSchema = Type.Object(
 	{
 		provider: Type.String({ minLength: 1 }),
 		model: Type.String({ minLength: 1 }),
@@ -185,7 +185,7 @@ function optionalSessionAffinityFormat(options?: TSchemaOptions) {
 	return Type.Optional(sessionAffinityFormat(options));
 }
 
-export const OpenAICompletionsCompatSchema = Type.Object(
+const OpenAICompletionsCompatSchema = Type.Object(
 	{
 		supportsStore: Type.Optional(
 			Type.Boolean({
@@ -349,7 +349,7 @@ export const OpenAICompletionsCompatSchema = Type.Object(
 	},
 );
 
-export const OpenAIResponsesCompatSchema = Type.Object(
+const OpenAIResponsesCompatSchema = Type.Object(
 	{
 		supportsDeveloperRole: optionalCompatBoolean({
 			description: "Whether the provider supports the developer role instead of system.",
@@ -413,7 +413,7 @@ export const OpenAIResponsesCompatSchema = Type.Object(
 	{ description: "Compatibility settings for OpenAI Responses APIs.", additionalProperties: true },
 );
 
-export const AnthropicMessagesCompatSchema = Type.Object(
+const AnthropicMessagesCompatSchema = Type.Object(
 	{
 		supportsEagerToolInputStreaming: Type.Optional(
 			Type.Boolean({
@@ -500,15 +500,6 @@ export const AnthropicMessagesCompatSchema = Type.Object(
 	{ description: "Compatibility settings for Anthropic Messages-compatible APIs.", additionalProperties: true },
 );
 
-export const BedrockCompatSchema = Type.Object(
-	{
-		supportsStrictMode: optionalCompatBoolean({
-			description: "Whether the model supports Bedrock strict tool schemas.",
-			default: false,
-		}),
-	},
-	{ description: "Compatibility settings for Amazon Bedrock models.", additionalProperties: true },
-);
 const ProviderCompatPropertyOverrides = {
 	supportsDeveloperRole: optionalCompatBoolean({
 		description: "Whether the provider supports the developer role instead of system. Defaults are API-specific.",
@@ -588,7 +579,7 @@ function mergeCompatProperties<
 	return { ...merged, ...overrides } as MergedCompatProperties<PropertyGroups, Overrides>;
 }
 
-export const CompatSchemasByApi = {
+const CompatSchemasByApi = {
 	"openai-completions": OpenAICompletionsCompatSchema,
 	"openai-responses": OpenAIResponsesCompatSchema,
 	"anthropic-messages": AnthropicMessagesCompatSchema,
@@ -621,5 +612,3 @@ export interface OpenAICompletionsCompat extends Static<typeof OpenAICompletions
 export interface OpenAIResponsesCompat extends Static<typeof OpenAIResponsesCompatSchema> {}
 /** Compatibility settings for Anthropic Messages-compatible APIs. */
 export interface AnthropicMessagesCompat extends Static<typeof AnthropicMessagesCompatSchema> {}
-/** Compatibility settings for Amazon Bedrock models. */
-export interface BedrockCompat extends Static<typeof BedrockCompatSchema> {}

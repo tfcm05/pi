@@ -85,13 +85,19 @@ function resolveImport(fromFile, spec) {
 // --- graph -----------------------------------------------------------------
 const files = collectSources(srcRoot);
 assertLayerCoverage(files);
-const { full: fullGraph, runtime: runtimeGraph, unresolvable: unresolvedCount } = buildGraphs(srcRoot, files);
+const { full: fullGraph, runtime: runtimeGraph, staticRuntime: staticRuntimeGraph, unresolvable: unresolvedCount } = buildGraphs(srcRoot, files);
 
 const hard = [];
 const soft = [];
 
 // --- cycles ----------------------------------------------------------------
-const runtimeCycles = findCycles(runtimeGraph, files);
+// Runtime cycles are checked on STATIC (eager) edges: a dynamic `import()` is a deferred edge
+// that does not participate in module-evaluation order — `tool.ts -> execute.lazy.ts ->
+// execute.ts -> tool.ts` is a genuine import cycle on paper, but evaluating tool.ts never
+// evaluates execute.ts (both lazy hops defer). Static edges are what can actually deadlock a
+// module graph, so that is the invariant the hard check guards. Cold-path guard still counts
+// dynamic edges (a dynamic import must not reach forbidden modules).
+const runtimeCycles = findCycles(staticRuntimeGraph, files);
 const runtimeCycleKeys = new Set(runtimeCycles.map((c) => c.map(rel).sort().join("|")));
 for (const comp of runtimeCycles) {
 	const members = comp.map(rel).sort();
@@ -131,10 +137,14 @@ for (const [a, targets] of fullDirs) {
 // --- baseline --------------------------------------------------------------
 let baseline = new Set();
 let reasons = {};
+/** Budget: max type-only module cycles allowed; may only decrease. */
+let typeOnlyCycleBudget = 0;
 if (fs.existsSync(baselinePath)) {
 	const parsed = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
 	baseline = new Set(parsed.violations ?? []);
 	reasons = parsed.reasons ?? {};
+	/** Budget: max type-only module cycles allowed; may only decrease. */
+	typeOnlyCycleBudget = parsed.typeOnlyCycleBudget ?? 0;
 }
 
 soft.sort();
@@ -151,8 +161,11 @@ if (verbose) {
 }
 
 if (updateBaseline) {
-	// Reasons survive a re-pin for violations that still exist.
+	// Reasons survive a re-pin for violations that still exist. The cycle budget is a
+	// maximum: it ratchets down to the current count and never grows past a lower pin.
 	const keptReasons = Object.fromEntries(Object.entries(reasons).filter(([v]) => soft.includes(v)));
+	const typeOnlyCyclesNow = soft.filter((s) => s.startsWith("type-only module cycle"));
+	const nextBudget = Math.min(typeOnlyCycleBudget, typeOnlyCyclesNow.length);
 	fs.writeFileSync(
 		baselinePath,
 		`${JSON.stringify(
@@ -160,21 +173,32 @@ if (updateBaseline) {
 				note:
 					"Accepted architecture debt: layer violations (runtime and type-only) plus type-only module cycles. " +
 					"This list may only shrink. Regenerate with --update-baseline; growing it is a deliberate, reviewable " +
-					"decision. Every entry needs a reason in `reasons`; the check fails on an unexplained one.",
+					"decision. Every entry needs a reason in `reasons`; the check fails on an unexplained one. " +
+					"typeOnlyCycleBudget is the max allowed type-only module cycles; it may only decrease.",
 				violations: soft,
 				reasons: keptReasons,
+				typeOnlyCycleBudget: nextBudget,
 			},
 			null,
 			2,
 		)}\n`,
 	);
-	console.log(`baseline updated: ${soft.length} baselined violation(s) -> ${path.relative(process.cwd(), baselinePath)}`);
+	console.log(`baseline updated: ${soft.length} baselined violation(s), type-only cycle budget ${nextBudget} -> ${path.relative(process.cwd(), baselinePath)}`);
 	process.exit(hard.length ? 1 : 0);
 }
 
 const newSoft = soft.filter((s) => !baseline.has(s));
 const fixed = [...baseline].filter((b) => !soft.includes(b));
 const problems = [...hard, ...newSoft];
+
+// Cycle budget: the number of type-only module cycles may only decrease. A runtime cycle is
+// always hard, so only the type-only ones count against the budget.
+const typeOnlyCycles = soft.filter((s) => s.startsWith("type-only module cycle"));
+if (typeOnlyCycles.length > typeOnlyCycleBudget) {
+	problems.push(
+		`type-only module cycle budget exceeded: ${typeOnlyCycles.length} > ${typeOnlyCycleBudget} (budget may only decrease; fix cycles or ratchet with --update-baseline)`,
+	);
+}
 
 if (problems.length) {
 	console.error(`FAIL architecture: ${problems.length} violation(s) not in baseline\n`);
@@ -193,8 +217,24 @@ if (unexplained.length) {
 	process.exit(1);
 }
 
+// 基线理由过期检查：一条 baseline reason 不应比它所解释的前提活得更久。
+// 每个条目把某条已入基线的违规映射到“其记录的过期条件是否已满足”。
+// 满足时大声告警，促使重新审视（修复，或带新理由重新钉住），
+// 而不是无声地永远留在基线里。
+const EXPIRED_REASONS = {};
+for (const s of soft) {
+	if (EXPIRED_REASONS[s] && reasons[s]) {
+		console.warn(
+			`WARN baselined reason expired for: ${s}\n` +
+				`  Its expiry condition is met. Re-review: fix the violation or re-pin with an updated reason.\n` +
+				`  其过期条件已满足，请重新审视：修复该违规，或更新理由后重新钉住。`,
+		);
+	}
+}
+
 console.log(
 	`OK architecture: ${files.length} modules, no runtime cycles, ${soft.length} baselined violation(s), ` +
+		`type-only cycles ${typeOnlyCycles.length}/${typeOnlyCycleBudget}, ` +
 		`${unresolvedCount} unresolvable dynamic import(s)` +
 		`${fixed.length ? `, ${fixed.length} ready to ratchet down` : ""}`,
 );

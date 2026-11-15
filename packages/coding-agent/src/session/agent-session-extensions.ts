@@ -14,22 +14,22 @@ import type { AgentSessionExtensionsHost } from "./agent-session-host.ts";
 
 export async function sessionBindExtensions(session: AgentSessionExtensionsHost, bindings: ExtensionBindings): Promise<void> {
 	if (bindings.uiContext !== undefined) {
-		session._extensionUIContext = bindings.uiContext;
+		session._ext.extensionUIContext = bindings.uiContext;
 	}
 	if (bindings.mode !== undefined) {
-		session._extensionMode = bindings.mode;
+		session._ext.extensionMode = bindings.mode;
 	}
 	if (bindings.commandContextActions !== undefined) {
-		session._extensionCommandContextActions = bindings.commandContextActions;
+		session._ext.extensionCommandContextActions = bindings.commandContextActions;
 	}
 	if (bindings.abortHandler !== undefined) {
-		session._extensionAbortHandler = bindings.abortHandler;
+		session._ext.extensionAbortHandler = bindings.abortHandler;
 	}
 	if (bindings.shutdownHandler !== undefined) {
-		session._extensionShutdownHandler = bindings.shutdownHandler;
+		session._ext.extensionShutdownHandler = bindings.shutdownHandler;
 	}
 	if (bindings.onError !== undefined) {
-		session._extensionErrorListener = bindings.onError;
+		session._ext.extensionErrorListener = bindings.onError;
 	}
 
 	session_applyExtensionBindings(session, session._extensionRunner);
@@ -91,12 +91,12 @@ export function sessionGetExtensionSourceLabel(session: AgentSessionExtensionsHo
 }
 
 export function session_applyExtensionBindings(session: AgentSessionExtensionsHost, runner: ExtensionRunner): void {
-	runner.setUIContext(session._extensionUIContext, session._extensionMode);
-	runner.bindCommandContext(session._extensionCommandContextActions);
+	runner.setUIContext(session._ext.extensionUIContext, session._ext.extensionMode);
+	runner.bindCommandContext(session._ext.extensionCommandContextActions);
 
-	session._extensionErrorUnsubscriber?.();
-	session._extensionErrorUnsubscriber = session._extensionErrorListener
-		? runner.onError(session._extensionErrorListener)
+	session._ext.extensionErrorUnsubscriber?.();
+	session._ext.extensionErrorUnsubscriber = session._ext.extensionErrorListener
+		? runner.onError(session._ext.extensionErrorListener)
 		: undefined;
 }
 
@@ -183,15 +183,15 @@ export function session_bindExtensionCore(session: AgentSessionExtensionsHost, r
 			isProjectTrusted: () => session.settingsManager.isProjectTrusted(),
 			getSignal: () => session.agent.signal,
 			abort: () => {
-				if (session._extensionAbortHandler) {
-					session._extensionAbortHandler();
+				if (session._ext.extensionAbortHandler) {
+					session._ext.extensionAbortHandler();
 					return;
 				}
 				void session.abort();
 			},
 			hasPendingMessages: () => session.pendingMessageCount > 0,
 			shutdown: () => {
-				session._extensionShutdownHandler?.();
+				session._ext.extensionShutdownHandler?.();
 			},
 			getContextUsage: () => session.getContextUsage(),
 			compact: (options) => {

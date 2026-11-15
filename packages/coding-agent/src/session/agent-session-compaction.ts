@@ -56,14 +56,14 @@ export async function session_runDefaultCompaction(session: AgentSessionCompacti
 
 export function session_clearManualCompactionState(session: AgentSessionCompactionHost): void {
 
-	session._compactionAbortController = undefined;
+	session._recovery.compactionAbortController = undefined;
 	session._resolveIdleWaitIfIdle();
 }
 
 export async function sessionCompact(session: AgentSessionCompactionHost, customInstructions?: string): Promise<CompactionResult> {
 
 	await session.abort();
-	session._compactionAbortController = new AbortController();
+	session._recovery.compactionAbortController = new AbortController();
 	session._emit({ type: "compaction_start", reason: "manual" });
 	let fromExtension = false;
 	let cancelledByExtension = false;
@@ -97,7 +97,7 @@ export async function sessionCompact(session: AgentSessionCompactionHost, custom
 				customInstructions,
 				reason: "manual",
 				willRetry: false,
-				signal: session._compactionAbortController.signal,
+				signal: session._recovery.compactionAbortController.signal,
 			})) as SessionBeforeCompactResult | undefined;
 
 			if (result?.cancel) {
@@ -125,13 +125,13 @@ export async function sessionCompact(session: AgentSessionCompactionHost, custom
 				preparation,
 				model,
 				customInstructions,
-				session._compactionAbortController.signal,
+				session._recovery.compactionAbortController.signal,
 				"manual",
 			);
 			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(result));
 		}
 
-		if (session._compactionAbortController.signal.aborted) {
+		if (session._recovery.compactionAbortController.signal.aborted) {
 			throw new Error("Compaction cancelled");
 		}
 
@@ -175,7 +175,7 @@ export async function sessionCompact(session: AgentSessionCompactionHost, custom
 		return compactionResult;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		const aborted = session._compactionAbortController.signal.aborted || cancelledByExtension;
+		const aborted = session._recovery.compactionAbortController.signal.aborted || cancelledByExtension;
 		const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
 		session._clearManualCompactionState();
 		session._emit({
@@ -201,13 +201,13 @@ export async function sessionCompact(session: AgentSessionCompactionHost, custom
 
 export function sessionAbortCompaction(session: AgentSessionCompactionHost): void {
 
-	session._compactionAbortController?.abort();
-	session._autoCompactionAbortController?.abort();
+	session._recovery.compactionAbortController?.abort();
+	session._recovery.autoCompactionAbortController?.abort();
 }
 
 export function sessionAbortBranchSummary(session: AgentSessionCompactionHost): void {
 
-	session._branchSummaryAbortController?.abort();
+	session._recovery.branchSummaryAbortController?.abort();
 }
 
 export async function session_checkCompaction(session: AgentSessionCompactionHost, assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
@@ -279,7 +279,7 @@ export async function session_checkCompaction(session: AgentSessionCompactionHos
 			return await session._runAutoCompaction("overflow", false);
 		}
 
-		if (session._overflowRecoveryAttempted) {
+		if (session._run.overflowRecoveryAttempted) {
 			const errorMessage = contextOverflow
 				? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
 				: "Truncated response recovery failed after one compact-and-retry attempt.";
@@ -302,10 +302,10 @@ export async function session_checkCompaction(session: AgentSessionCompactionHos
 		}
 
 		// Persistently omit the selected final attempt before post-run recovery compaction.
-		session._overflowRecoveryAttempted = true;
+		session._run.overflowRecoveryAttempted = true;
 		session._omitRecoveryAttempt(assistantMessage);
 		const retry = await session._runAutoCompaction("overflow", willRetry);
-		if (retry) session._failedResponse = assistantMessage;
+		if (retry) session._run.failedResponse = assistantMessage;
 		return retry;
 	}
 
@@ -368,7 +368,7 @@ export async function session_runAutoCompaction(session: AgentSessionCompactionH
 		}
 
 		abortController = new AbortController();
-		session._autoCompactionAbortController = abortController;
+		session._recovery.autoCompactionAbortController = abortController;
 		started = true;
 		session._emit({ type: "compaction_start", reason });
 		abortController.signal.throwIfAborted();
@@ -481,8 +481,8 @@ export async function session_runAutoCompaction(session: AgentSessionCompactionH
 		}
 		return false;
 	} finally {
-		if (session._autoCompactionAbortController === abortController) {
-			session._autoCompactionAbortController = undefined;
+		if (session._recovery.autoCompactionAbortController === abortController) {
+			session._recovery.autoCompactionAbortController = undefined;
 		}
 		session._resolveIdleWaitIfIdle();
 	}

@@ -24,6 +24,7 @@ import {
 	type ThinkingLevelMap,
 } from "pi-ai";
 import type { SessionEntry } from "../shared/session-entry.ts";
+import { VALID_THINKING_LEVELS } from "./thinking-level.ts";
 
 /** API id of virtual catalog entries. Requests for it fail unless routed first. */
 export const VIRTUAL_MODEL_API = "pi-virtual";
@@ -38,7 +39,7 @@ export interface VirtualModelStateData<TState = unknown> {
 	state: TState;
 }
 
-const THINKING_LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const THINKING_LEVELS: readonly ModelThinkingLevel[] = VALID_THINKING_LEVELS;
 
 /**
  * Why a request is being routed.
