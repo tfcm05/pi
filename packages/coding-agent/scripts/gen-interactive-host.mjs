@@ -6,17 +6,22 @@
  * come from the compiler. Forwarders that refer to a helper module are rewritten from that
  * helper's own `.d.ts`, dropping its `this` parameter.
  *
- * Run: node packages/coding-agent/scripts/gen-interactive-host.mjs
+ * Run: node packages/coding-agent/scripts/gen-interactive-host.mjs [--check]
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createScanner, LanguageVariant, SyntaxKind as K } from "typescript/unstable/ast";
 
 const repo = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
 const pkg = path.join(repo, "packages/coding-agent");
 const modeDir = path.join(pkg, "src/modes/interactive");
 const outFile = path.join(modeDir, "interactive-host.ts");
+
+const checkMode = process.argv.includes("--check");
+// Reports stay write-mode-only; the check verdict is a single stdout/stderr line at the end.
+if (checkMode) console.log = () => {};
 
 /** Helper module basename → the namespace identifier the class imports it as. */
 const HELPERS = new Map([
@@ -370,11 +375,745 @@ function indentDoc(decl) {
 const sorted = [...emittedMembers].sort(([a], [b]) => a.localeCompare(b));
 const names = sorted.map(([n]) => n);
 
+const SLICES = [
+	["interactive-format.ts", "InteractiveFormatHost"],
+	["interactive-status.ts", "InteractiveStatusHost"],
+	["interactive-extension-ui.ts", "InteractiveExtensionUiHost"],
+	["interactive-render.ts", "InteractiveRenderHost"],
+	["interactive-lifecycle.ts", "InteractiveLifecycleHost"],
+	["interactive-selectors.ts", "InteractiveSelectorsHost"],
+	["interactive-event.ts", "InteractiveEventHost"],
+	["interactive-commands.ts", "InteractiveCommandsHost"],
+	["interactive-editor.ts", "InteractiveEditorHost"],
+	["interactive-ui-helpers.ts", "InteractiveUiHelpersHost"],
+];
+
+
+/** Names after `host.` / `host?.` in one sibling. `host` is the parameter these modules take. */
+function hostMembersUsed(file) {
+	const text = fs.readFileSync(file, "utf8");
+	return [...scanHostMembersInRange(text, 0, text.length, file)].sort();
+}
+
+function lineAt(text, index) {
+	return text.slice(0, index).split("\n").length;
+}
+
+function skipWhitespace(text, i) {
+	while (i < text.length && /\s/.test(text[i])) i++;
+	return i;
+}
+
+function skipStringLiteral(text, i) {
+	const q = text[i];
+	i++;
+	while (i < text.length) {
+		if (text[i] === "\\") {
+			i += 2;
+			continue;
+		}
+		if (text[i] === q) return i + 1;
+		i++;
+	}
+	return i;
+}
+
+function skipGenericAngle(text, i) {
+	i = skipWhitespace(text, i);
+	if (text[i] !== "<") return i;
+	let depth = 0;
+	for (; i < text.length; i++) {
+		const ch = text[i];
+		if (ch === '"' || ch === "'" || ch === "`") {
+			i = skipStringLiteral(text, i) - 1;
+			continue;
+		}
+		if (ch === "<") depth++;
+		else if (ch === ">") {
+			depth--;
+			if (depth === 0) return i + 1;
+		}
+	}
+	return i;
+}
+
+function findMatchingParen(text, openIdx) {
+	let depth = 0;
+	for (let i = openIdx; i < text.length; i++) {
+		const ch = text[i];
+		if (ch === '"' || ch === "'" || ch === "`") {
+			i = skipStringLiteral(text, i) - 1;
+			continue;
+		}
+		if (ch === "(") depth++;
+		else if (ch === ")") {
+			depth--;
+			if (depth === 0) return i;
+		}
+	}
+	return -1;
+}
+
+function skipTypeAnnotation(text, start) {
+	let i = skipWhitespace(text, start);
+	if (text[i] === "{") {
+		const close = findMatchingBrace(text, i);
+		if (close < 0) return start;
+		const next = skipWhitespace(text, close);
+		if (text[next] === "{") return next;
+		return close;
+	}
+	let angle = 0;
+	let paren = 0;
+	let bracket = 0;
+	for (; i < text.length; i++) {
+		const ch = text[i];
+		if (ch === '"' || ch === "'" || ch === "`") {
+			i = skipStringLiteral(text, i) - 1;
+			continue;
+		}
+		if (ch === "<") angle++;
+		else if (ch === ">" && angle > 0) angle--;
+		else if (ch === "(") paren++;
+		else if (ch === ")" && paren > 0) paren--;
+		else if (ch === "[") bracket++;
+		else if (ch === "]" && bracket > 0) bracket--;
+		else if (ch === "{" && angle === 0 && paren === 0 && bracket === 0) return i;
+	}
+	return i;
+}
+
+function skipReturnTypeToBody(text, afterParams) {
+	let i = skipWhitespace(text, afterParams + 1);
+	if (text[i] === ":") {
+		i = skipTypeAnnotation(text, i + 1);
+	} else if (text[i] !== "{") {
+		return -1;
+	}
+	i = skipWhitespace(text, i);
+	return text[i] === "{" ? i : -1;
+}
+
+/**
+ * Position after the `}` matching the `{` at openIdx, or -1. Token-based: the char-level
+ * walker mis-paired on apostrophes in comments, regex literals, and nested templates.
+ * Scans from 0 so regex/template state at openIdx is right; O(file) per call.
+ */
+function findMatchingBrace(text, openIdx) {
+	const sc = createScanner(true, LanguageVariant.Standard);
+	sc.setText(text);
+	const regexPrev = new Set([
+		K.OpenBraceToken, K.OpenParenToken, K.OpenBracketToken, K.CommaToken, K.SemicolonToken,
+		K.ColonToken, K.EqualsToken, K.BarBarToken, K.AmpersandAmpersandToken, K.QuestionQuestionToken,
+		K.PlusToken, K.MinusToken, K.TildeToken, K.ExclamationToken, K.ReturnKeyword, K.ThrowKeyword,
+		K.TypeOfKeyword, K.VoidKeyword, K.DeleteKeyword, K.AwaitKeyword, K.YieldKeyword, K.CaseKeyword,
+		K.ElseKeyword, K.EqualsGreaterThanToken, K.QuestionToken,
+	]);
+	const OB = K.OpenBraceToken;
+	const CB = K.CloseBraceToken;
+	let prev = -1;
+	let brace = 0;
+	const interp = [];
+	let target = -1;
+	while (true) {
+		let k = sc.scan();
+		if (k === K.EndOfFile) return -1;
+		if ((k === K.SlashToken || k === K.SlashEqualsToken) && (prev < 0 || regexPrev.has(prev))) k = sc.reScanSlashToken();
+		if (k === K.GreaterThanToken) k = sc.reScanGreaterToken();
+		if (k === K.LessThanToken) k = sc.reScanLessThanToken();
+		if (k === K.TemplateHead || k === K.TemplateMiddle) interp.push(brace);
+		if (k === CB && interp.length && brace === interp[interp.length - 1]) {
+			const pos = sc.getTokenStart();
+			sc.setText(text);
+			sc.resetTokenState(pos);
+			k = sc.reScanTemplateToken(false);
+			interp.pop();
+			if (k === K.TemplateMiddle) interp.push(brace);
+			prev = k;
+			continue;
+		}
+		if (k === OB) {
+			brace++;
+			if (target < 0 && sc.getTokenStart() === openIdx) target = brace;
+		} else if (k === CB) {
+			brace--;
+			if (target >= 0 && brace === target - 1) return sc.getTokenEnd();
+		}
+		prev = k;
+	}
+}
+
+function scanHostMembersInRange(text, rangeStart, rangeEnd, fileLabel) {
+	const sc = createScanner(true, LanguageVariant.Standard);
+	sc.setText(text);
+	const regexPrev = new Set([
+		K.OpenBraceToken, K.OpenParenToken, K.OpenBracketToken, K.CommaToken, K.SemicolonToken,
+		K.ColonToken, K.EqualsToken, K.BarBarToken, K.AmpersandAmpersandToken, K.QuestionQuestionToken,
+		K.PlusToken, K.MinusToken, K.TildeToken, K.ExclamationToken, K.ReturnKeyword, K.ThrowKeyword,
+		K.TypeOfKeyword, K.VoidKeyword, K.DeleteKeyword, K.AwaitKeyword, K.YieldKeyword, K.CaseKeyword,
+		K.ElseKeyword, K.EqualsGreaterThanToken, K.QuestionToken,
+	]);
+	const OB = K.OpenBraceToken;
+	const CB = K.CloseBraceToken;
+	let prev = -1;
+	let brace = 0;
+	const interp = [];
+	const used = new Set();
+	const unknown = [];
+	let expectDot = false;
+	let expectMember = false;
+	while (true) {
+		let k = sc.scan();
+		if (k === K.EndOfFile) break;
+		// The full normalization pipeline runs for every token up to rangeEnd: skipping the
+		// rescan/template-dance for pre-range tokens corrupts tokenization (a template `}` left
+		// un-rescanned makes the scanner swallow the next backtick into a bogus template token).
+		if ((k === K.SlashToken || k === K.SlashEqualsToken) && (prev < 0 || regexPrev.has(prev))) k = sc.reScanSlashToken();
+		if (k === K.GreaterThanToken) k = sc.reScanGreaterToken();
+		if (k === K.LessThanToken) k = sc.reScanLessThanToken();
+		const tokStart = sc.getTokenStart();
+		const tokEnd = sc.getTokenEnd();
+		if (tokStart >= rangeEnd) break;
+		if (k === K.TemplateHead || k === K.TemplateMiddle) interp.push(brace);
+		if (k === CB && interp.length && brace === interp[interp.length - 1]) {
+			const pos = sc.getTokenStart();
+			sc.setText(text);
+			sc.resetTokenState(pos);
+			k = sc.reScanTemplateToken(false);
+			interp.pop();
+			if (k === K.TemplateMiddle) interp.push(brace);
+			prev = k;
+			expectDot = false;
+			expectMember = false;
+			continue;
+		}
+		if (k === OB) brace++;
+		else if (k === CB) brace--;
+		if (expectMember && k === K.Identifier) {
+			if (tokEnd > rangeStart) {
+				const name = sc.getTokenText();
+				if (emittedMembers.has(name)) used.add(name);
+				else if (fileLabel) unknown.push(`${path.basename(String(fileLabel))} host.${name}`);
+			}
+			expectMember = false;
+			prev = k;
+			continue;
+		}
+		if (expectDot && (k === K.DotToken || k === K.QuestionDotToken)) {
+			expectMember = true;
+			expectDot = false;
+			prev = k;
+			continue;
+		}
+		expectDot = false;
+		expectMember = false;
+		if (k === K.Identifier && sc.getTokenText() === "host" && prev !== K.DotToken && prev !== K.QuestionDotToken) {
+			expectDot = true;
+		}
+		prev = k;
+	}
+	if (unknown.length && fileLabel) {
+		console.error(unknown.join("\n"));
+		throw new Error("host member scan saw names that are not on InteractiveHost");
+	}
+	return used;
+}
+
+function listInteractiveModuleFiles() {
+	return fs
+		.readdirSync(modeDir)
+		.filter((name) => name.startsWith("interactive-") && name.endsWith(".ts") && name !== "interactive-host.ts")
+		.sort();
+}
+
+function parseModuleImports(text) {
+	const namespaces = new Map();
+	const named = new Map();
+	const importRe =
+		/import\s+(?:type\s+)?(?:\*\s+as\s+([A-Za-z_$][\w$]*)|\{([\s\S]*?)\})\s+from\s+"\.\/(interactive-[^"]+\.ts)"/g;
+	let m;
+	while ((m = importRe.exec(text))) {
+		const from = m[3];
+		if (m[1]) namespaces.set(m[1], from);
+		if (m[2]) {
+			for (const part of m[2].split(",")) {
+				const trimmed = part.trim().replace(/^type\s+/, "");
+				if (!trimmed) continue;
+				const asMatch = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(trimmed);
+				if (!asMatch) continue;
+				const exportName = asMatch[1];
+				const local = asMatch[2] || exportName;
+				named.set(local, { basename: from, exportName });
+			}
+		}
+	}
+	return { namespaces, named };
+}
+
+function buildFunctionIndex(moduleFiles) {
+	const exported = new Map();
+	const all = new Map();
+	for (const basename of moduleFiles) {
+		const text = fs.readFileSync(path.join(modeDir, basename), "utf8");
+		const exp = new Set();
+		const every = new Set();
+		const re = /^(export\s+)?(async\s+)?function\s+([A-Za-z_$][\w$]*)/gm;
+		let m;
+		while ((m = re.exec(text))) {
+			every.add(m[3]);
+			if (m[1]) exp.add(m[3]);
+		}
+		exported.set(basename, exp);
+		all.set(basename, every);
+	}
+	return { exported, all };
+}
+
+function findExportedHostFunctions(text, basename) {
+	const fns = [];
+	const re = /^(?:export\s+)?(async\s+)?function\s+([A-Za-z_$][\w$]*)/gm;
+	let m;
+	while ((m = re.exec(text))) {
+		const name = m[2];
+		let i = m.index + m[0].length;
+		i = skipGenericAngle(text, i);
+		i = skipWhitespace(text, i);
+		if (text[i] !== "(") continue;
+		const paramsEnd = findMatchingParen(text, i);
+		if (paramsEnd < 0) continue;
+		const params = text.slice(i + 1, paramsEnd);
+		if (!/^\s*host\s*:/m.test(params)) continue;
+		const bodyOpen = skipReturnTypeToBody(text, paramsEnd);
+		if (bodyOpen < 0) continue;
+		const bodyEnd = findMatchingBrace(text, bodyOpen);
+		if (bodyEnd < 0) continue;
+		fns.push({
+			basename,
+			name,
+			key: `${basename}:${name}`,
+			bodyStart: bodyOpen,
+			bodyEnd,
+			line: lineAt(text, m.index),
+		});
+	}
+	return fns;
+}
+
+/**
+ * All tokens in [rangeStart, rangeEnd) with full scanner normalization. The rescan/template
+ * pipeline must run for every token from 0 — skipping it for pre-range tokens corrupts
+ * tokenization (a template `}` left un-rescanned swallows the next backtick).
+ */
+function tokenizeRange(text, rangeStart, rangeEnd) {
+	const sc = createScanner(true, LanguageVariant.Standard);
+	sc.setText(text);
+	const regexPrev = new Set([
+		K.OpenBraceToken, K.OpenParenToken, K.OpenBracketToken, K.CommaToken, K.SemicolonToken,
+		K.ColonToken, K.EqualsToken, K.BarBarToken, K.AmpersandAmpersandToken, K.QuestionQuestionToken,
+		K.PlusToken, K.MinusToken, K.TildeToken, K.ExclamationToken, K.ReturnKeyword, K.ThrowKeyword,
+		K.TypeOfKeyword, K.VoidKeyword, K.DeleteKeyword, K.AwaitKeyword, K.YieldKeyword, K.CaseKeyword,
+		K.ElseKeyword, K.EqualsGreaterThanToken, K.QuestionToken,
+	]);
+	const tokens = [];
+	let prev = -1;
+	let brace = 0;
+	const interp = [];
+	while (true) {
+		let k = sc.scan();
+		if (k === K.EndOfFile) break;
+		if ((k === K.SlashToken || k === K.SlashEqualsToken) && (prev < 0 || regexPrev.has(prev))) k = sc.reScanSlashToken();
+		if (k === K.GreaterThanToken) k = sc.reScanGreaterToken();
+		if (k === K.LessThanToken) k = sc.reScanLessThanToken();
+		if (sc.getTokenStart() >= rangeEnd) break;
+		if (k === K.TemplateHead || k === K.TemplateMiddle) interp.push(brace);
+		if (k === K.CloseBraceToken && interp.length && brace === interp[interp.length - 1]) {
+			const pos = sc.getTokenStart();
+			sc.setText(text);
+			sc.resetTokenState(pos);
+			k = sc.reScanTemplateToken(false);
+			interp.pop();
+			if (k === K.TemplateMiddle) interp.push(brace);
+			prev = k;
+			continue;
+		}
+		if (k === K.OpenBraceToken) brace++;
+		else if (k === K.CloseBraceToken) brace--;
+		if (sc.getTokenEnd() > rangeStart) {
+			tokens.push({ kind: k, start: sc.getTokenStart(), end: sc.getTokenEnd(), text: sc.getTokenText() });
+		}
+		prev = k;
+	}
+	return tokens;
+}
+
+/** Callee of the call whose `(` is tokens[idx], from the identifier(s) right before it. */
+function calleeFromTokens(tokens, idx) {
+	const t = tokens[idx - 1];
+	if (!t || t.kind !== K.Identifier) return null;
+	if (tokens[idx - 2]?.kind === K.NewKeyword) return null; // constructor call, not a module edge
+	const prevKind = tokens[idx - 2]?.kind;
+	if (prevKind === K.DotToken || prevKind === K.QuestionDotToken) {
+		const ns = tokens[idx - 3];
+		if (ns && ns.kind === K.Identifier) return { qualifier: ns.text, name: t.text };
+		return null;
+	}
+	return { qualifier: null, name: t.text };
+}
+
+function resolveCalleeToken(callee, imports, basename, exportIndex) {
+	if (callee.qualifier !== null) {
+		const mod = imports.namespaces.get(callee.qualifier);
+		if (mod && exportIndex.exported.get(mod)?.has(callee.name)) {
+			return { targetKey: `${mod}:${callee.name}`, label: `${callee.qualifier}.${callee.name}` };
+		}
+		return null;
+	}
+	const imp = imports.named.get(callee.name);
+	if (imp) {
+		if (exportIndex.exported.get(imp.basename)?.has(imp.exportName)) {
+			return { targetKey: `${imp.basename}:${imp.exportName}`, label: callee.name };
+		}
+		return null;
+	}
+	if (exportIndex.all.get(basename)?.has(callee.name)) {
+		return { targetKey: `${basename}:${callee.name}`, label: callee.name };
+	}
+	return null;
+}
+
+/**
+ * Edges caller -> host-taking module function for every call in [bodyStart, bodyEnd) that
+ * passes `host` as a bare top-level argument. Token-based: the previous char-level paren
+ * walk desynced on parens inside comments/regexes and skipped real edges.
+ */
+function findHostPassingEdges(text, bodyStart, bodyEnd, imports, basename, exportIndex, warnings) {
+	const tokens = tokenizeRange(text, bodyStart, bodyEnd);
+	const match = new Map();
+	const stack = [];
+	for (let idx = 0; idx < tokens.length; idx++) {
+		const t = tokens[idx];
+		if (t.kind === K.OpenParenToken || t.kind === K.OpenBraceToken || t.kind === K.OpenBracketToken) stack.push(idx);
+		else if (t.kind === K.CloseParenToken || t.kind === K.CloseBraceToken || t.kind === K.CloseBracketToken) {
+			for (let j = stack.length - 1; j >= 0; j--) {
+				const o = tokens[stack[j]];
+				const pair =
+					(o.kind === K.OpenParenToken && t.kind === K.CloseParenToken) ||
+					(o.kind === K.OpenBraceToken && t.kind === K.CloseBraceToken) ||
+					(o.kind === K.OpenBracketToken && t.kind === K.CloseBracketToken);
+				if (pair) {
+					match.set(stack[j], idx);
+					stack.length = j;
+					break;
+				}
+			}
+		}
+	}
+	const edges = [];
+	for (let idx = 0; idx < tokens.length; idx++) {
+		const t = tokens[idx];
+		if (t.kind !== K.OpenParenToken) continue;
+		const close = match.get(idx);
+		if (close === undefined) continue;
+		let paren = 1;
+		let braceDepth = 0;
+		let bracket = 0;
+		let passes = false;
+		for (let j = idx + 1; j < close; j++) {
+			const u = tokens[j];
+			if (u.kind === K.OpenParenToken) paren++;
+			else if (u.kind === K.CloseParenToken) paren--;
+			else if (u.kind === K.OpenBraceToken) braceDepth++;
+			else if (u.kind === K.CloseBraceToken) braceDepth--;
+			else if (u.kind === K.OpenBracketToken) bracket++;
+			else if (u.kind === K.CloseBracketToken) bracket--;
+			else if (u.kind === K.Identifier && u.text === "host" && paren === 1 && braceDepth === 0 && bracket === 0) {
+				const pv = tokens[j - 1];
+				const nx = tokens[j + 1];
+				// `host.member` reads off the host; only a standalone `host` argument hands it over.
+				if (
+					(!pv || (pv.kind !== K.DotToken && pv.kind !== K.QuestionDotToken)) &&
+					(!nx || (nx.kind !== K.DotToken && nx.kind !== K.QuestionDotToken))
+				) {
+					passes = true;
+					break;
+				}
+			}
+		}
+		if (!passes) continue;
+		const callee = calleeFromTokens(tokens, idx);
+		if (!callee) continue;
+		if (callee.qualifier !== null && !imports.namespaces.has(callee.qualifier)) continue; // local method call
+		const resolved = resolveCalleeToken(callee, imports, basename, exportIndex);
+		if (resolved) edges.push(resolved);
+		else {
+			const label = callee.qualifier ? `${callee.qualifier}.${callee.name}` : callee.name;
+			warnings.push(`${basename}:${lineAt(text, t.start)} ${label}(host, …)`);
+		}
+	}
+	return edges;
+}
+
+function computeNeedsFixpoint(allFns, fnDirect, fnEdges) {
+	const needs = new Map();
+	const prov = new Map();
+	for (const fn of allFns) {
+		needs.set(fn.key, new Set(fnDirect.get(fn.key) ?? []));
+		prov.set(fn.key, new Map());
+	}
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const fn of allFns) {
+			for (const edge of fnEdges.get(fn.key) ?? []) {
+				const calleeNeeds = needs.get(edge.targetKey);
+				if (!calleeNeeds) continue;
+				const callerNeeds = needs.get(fn.key);
+				const callerProv = prov.get(fn.key);
+				for (const m of calleeNeeds) {
+					if (!callerNeeds.has(m)) {
+						callerNeeds.add(m);
+						callerProv.set(m, edge.label);
+						changed = true;
+					}
+				}
+			}
+		}
+	}
+	return { needs, prov };
+}
+
+function detectHostEdgeCycles(allFns, fnEdges) {
+	const adj = new Map();
+	for (const fn of allFns) adj.set(fn.key, []);
+	for (const fn of allFns) {
+		for (const edge of fnEdges.get(fn.key) ?? []) {
+			// Self-recursion is not a wave-blocking cycle; the fixpoint already handles it.
+			if (edge.targetKey !== fn.key) adj.get(fn.key).push(edge.targetKey);
+		}
+	}
+	const cycles = [];
+	const visiting = new Set();
+	const visited = new Set();
+	const stack = [];
+	function dfs(node) {
+		if (visited.has(node)) return;
+		if (visiting.has(node)) {
+			const idx = stack.indexOf(node);
+			if (idx >= 0) cycles.push(stack.slice(idx).concat(node));
+			return;
+		}
+		visiting.add(node);
+		stack.push(node);
+		for (const next of adj.get(node) ?? []) dfs(next);
+		stack.pop();
+		visiting.delete(node);
+		visited.add(node);
+	}
+	for (const fn of allFns) dfs(fn.key);
+	return cycles;
+}
+
+function computeModulePickSets(sliceBasenames, allFns, needs, moduleHostEdges, emittedMemberNames) {
+	const moduleUnion = new Map();
+	for (const basename of sliceBasenames) {
+		moduleUnion.set(basename, new Set());
+	}
+	for (const fn of allFns) {
+		if (!moduleUnion.has(fn.basename)) continue;
+		for (const m of needs.get(fn.key) ?? []) {
+			if (emittedMemberNames.has(m)) moduleUnion.get(fn.basename).add(m);
+		}
+	}
+	const pickSet = new Map();
+	for (const basename of sliceBasenames) {
+		pickSet.set(basename, new Set(moduleUnion.get(basename)));
+	}
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const basename of sliceBasenames) {
+			const fromSet = pickSet.get(basename);
+			for (const toMod of moduleHostEdges.get(basename) ?? []) {
+				const toPick = pickSet.get(toMod);
+				if (!toPick) continue;
+				for (const m of toPick) {
+					if (!fromSet.has(m)) {
+						fromSet.add(m);
+						changed = true;
+					}
+				}
+			}
+		}
+	}
+	return { moduleUnion, pickSet };
+}
+
+function moduleClosureForFile(basename, pickSet, emittedMemberNames) {
+	const closure = new Set();
+	for (const m of pickSet.get(basename) ?? []) {
+		if (!emittedMemberNames.has(m)) {
+			console.warn(`closure skip ${basename}: host.${m} not on InteractiveHost`);
+			continue;
+		}
+		closure.add(m);
+	}
+	return closure;
+}
+
+function addedMemberProvenance(m, file, allFns, fnDirect, needs, prov, moduleHostEdges, pickSet) {
+	const labels = new Set();
+	for (const fn of allFns) {
+		if (fn.basename !== file) continue;
+		if ((needs.get(fn.key)?.has(m) ?? false) && !(fnDirect.get(fn.key)?.has(m) ?? false)) {
+			labels.add(prov.get(fn.key)?.get(m) ?? "callee");
+		}
+	}
+	if (labels.size === 0) {
+		for (const toMod of [...(moduleHostEdges.get(file) ?? [])].sort()) {
+			if (pickSet.get(toMod)?.has(m)) labels.add(toMod);
+		}
+	}
+	return [...labels].sort().join(", ");
+}
+
+function computeWaveOrder(sliceBasenames, moduleEdges) {
+	const modules = [...sliceBasenames];
+	const modSet = new Set(modules);
+	const deps = new Map(modules.map((m) => [m, new Set()]));
+	for (const [from, toSet] of moduleEdges) {
+		if (!modSet.has(from)) continue;
+		for (const toMod of toSet) {
+			if (modSet.has(toMod)) deps.get(from).add(toMod);
+		}
+	}
+	const waves = [];
+	const placed = new Set();
+	const remaining = new Set(modules);
+	while (remaining.size) {
+		const wave = [...remaining].filter((m) => {
+			for (const d of deps.get(m) ?? []) {
+				if (remaining.has(d)) return false;
+			}
+			return true;
+		});
+		if (!wave.length) {
+			return { waves: null, cyclic: [...remaining].sort() };
+		}
+		wave.sort();
+		waves.push(wave);
+		for (const m of wave) {
+			remaining.delete(m);
+			placed.add(m);
+		}
+	}
+	return { waves, cyclic: [] };
+}
+
+// --- closure analysis ------------------------------------------------------
+
+const interactiveModules = listInteractiveModuleFiles();
+const exportIndex = buildFunctionIndex(interactiveModules);
+const allHostFns = [];
+const fnDirect = new Map();
+const fnEdges = new Map();
+const unresolvedCallees = [];
+
+for (const basename of interactiveModules) {
+	const filePath = path.join(modeDir, basename);
+	const text = fs.readFileSync(filePath, "utf8");
+	const imports = parseModuleImports(text);
+	const fns = findExportedHostFunctions(text, basename);
+	for (const fn of fns) {
+		allHostFns.push(fn);
+		const direct = scanHostMembersInRange(text, fn.bodyStart, fn.bodyEnd, null);
+		fnDirect.set(fn.key, direct);
+		const edges = findHostPassingEdges(text, fn.bodyStart, fn.bodyEnd, imports, basename, exportIndex, unresolvedCallees);
+		fnEdges.set(
+			fn.key,
+			edges.map((e) => ({ targetKey: e.targetKey, label: e.label })),
+		);
+	}
+}
+
+const { needs, prov } = computeNeedsFixpoint(allHostFns, fnDirect, fnEdges);
+const hostEdgeCycles = detectHostEdgeCycles(allHostFns, fnEdges);
+const moduleHostEdges = new Map();
+for (const fn of allHostFns) {
+	for (const edge of fnEdges.get(fn.key) ?? []) {
+		if (!moduleHostEdges.has(fn.basename)) moduleHostEdges.set(fn.basename, new Set());
+		const toMod = edge.targetKey.split(":")[0];
+		if (toMod !== fn.basename) moduleHostEdges.get(fn.basename).add(toMod);
+	}
+}
+
+const sliceFiles = SLICES.map(([f]) => f);
+const { pickSet } = computeModulePickSets(sliceFiles, allHostFns, needs, moduleHostEdges, emittedMembers);
+
+const sliceProvExamples = new Map();
+
+const sliceTypes = SLICES.map(([file, typeName]) => {
+	const filePath = path.join(modeDir, file);
+	const directKeys = hostMembersUsed(filePath);
+	const directSet = new Set(directKeys);
+	const closureSet = moduleClosureForFile(file, pickSet, emittedMembers);
+	const closureKeys = [...closureSet].sort();
+	const added = closureKeys.filter((k) => !directSet.has(k));
+	const examples = new Map();
+	for (const m of added) {
+		examples.set(
+			m,
+			addedMemberProvenance(m, file, allHostFns, fnDirect, needs, prov, moduleHostEdges, pickSet),
+		);
+	}
+	sliceProvExamples.set(file, { direct: directKeys.length, closure: closureKeys.length, added, examples });
+	console.log(`\n=== slice ${typeName} (${file}) ===`);
+	console.log(`  direct → closure: ${directKeys.length} → ${closureKeys.length}`);
+	for (const m of added.sort()) {
+		console.log(`  + ${m} ← ${examples.get(m) || "?"}`);
+	}
+	const union = closureKeys.map((key) => `\t| "${key}"`).join("\n");
+	return `/** Members ${file} needs on the host, including callees it passes host to. */\nexport type ${typeName} = Pick<\n\tInteractiveHost,\n${union}\n>;`;
+}).join("\n\n");
+
+console.log("\n=== module host-pass edges ===");
+for (const from of [...sliceFiles].sort()) {
+	const to = [...(moduleHostEdges.get(from) ?? [])].filter((t) => t !== from).sort();
+	if (to.length) console.log(`  ${from} → ${to.join(", ")}`);
+}
+
+console.log("\n=== WAVE REPORT ===");
+const wave = computeWaveOrder(sliceFiles, moduleHostEdges);
+if (wave.waves) {
+	wave.waves.forEach((group, i) => {
+		console.log(`  wave ${i + 1}: ${group.join(", ")}`);
+	});
+} else {
+	console.log(`  cycles force grouping; unresolved modules: ${wave.cyclic.join(", ")}`);
+	console.log("  module host-pass edges among wave set:");
+	for (const m of [...sliceFiles].sort()) {
+		const to = [...(moduleHostEdges.get(m) ?? [])].filter((t) => t !== m).sort();
+		if (to.length) console.log(`    ${m} → ${to.join(", ")}`);
+	}
+}
+
+console.log("\n=== host-passing edge cycles (function-level) ===");
+if (hostEdgeCycles.length) {
+	for (const cyc of hostEdgeCycles) console.log(`  ${cyc.join(" → ")}`);
+} else console.log("  none");
+
+console.log("\n=== unresolved host-pass callees ===");
+if (unresolvedCallees.length) {
+	for (const w of unresolvedCallees) console.log(`  ${w}`);
+} else console.log("  none");
+
+
 const header = `/**
  * The surface \`modes/interactive/\` helper modules see when they read \`this\`.
  *
  * The helper modules annotate \`this: InteractiveHost\`; the class declares
  * \`implements InteractiveHost\`, so a missing or mismatched member fails \`tsc\`.
+ *
+ * Per-module aliases at the bottom are \`Pick\` slices of the members that sibling reads.
  *
  * GENERATED by \`packages/coding-agent/scripts/gen-interactive-host.mjs\` — do not hand-edit.
  * Re-run it after changing any of the helper modules or the class's instance members.
@@ -385,13 +1124,25 @@ ${importLines.join("\n")}
 export interface InteractiveHost {
 ${sorted.map(([, decl]) => indentDoc(decl)).join("\n\n")}
 }
+
+${sliceTypes}
 `;
 
-fs.writeFileSync(outFile, header);
-fs.rmSync(work, { recursive: true, force: true });
-
-console.log(`wrote ${path.relative(repo, outFile)}`);
-console.log(`members: ${sorted.length}`);
-const fromHelpers = sorted.filter(([n]) => /^\t[A-Za-z_$][\w$]*(<[^>]*>)?\(/.test(emittedMembers.get(n))).length;
-console.log(`  ${fromHelpers} callable, ${sorted.length - fromHelpers} fields`);
-process.stdout.write(`first: ${names.slice(0, 6).join(", ")}\nlast:  ${names.slice(-6).join(", ")}\n`);
+if (checkMode) {
+	fs.rmSync(work, { recursive: true, force: true });
+	const current = fs.existsSync(outFile) ? fs.readFileSync(outFile, "utf8") : "";
+	if (current === header) {
+		process.stdout.write(`OK interactive-host: generated product in sync (${path.relative(repo, outFile)})\n`);
+	} else {
+		console.error(`FAIL interactive-host: ${path.relative(repo, outFile)} is stale — re-run packages/coding-agent/scripts/gen-interactive-host.mjs`);
+		process.exit(1);
+	}
+} else {
+	fs.writeFileSync(outFile, header);
+	fs.rmSync(work, { recursive: true, force: true });
+	console.log(`wrote ${path.relative(repo, outFile)}`);
+	console.log(`members: ${sorted.length}`);
+	const fromHelpers = sorted.filter(([n]) => /^\t[A-Za-z_$][\w$]*(<[^>]*>)?\(/.test(emittedMembers.get(n))).length;
+	console.log(`  ${fromHelpers} callable, ${sorted.length - fromHelpers} fields`);
+	process.stdout.write(`first: ${names.slice(0, 6).join(", ")}\nlast:  ${names.slice(-6).join(", ")}\n`);
+}

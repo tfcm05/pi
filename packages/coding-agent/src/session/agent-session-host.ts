@@ -6,7 +6,6 @@
 
 import type {
 	AgentSessionExtensionState,
-	AgentSessionMappingState,
 	AgentSessionQueueState,
 	AgentSessionRecoveryState,
 	AgentSessionRunState,
@@ -175,7 +174,6 @@ export interface AgentSessionPromptingHost {
 
 /** Boundary helper Host */
 export interface AgentSessionBoundaryHost {
-	_mapping: AgentSessionMappingState;
 	_queue: AgentSessionQueueState;
 	_run: AgentSessionRunState;
 	readonly agent: Agent;
@@ -188,7 +186,6 @@ export interface AgentSessionBoundaryHost {
 	_commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void;
 	_createBoundaryPreviewManager(drafts: SessionBoundaryDraft[]): any;
 	_dispatchTurnEndBoundary(message: AssistantMessage, toolResults: any[]): Promise<boolean>;
-	_findPersistedMessageEntryId(message: object): string | undefined;
 	_flushPendingCustomMessages(): void;
 	_getPendingBoundaryMessages(): AgentMessage[];
 	_refreshFinalizedContext(): void;
@@ -208,7 +205,6 @@ export interface AgentSessionCompactionHost {
 	_emit(event: AgentSessionEvent): void;
 	_emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void>;
 	_clearManualCompactionState(): void;
-	_findPersistedMessageEntryId(message: object): string | undefined;
 	_getSummarizationRequestAuth(model: Model<any>, signal: AbortSignal): Promise<any>;
 	_modelForMessage(message: AssistantMessage): Model<any> | undefined;
 	_refreshFinalizedContext(): void;

@@ -306,10 +306,6 @@ export class AgentSession {
 	get _recovery() {
 		return this._state.recovery;
 	}
-	/** message→entry mapping side channel (§2.1 mapping group). */
-	get _mapping() {
-		return this._state.mapping;
-	}
 	/** Extension callback bindings (§2.1 ext group). */
 	get _ext() {
 		return this._state.extension;
@@ -953,15 +949,6 @@ export class AgentSession {
 	}
 
 	/**
-	 * §2.2: the message→entryId mapping is now a memoized view of the SessionManager
-	 * projection (`getEntryIdByMessage`), not a WeakMap side channel. Unpersisted
-	 * streaming-tail messages resolve to undefined, same as before.
-	 */
-	_findPersistedMessageEntryId(message: AgentMessage): string | undefined {
-		return this.sessionManager.getEntryIdByMessage(message);
-	}
-
-	/**
 	 * Persistently omit a failed attempt and its tool results from model context. Results are
 	 * found in the projected context, so the pair stays together whether the attempt comes from
 	 * the current run or a resumed session. An unpaired result fails the next request (#11227).
@@ -970,7 +957,7 @@ export class AgentSession {
 		const toolCallIds = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
 		// A context edit replaces the projected copy with a new object, so also match any other
 		// live message that maps to the same source entry (§2.2: mapping is now the projection view).
-		const entryId = this._findPersistedMessageEntryId(message);
+		const entryId = this.sessionManager.getEntryIdByMessage(message);
 		const messages = this.agent.state.messages;
 		const index = messages.findIndex(
 			(m) => m === message || (entryId !== undefined && this.sessionManager.getEntryIdByMessage(m) === entryId),
@@ -981,7 +968,7 @@ export class AgentSession {
 			if (m.role === "toolResult" && toolCallIds.has(m.toolCallId)) toolResults.push(m);
 		}
 		const targets = [message, ...toolResults];
-		const targetIds = targets.map((target) => this._findPersistedMessageEntryId(target));
+		const targetIds = targets.map((target) => this.sessionManager.getEntryIdByMessage(target));
 		const unresolvedProjectedTarget = targets.some(
 			(target, index) => targetIds[index] === undefined && this.agent.state.messages.includes(target),
 		);
@@ -1040,7 +1027,7 @@ export class AgentSession {
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "turn_end") {
-			if (event.message.role === "assistant" && !this._mapping.boundaryDispatchedMessages.delete(event.message)) {
+			if (event.message.role === "assistant" && !this._run.boundaryDispatchedMessages.delete(event.message)) {
 				await this._dispatchTurnEndBoundary(event.message, event.toolResults);
 			}
 			this._run.turnIndex++;

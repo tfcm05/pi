@@ -20,7 +20,7 @@ export async function session_dispatchTurnEndBoundary(
 ): Promise<boolean> {
 	session._run.lastActivityOutcome =
 		message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" ? "error" : "completed";
-	const messageEntryId = session._findPersistedMessageEntryId(message);
+	const messageEntryId = session.sessionManager.getEntryIdByMessage(message);
 	if (!session._extensionRunner.hasHandlers("turn_end")) return false;
 	if (!messageEntryId) {
 		session._extensionRunner.emitError({
@@ -31,7 +31,7 @@ export async function session_dispatchTurnEndBoundary(
 		return false;
 	}
 	const toolResultEntryIds = toolResults.flatMap((result) => {
-		const entryId = session._findPersistedMessageEntryId(result);
+		const entryId = session.sessionManager.getEntryIdByMessage(result);
 		return entryId ? [entryId] : [];
 	});
 	const boundary = await session._extensionRunner.emitBoundary(
@@ -57,7 +57,7 @@ export async function session_dispatchTurnEndBoundary(
 export function session_installAgentBoundaryHooks(session: AgentSessionBoundaryHost): void {
 	const previousFinishTurn = session.agent.finishTurn;
 	session.agent.finishTurn = async (turn: any, signal: any) => {
-		session._mapping.boundaryDispatchedMessages.add(turn.message);
+		session._run.boundaryDispatchedMessages.add(turn.message);
 		const extensionContinue = await session._dispatchTurnEndBoundary(turn.message, turn.toolResults);
 		const previousDecision = await previousFinishTurn?.(turn, signal);
 		if (previousDecision?.action === "end") return previousDecision;

@@ -39,7 +39,7 @@
 		"prepublishOnly": "pnpm run clean && pnpm run build",
 		"test": "node --test --experimental-strip-types 'test/*.test.ts'",
 		"check:cold-path": "node ./scripts/check-cold-path-imports.mjs",
-		"check:architecture": "node ./scripts/check-architecture.mjs",
+		"check:architecture": "node ./scripts/check-architecture.mjs && node ./scripts/gen-interactive-host.mjs --check",
 		"check:architecture:baseline": "node ./scripts/check-architecture.mjs --update-baseline",
 		"check:public-exports": "node ./scripts/check-public-exports.mjs"
 	},

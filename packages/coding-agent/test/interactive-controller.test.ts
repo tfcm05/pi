@@ -1,7 +1,7 @@
 /**
  * Interactive controller event-flow tests: agent-session events → chat rendering, keyboard
- * handling on the CustomEditor, and editor-slot selector lifecycle (§1.3 of the optimization
- * plan). These run against a minimal `InteractiveHost`-shaped object, real `TuiMainScreen`,
+ * handling on the CustomEditor, and editor-slot selector lifecycle. These run against a minimal
+ * `InteractiveHost`-shaped object, real `TuiMainScreen`,
  * and real `CustomEditor` — no PTY, no real session.
  */
 
@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Container, TuiMainScreen } from "pi-tui";
 import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
+import type { InteractiveEditorHost, InteractiveEventHost } from "../src/modes/interactive/interactive-host.ts";
 import {
 	addMessageToChat,
 	handleEvent,
@@ -59,6 +60,10 @@ function makeHost() {
 		workingVisible: false,
 		isBashMode: false,
 		lastEscapeTime: 0,
+		anthropicSubscriptionWarningShown: false,
+		autoTrustOnReloadCwd: undefined,
+		getBuiltInCommandConflictDiagnostics: () => [],
+		switchTuiMode: () => true,
 		lastSigintTime: 0,
 		managedToolStatusStarted: false,
 		shutdownRequested: false,
@@ -106,7 +111,13 @@ function makeHost() {
 		},
 		sessionManager: { getCwd: () => "/tmp", getEntries: () => [] },
 	};
-	return { host: host as never as Parameters<typeof handleEvent>[0], chatContainer, ui, editor, keybindings };
+	return {
+		host: host as never as InteractiveEventHost & InteractiveEditorHost,
+		chatContainer,
+		ui,
+		editor,
+		keybindings,
+	};
 }
 
 const ESC_KEY = "\x1b";

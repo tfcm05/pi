@@ -227,12 +227,12 @@ import {
 	isUsageSessionEntry,
 	quoteIfNeeded,
 } from "./interactive-shared.ts";
-import type { InteractiveHost } from "./interactive-host.ts";
+import type { InteractiveUiHelpersHost } from "./interactive-host.ts";
 
 // UI helpers
 // =========================================================================
 
-export function clearEditor(host: InteractiveHost): void {
+export function clearEditor(host: InteractiveUiHelpersHost): void {
 	host.editor.setText("");
 	host.ui.requestRender();
 }
@@ -243,7 +243,7 @@ export function clearEditor(host: InteractiveHost): void {
  * If multiple status messages are emitted back-to-back (without anything else being added to the chat),
  * we update the previous status line instead of appending new ones to avoid log spam.
  */
-export function showStatus(host: InteractiveHost, message: string): void {
+export function showStatus(host: InteractiveUiHelpersHost, message: string): void {
 	const children = host.chatContainer.children;
 	const last = children.length > 0 ? children[children.length - 1] : undefined;
 	const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
@@ -265,19 +265,19 @@ export function showStatus(host: InteractiveHost, message: string): void {
 	host.ui.requestRender();
 }
 
-export function showError(host: InteractiveHost, errorMessage: string): void {
+export function showError(host: InteractiveUiHelpersHost, errorMessage: string): void {
 	host.chatContainer.addChild(new Spacer(1));
 	host.chatContainer.addChild(new ThemedText(() => theme.fg("error", `Error: ${errorMessage}`), host.outputPad, 0));
 	host.ui.requestRender();
 }
 
-export function showWarning(host: InteractiveHost, warningMessage: string): void {
+export function showWarning(host: InteractiveUiHelpersHost, warningMessage: string): void {
 	host.chatContainer.addChild(new Spacer(1));
 	host.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `Warning: ${warningMessage}`), 1, 0));
 	host.ui.requestRender();
 }
 
-export function showPackageUpdateNotification(host: InteractiveHost, packages: string[]): void {
+export function showPackageUpdateNotification(host: InteractiveUiHelpersHost, packages: string[]): void {
 	const updateInstruction = () =>
 		theme.fg("muted", "Package updates are available. Run ") +
 		theme.fg("accent", `${APP_NAME} update --extensions`);
@@ -301,7 +301,7 @@ export function showPackageUpdateNotification(host: InteractiveHost, packages: s
  * Get all queued messages (read-only).
  * Combines session queue and compaction queue.
  */
-export function getAllQueuedMessages(host: InteractiveHost): { steering: string[]; followUp: string[] } {
+export function getAllQueuedMessages(host: InteractiveUiHelpersHost): { steering: string[]; followUp: string[] } {
 	return {
 		steering: [
 			...host.session.getSteeringMessages(),
@@ -318,7 +318,7 @@ export function getAllQueuedMessages(host: InteractiveHost): { steering: string[
  * Clear all queued messages and return their contents.
  * Clears both session queue and compaction queue.
  */
-export function clearAllQueues(host: InteractiveHost): { steering: string[]; followUp: string[] } {
+export function clearAllQueues(host: InteractiveUiHelpersHost): { steering: string[]; followUp: string[] } {
 	const { steering, followUp } = host.session.clearQueue();
 	const compactionSteering = host.compactionQueuedMessages
 		.filter((msg) => msg.mode === "steer")
@@ -333,7 +333,7 @@ export function clearAllQueues(host: InteractiveHost): { steering: string[]; fol
 	};
 }
 
-export function updatePendingMessagesDisplay(host: InteractiveHost): void {
+export function updatePendingMessagesDisplay(host: InteractiveUiHelpersHost): void {
 	host.pendingMessagesContainer.clear();
 	const { steering: steeringMessages, followUp: followUpMessages } = getAllQueuedMessages(host);
 	if (steeringMessages.length > 0 || followUpMessages.length > 0) {
@@ -352,7 +352,7 @@ export function updatePendingMessagesDisplay(host: InteractiveHost): void {
 	}
 }
 
-export function restoreQueuedMessagesToEditor(host: InteractiveHost, options?: { abort?: boolean; currentText?: string }): number {
+export function restoreQueuedMessagesToEditor(host: InteractiveUiHelpersHost, options?: { abort?: boolean; currentText?: string }): number {
 	const { steering, followUp } = clearAllQueues(host);
 	const allQueued = [...steering, ...followUp];
 	if (allQueued.length === 0) {
@@ -373,7 +373,7 @@ export function restoreQueuedMessagesToEditor(host: InteractiveHost, options?: {
 	return allQueued.length;
 }
 
-export function queueCompactionMessage(host: InteractiveHost, text: string, mode: "steer" | "followUp"): void {
+export function queueCompactionMessage(host: InteractiveUiHelpersHost, text: string, mode: "steer" | "followUp"): void {
 	host.compactionQueuedMessages.push({ text, mode });
 	host.editor.addToHistory?.(text);
 	host.editor.setText("");
@@ -381,7 +381,7 @@ export function queueCompactionMessage(host: InteractiveHost, text: string, mode
 	showStatus(host, "Queued message for after compaction");
 }
 
-export function isExtensionCommand(host: InteractiveHost, text: string): boolean {
+export function isExtensionCommand(host: InteractiveUiHelpersHost, text: string): boolean {
 	if (!text.startsWith("/")) return false;
 
 	const extensionRunner = host.session.extensionRunner;
@@ -391,7 +391,7 @@ export function isExtensionCommand(host: InteractiveHost, text: string): boolean
 	return !!extensionRunner.getCommand(commandName);
 }
 
-export async function flushCompactionQueue(host: InteractiveHost, options?: { willRetry?: boolean }): Promise<void> {
+export async function flushCompactionQueue(host: InteractiveUiHelpersHost, options?: { willRetry?: boolean }): Promise<void> {
 	if (host.compactionQueuedMessages.length === 0) {
 		return;
 	}
@@ -471,7 +471,7 @@ export async function flushCompactionQueue(host: InteractiveHost, options?: { wi
 }
 
 /** Move pending bash components from pending area to chat */
-export function flushPendingBashComponents(host: InteractiveHost): void {
+export function flushPendingBashComponents(host: InteractiveUiHelpersHost): void {
 	for (const component of host.pendingBashComponents) {
 		host.pendingMessagesContainer.removeChild(component);
 		host.chatContainer.addChild(component);

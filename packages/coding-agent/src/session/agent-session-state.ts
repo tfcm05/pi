@@ -2,7 +2,7 @@
  * AgentSession 状态分组。
  *
  * `AgentSession` 曾把 60 个 `_*` 字段平铺在类体上，读代码时看不出哪组状态属于哪个
- * 生命周期。这里按**所有权**把它们聚成 5 个状态对象：类只留协调逻辑，字段各归其主。
+ * 生命周期。这里按**所有权**把它们聚成 4 个状态对象：类只留协调逻辑，字段各归其主。
  * 约束是“切状态，不切 this”——分组不改变任何方法签名、事件行为或时序，只是把
  * `this._field` 变成 `this.<group>.field`，让每组状态可被整体理解和整体重置。
  *
@@ -10,7 +10,6 @@
  * - `AgentSessionRunState`     一次 agent run 的活跃/中止/收尾生命周期。
  * - `AgentSessionQueueState`   尚未进入 agent 状态的待发消息（steer/followUp/nextTurn/custom/bash）。
  * - `AgentSessionRecoveryState` 补救型长任务（compaction / branch summary）的中断句柄。
- * - `AgentSessionMappingState` message ↔ 持久化 entry 的映射侧信道。
  * - `AgentSessionExtensionState` UI/命令/错误等扩展回调绑定（reload 时不重建，随时可换）。
  *
  * 注意：`AgentSessionHost` 族接口（agent-session-host.ts）描述的是“helper 模块看到的
@@ -66,6 +65,8 @@ export interface AgentSessionRunState {
 	turnIndex: number;
 	/** Overflow recovery runs at most once per user message / successful response. */
 	overflowRecoveryAttempted: boolean;
+	/** Assistant messages whose turn_end boundary was already dispatched. Not cleared between runs. */
+	readonly boundaryDispatchedMessages: WeakSet<object>;
 }
 
 /** 待发消息：已接受但尚未写入 agent 状态的消息队列（含 bash 的中止句柄）。 */
@@ -94,12 +95,6 @@ export interface AgentSessionRecoveryState {
 	branchSummaryAbortController: AbortControllerLike | undefined;
 }
 
-/** Boundary dispatch 去重（§2.2 已把 message→entryId 收敛为 projection 视图，不再有 WeakMap 侧信道）。 */
-export interface AgentSessionMappingState {
-	/** Assistant messages whose `turn_end` boundary was already dispatched by an extension. */
-	readonly boundaryDispatchedMessages: WeakSet<object>;
-}
-
 /** 扩展回调绑定：UI 上下文、命令上下文动作、中止/关闭/错误钩子。 */
 export interface AgentSessionExtensionState {
 	extensionUIContext: ExtensionUIContext | undefined;
@@ -118,7 +113,6 @@ export interface AgentSessionState {
 	readonly run: AgentSessionRunState;
 	readonly queue: AgentSessionQueueState;
 	readonly recovery: AgentSessionRecoveryState;
-	readonly mapping: AgentSessionMappingState;
 	readonly extension: AgentSessionExtensionState;
 }
 
@@ -140,6 +134,7 @@ export function createAgentSessionState(): AgentSessionState {
 			lastActivityOutcome: "completed",
 			turnIndex: 0,
 			overflowRecoveryAttempted: false,
+			boundaryDispatchedMessages: new WeakSet(),
 		},
 		queue: {
 			steeringMessages: [],
@@ -153,9 +148,6 @@ export function createAgentSessionState(): AgentSessionState {
 			compactionAbortController: undefined,
 			autoCompactionAbortController: undefined,
 			branchSummaryAbortController: undefined,
-		},
-		mapping: {
-			boundaryDispatchedMessages: new WeakSet(),
 		},
 		extension: {
 			extensionUIContext: undefined,

@@ -241,7 +241,7 @@ export async function session_checkCompaction(session: AgentSessionCompactionHos
 	// A length stop is recoverable when output ended below the model's original desired limit,
 	// independent of the configured context size or any context-clamped provider request limit.
 	const currentProjection = session.sessionManager.buildSessionProjection();
-	const assistantEntryId = session._findPersistedMessageEntryId(assistantMessage);
+	const assistantEntryId = session.sessionManager.getEntryIdByMessage(assistantMessage);
 	const assistantIsProjected =
 		assistantEntryId === undefined ||
 		currentProjection.entries.some(
