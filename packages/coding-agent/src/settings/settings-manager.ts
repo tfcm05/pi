@@ -5,11 +5,11 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
-import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
+import { CONFIG_DIR_NAME, getAgentDir } from "../utils/config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "../core/http-dispatcher.ts";
-import { SETTINGS_DEFAULTS } from "../core/settings-defaults.ts";
+import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "../models/observability/http-dispatcher.ts";
+import { SETTINGS_DEFAULTS } from "../shared/settings-defaults.ts";
 import type {
 	CacheWarmingMode,
 	CompactionModelOverride,
@@ -23,7 +23,7 @@ import type {
 	TransportSetting,
 	TuiMode,
 	WarningSettings,
-} from "../core/settings-schema.ts";
+} from "../shared/settings-schema.ts";
 
 export type {
 	BranchSummarySettings,
@@ -47,7 +47,7 @@ export type {
 	TransportSetting,
 	TuiMode,
 	WarningSettings,
-} from "../core/settings-schema.ts";
+} from "../shared/settings-schema.ts";
 /** Cache-warming profile. "idle" also warms between agent runs. */
 export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const satisfies readonly CacheWarmingMode[];
 

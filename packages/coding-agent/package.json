@@ -37,7 +37,11 @@
 		"copy-assets": "shx mkdir -p dist/ui-kit/theme && shx cp src/ui-kit/theme/*.json dist/ui-kit/theme/ && shx mkdir -p dist/modes/interactive/assets && shx cp src/modes/interactive/assets/*.png dist/modes/interactive/assets/",
 		"copy-binary-assets": "shx cp package.json dist/ && shx cp README.md dist/ && shx mkdir -p dist/theme && shx cp src/ui-kit/theme/*.json dist/theme/ && shx mkdir -p dist/assets && shx cp src/modes/interactive/assets/*.png dist/assets/ && shx cp ../../node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm dist/",
 		"prepublishOnly": "pnpm run clean && pnpm run build",
-		"check:cold-path": "node ./scripts/check-cold-path-imports.mjs"
+		"test": "node --test --experimental-strip-types 'test/*.test.ts'",
+		"check:cold-path": "node ./scripts/check-cold-path-imports.mjs",
+		"check:architecture": "node ./scripts/check-architecture.mjs",
+		"check:architecture:baseline": "node ./scripts/check-architecture.mjs --update-baseline",
+		"check:public-exports": "node ./scripts/check-public-exports.mjs"
 	},
 	"dependencies": {
 		"pi-agent-core": "workspace:*",

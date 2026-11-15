@@ -10,16 +10,16 @@ import { fileURLToPath } from "node:url";
 import type { Provider } from "pi-ai";
 import type { KeyId } from "pi-tui";
 import type { createJiti } from "jiti";
-import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.ts";
+import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../utils/config.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
-import { createEventBus, type EventBus } from "../event-bus.ts";
-import type { ExecOptions } from "../exec.ts";
-import { execCommand } from "../exec.ts";
-import { type McpServerConfig, McpServerRegistry, mcpNamespace, validateMcpServerConfig } from "../mcp-servers.ts";
-import { readPiManifest } from "../pi-manifest.ts";
-import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../source-info.ts";
-import { time } from "../timings.ts";
-import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
+import { createEventBus, type EventBus } from "../../utils/event-bus.ts";
+import type { ExecOptions } from "../../utils/exec.ts";
+import { execCommand } from "../../utils/exec.ts";
+import { type McpServerConfig, McpServerRegistry, mcpNamespace, validateMcpServerConfig } from "../../shared/mcp-servers.ts";
+import { readPiManifest } from "../../packages/pi-manifest.ts";
+import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../../shared/source-info.ts";
+import { time } from "../../utils/timings.ts";
+import type { ModelRouteRequest, VirtualModelDefinition } from "../../models/virtual-models.ts";
 import type {
 	EntryRenderer,
 	Extension,

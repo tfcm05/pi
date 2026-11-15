@@ -70,7 +70,7 @@ export {
 } from "./write.ts";
 
 import type { AgentTool } from "pi-agent-core";
-import type { ToolDefinition } from "../core/extensions/types.ts";
+import type { ToolDefinition } from "./tool-protocol.ts";
 import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash.ts";
 import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./edit.ts";
 import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./find.ts";

@@ -13,11 +13,13 @@ import {
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "../utils/shell.ts";
-import type { ExtensionContext, ToolDefinition } from "../core/extensions/types.ts";
+import type { ToolDefinition, ToolExecutionContext } from "./tool-protocol.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
+import type { BashToolDetails } from "./tool-details.ts";
+export type { BashToolDetails };
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 /** Output limit of `structuredContent.output`, which programmatic callers such as codemode scripts receive. */
@@ -62,11 +64,6 @@ const bashOutputSchema = Type.Object({
 });
 
 export type BashToolOutput = Static<typeof bashOutputSchema>;
-
-export interface BashToolDetails {
-	truncation?: TruncationResult;
-	fullOutputPath?: string;
-}
 
 /**
  * Pluggable operations for the bash tool.
@@ -182,7 +179,7 @@ function resolveSpawnContext(
 	cwd: string,
 	spawnHook: BashSpawnHook | undefined,
 	exposeSessionEnvironment: boolean,
-	ctx: ExtensionContext | undefined,
+	ctx: ToolExecutionContext | undefined,
 ): BashSpawnContext {
 	const env = { ...getShellEnv() };
 	delete env.PI_SESSION_ID;
@@ -192,9 +189,12 @@ function resolveSpawnContext(
 	delete env.PI_REASONING_LEVEL;
 	if (exposeSessionEnvironment && ctx) {
 		const model = ctx.model;
-		env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
-		const sessionFile = ctx.sessionManager.getSessionFile();
-		if (sessionFile) env.PI_SESSION_FILE = sessionFile;
+		const session = ctx.sessionManager;
+		if (session) {
+			env.PI_SESSION_ID = session.getSessionId();
+			const sessionFile = session.getSessionFile();
+			if (sessionFile) env.PI_SESSION_FILE = sessionFile;
+		}
 		if (model) {
 			env.PI_PROVIDER = model.provider;
 			env.PI_MODEL = model.id;
@@ -257,7 +257,7 @@ export function createShellToolDefinition(
 			{ command, timeout }: { command: string; timeout?: number },
 			signal?: AbortSignal,
 			onUpdate?,
-			ctx?: ExtensionContext,
+			ctx?: ToolExecutionContext,
 		) {
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
 			const spawnContext = resolveSpawnContext(

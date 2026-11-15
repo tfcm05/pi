@@ -5,7 +5,7 @@ import { spawn } from "child_process";
 import path from "path";
 import { type Static, Type } from "typebox";
 import { ensureTool } from "../utils/tools-manager.ts";
-import type { ExtensionContext, ToolDefinition } from "../core/extensions/types.ts";
+import type { ToolDefinition, ToolExecutionContext } from "./tool-protocol.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { grepRenderers } from "./renderers/grep.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -17,6 +17,8 @@ import {
 	truncateHead,
 	truncateLine,
 } from "./truncate.ts";
+import type { GrepToolDetails } from "./tool-details.ts";
+export type { GrepToolDetails };
 
 const grepSchema = Type.Object({
 	pattern: Type.String({ description: "Search pattern (regex or literal string)" }),
@@ -39,12 +41,6 @@ export const grepToolSystemPromptContribution = {
 
 export type GrepToolInput = Static<typeof grepSchema>;
 const DEFAULT_LIMIT = 100;
-
-export interface GrepToolDetails {
-	truncation?: TruncationResult;
-	matchLimitReached?: number;
-	linesTruncated?: boolean;
-}
 
 /**
  * Pluggable operations for the grep tool.
@@ -99,7 +95,7 @@ export function createGrepToolDefinition(
 			},
 			signal?: AbortSignal,
 			_onUpdate?,
-			ctx?: ExtensionContext,
+			ctx?: ToolExecutionContext,
 		) {
 			return new Promise((resolve, reject) => {
 				if (signal?.aborted) {

@@ -164,7 +164,6 @@ import type {
 	AgentSession,
 	AgentSessionEvent,
 	AgentSessionRuntime,
-	AgentSessionRuntimeDiagnostic,
 	CacheMiss,
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -227,12 +226,12 @@ import {
 	isUsageSessionEntry,
 	quoteIfNeeded,
 } from "./interactive-shared.ts";
-import type { InteractiveMode } from "./interactive-mode.ts";
+import type { InteractiveHost } from "./interactive-host.ts";
 
 // Command handlers
 // =========================================================================
 
-export async function handleReloadCommand(this: InteractiveMode): Promise<void> {
+export async function handleReloadCommand(this: InteractiveHost): Promise<void> {
 	if (this.session.isStreaming) {
 		this.showWarning("Wait for the current response to finish before reloading.");
 		return;
@@ -322,7 +321,7 @@ export async function handleReloadCommand(this: InteractiveMode): Promise<void> 
 	}
 }
 
-export async function handleExportCommand(this: InteractiveMode, text: string): Promise<void> {
+export async function handleExportCommand(this: InteractiveHost, text: string): Promise<void> {
 	const outputPath = this.getPathCommandArgument(text, "/export");
 
 	try {
@@ -333,7 +332,7 @@ export async function handleExportCommand(this: InteractiveMode, text: string): 
 	}
 }
 
-export function getPathCommandArgument(this: InteractiveMode, text: string, command: "/export" | "/import"): string | undefined {
+export function getPathCommandArgument(this: InteractiveHost, text: string, command: "/export" | "/import"): string | undefined {
 	if (text === command) {
 		return undefined;
 	}
@@ -362,7 +361,7 @@ export function getPathCommandArgument(this: InteractiveMode, text: string, comm
 	return argsString.slice(0, firstWhitespaceIndex);
 }
 
-export async function handleImportCommand(this: InteractiveMode, text: string): Promise<void> {
+export async function handleImportCommand(this: InteractiveHost, text: string): Promise<void> {
 	const inputPath = this.getPathCommandArgument(text, "/import");
 	if (!inputPath) {
 		this.showError("Usage: /import <path.jsonl>");
@@ -406,7 +405,7 @@ export async function handleImportCommand(this: InteractiveMode, text: string): 
 	}
 }
 
-export async function handleCopyCommand(this: InteractiveMode, 
+export async function handleCopyCommand(this: InteractiveHost, 
 	options: { flashConfirmation?: boolean; preferSelection?: boolean } = {},
 ): Promise<void> {
 	if (
@@ -437,7 +436,7 @@ export async function handleCopyCommand(this: InteractiveMode,
 	}
 }
 
-export function handleNameCommand(this: InteractiveMode, text: string): void {
+export function handleNameCommand(this: InteractiveHost, text: string): void {
 	const name = text.replace(/^\/name\s*/, "").trim();
 	if (!name) {
 		const currentName = this.sessionManager.getSessionName();
@@ -462,7 +461,7 @@ export function handleNameCommand(this: InteractiveMode, text: string): void {
 	this.ui.requestRender();
 }
 
-export function handleSessionCommand(this: InteractiveMode): void {
+export function handleSessionCommand(this: InteractiveHost): void {
 	const stats = this.session.getSessionStats();
 	const sessionName = this.sessionManager.getSessionName();
 	const entries = this.sessionManager.getEntries();
@@ -546,18 +545,18 @@ export function handleSessionCommand(this: InteractiveMode): void {
 /**
  * Get capitalized display string for an app keybinding action.
  */
-export function getAppKeyDisplay(this: InteractiveMode, action: AppKeybinding): string {
+export function getAppKeyDisplay(this: InteractiveHost, action: AppKeybinding): string {
 	return keyDisplayText(action);
 }
 
 /**
  * Get capitalized display string for an editor keybinding action.
  */
-export function getEditorKeyDisplay(this: InteractiveMode, action: Keybinding): string {
+export function getEditorKeyDisplay(this: InteractiveHost, action: Keybinding): string {
 	return keyDisplayText(action);
 }
 
-export function handleHotkeysCommand(this: InteractiveMode): void {
+export function handleHotkeysCommand(this: InteractiveHost): void {
 	// Navigation keybindings
 	const cursorUp = this.getEditorKeyDisplay("tui.editor.cursorUp");
 	const cursorDown = this.getEditorKeyDisplay("tui.editor.cursorDown");
@@ -674,7 +673,7 @@ export function handleHotkeysCommand(this: InteractiveMode): void {
 	this.ui.requestRender();
 }
 
-export async function handleClearCommand(this: InteractiveMode): Promise<void> {
+export async function handleClearCommand(this: InteractiveHost): Promise<void> {
 	this.clearStatusIndicator();
 	try {
 		const result = await this.runtimeHost.newSession();
@@ -689,7 +688,7 @@ export async function handleClearCommand(this: InteractiveMode): Promise<void> {
 	}
 }
 
-export function handleDebugCommand(this: InteractiveMode): void {
+export function handleDebugCommand(this: InteractiveHost): void {
 	const width = this.ui.terminal.columns;
 	const height = this.ui.terminal.rows;
 	const allLines = this.ui.render(width);
@@ -722,13 +721,13 @@ export function handleDebugCommand(this: InteractiveMode): void {
 	this.ui.requestRender();
 }
 
-export function handleArminSaysHi(this: InteractiveMode): void {
+export function handleArminSaysHi(this: InteractiveHost): void {
 	this.chatContainer.addChild(new Spacer(1));
 	this.chatContainer.addChild(new ArminComponent(this.ui));
 	this.ui.requestRender();
 }
 
-export async function handleBashCommand(this: InteractiveMode, command: string, excludeFromContext = false): Promise<void> {
+export async function handleBashCommand(this: InteractiveHost, command: string, excludeFromContext = false): Promise<void> {
 	const extensionRunner = this.session.extensionRunner;
 
 	// Emit user_bash event to let extensions intercept
@@ -820,7 +819,7 @@ export async function handleBashCommand(this: InteractiveMode, command: string, 
 	this.ui.requestRender();
 }
 
-export async function handleCompactCommand(this: InteractiveMode, customInstructions?: string): Promise<void> {
+export async function handleCompactCommand(this: InteractiveHost, customInstructions?: string): Promise<void> {
 	this.clearStatusIndicator();
 
 	try {
@@ -830,7 +829,7 @@ export async function handleCompactCommand(this: InteractiveMode, customInstruct
 	}
 }
 
-export function stop(this: InteractiveMode, fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+export function stop(this: InteractiveHost, fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
 	this.streamingContentCoalescer.cancel();
 	this.dropStreamingOutputPaints();
 	this.clearEditorSlotDialogs();

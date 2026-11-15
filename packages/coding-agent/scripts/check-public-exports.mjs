@@ -28,7 +28,6 @@ import { fileURLToPath } from "url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, "..");
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
-const norm = (rel) => rel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const keep = new Set(JSON.parse(read("src/api/keep.json")));
 const compat = new Set(JSON.parse(read("src/api/compat.json")));
@@ -93,7 +92,7 @@ const publicNames = namesIn("src/api/public-surface.ts");
 const compatNames = namesIn("src/api/compat-surface.ts");
 
 const missing = [
-	...[..."keep"].length ? [...keep].filter((n) => !publicNames.has(n)).map((n) => `keep:${n}`) : [],
+	...[...keep].filter((n) => !publicNames.has(n)).map((n) => `keep:${n}`),
 	...[...compat].filter((n) => !compatNames.has(n)).map((n) => `compat:${n}`),
 ].sort();
 if (missing.length) {

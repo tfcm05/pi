@@ -4,11 +4,13 @@ import { spawn } from "child_process";
 import path from "path";
 import { type Static, Type } from "typebox";
 import { ensureTool } from "../utils/tools-manager.ts";
-import type { ExtensionContext, ToolDefinition } from "../core/extensions/types.ts";
+import type { ToolDefinition, ToolExecutionContext } from "./tool-protocol.ts";
 import { pathExists, resolveToCwd } from "./path-utils.ts";
 import { findRenderers } from "./renderers/find.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+import type { FindToolDetails } from "./tool-details.ts";
+export type { FindToolDetails };
 
 /** Relativize a find result against the search root and normalize it to posix separators. */
 export function relativizeFindResultPath(
@@ -39,11 +41,6 @@ export const findToolSystemPromptContribution = {
 export type FindToolInput = Static<typeof findSchema>;
 
 const DEFAULT_LIMIT = 1000;
-
-export interface FindToolDetails {
-	truncation?: TruncationResult;
-	resultLimitReached?: number;
-}
 
 /**
  * Pluggable operations for the find tool.
@@ -83,7 +80,7 @@ export function createFindToolDefinition(
 			{ pattern, path: searchDir, limit }: { pattern: string; path?: string; limit?: number },
 			signal?: AbortSignal,
 			_onUpdate?,
-			ctx?: ExtensionContext,
+			ctx?: ToolExecutionContext,
 		) {
 			return new Promise((resolve, reject) => {
 				if (signal?.aborted) {

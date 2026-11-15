@@ -29,7 +29,7 @@
 import { join, resolve } from "node:path";
 import type { SelectItem } from "pi-tui";
 import type { TSchema } from "typebox";
-import { getAgentDir } from "../../config.ts";
+import { getAgentDir } from "../../utils/config.ts";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -37,8 +37,8 @@ import type {
 	ExtensionFactory,
 	ToolDefinition,
 } from "../../core/extensions/types.ts";
-import { mcpNamespace } from "../../core/mcp-servers.ts";
-import type { ModelRegistry } from "../../core/model-registry.ts";
+import { mcpNamespace } from "../../shared/mcp-servers.ts";
+import type { ModelRegistry } from "../../models/model-registry.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { CODEMODE_TOOL_NAME } from "../codemode/tool.ts";
 import { TOOL_SEARCH_TOOL_NAME } from "../tool-search/tool.ts";

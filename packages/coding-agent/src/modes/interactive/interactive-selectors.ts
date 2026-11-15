@@ -164,7 +164,6 @@ import type {
 	AgentSession,
 	AgentSessionEvent,
 	AgentSessionRuntime,
-	AgentSessionRuntimeDiagnostic,
 	CacheMiss,
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -227,13 +226,13 @@ import {
 	isUsageSessionEntry,
 	quoteIfNeeded,
 } from "./interactive-shared.ts";
-import type { InteractiveMode } from "./interactive-mode.ts";
+import type { InteractiveHost } from "./interactive-host.ts";
 
 // Selectors
 // =========================================================================
 
 /** Drop every editor-slot dialog (built-in or extension) without restoring the stack. */
-export function clearEditorSlotDialogs(this: InteractiveMode): void {
+export function clearEditorSlotDialogs(this: InteractiveHost): void {
 	if (this.extensionDialogs.length === 0) return;
 	for (const dialog of this.extensionDialogs) {
 		dialog.dispose?.();
@@ -247,7 +246,7 @@ export function clearEditorSlotDialogs(this: InteractiveMode): void {
  * Shows a selector in the same editor-slot stack as extension dialogs.
  * Built-in resume/config/settings and extension UI share one mount/focus/dirty path.
  */
-export function showSelector(this: InteractiveMode, 
+export function showSelector(this: InteractiveHost, 
 	create: (done: () => void) => { component: Component; focus: Component; dispose?: () => void },
 ): void {
 	let component: ExtensionDialogComponent | undefined;
@@ -262,7 +261,7 @@ export function showSelector(this: InteractiveMode,
 	this.pushExtensionDialog(created.component, undefined, created.focus, created.dispose);
 }
 
-export function showSettingsSelector(this: InteractiveMode): void {
+export function showSettingsSelector(this: InteractiveHost): void {
 	this.showSelector((done) => {
 		let selector: SettingsSelectorComponent | undefined;
 		const defaultProvider = this.settingsManager.getDefaultProvider();
@@ -489,7 +488,7 @@ export function showSettingsSelector(this: InteractiveMode): void {
 	});
 }
 
-export function handleThinkingCommand(this: InteractiveMode, searchTerm?: string): void {
+export function handleThinkingCommand(this: InteractiveHost, searchTerm?: string): void {
 	const availableLevels = this.session.getAvailableThinkingLevels();
 	if (!searchTerm) {
 		this.showThinkingSelector();
@@ -506,7 +505,7 @@ export function handleThinkingCommand(this: InteractiveMode, searchTerm?: string
 	this.selectThinkingLevel(level, false);
 }
 
-export function selectThinkingLevel(this: InteractiveMode, level: ThinkingLevel, persist: boolean): void {
+export function selectThinkingLevel(this: InteractiveHost, level: ThinkingLevel, persist: boolean): void {
 	try {
 		this.session.setThinkingLevel(level, { persist });
 		this.invalidateActiveFooter();
@@ -517,7 +516,7 @@ export function selectThinkingLevel(this: InteractiveMode, level: ThinkingLevel,
 	}
 }
 
-export function showThinkingSelector(this: InteractiveMode): void {
+export function showThinkingSelector(this: InteractiveHost): void {
 	this.showSelector((done) => {
 		const selectLevel = (level: ThinkingLevel, persist: boolean) => {
 			this.selectThinkingLevel(level, persist);
@@ -538,7 +537,7 @@ export function showThinkingSelector(this: InteractiveMode): void {
 	});
 }
 
-export async function handleModelCommand(this: InteractiveMode, searchTerm?: string): Promise<void> {
+export async function handleModelCommand(this: InteractiveHost, searchTerm?: string): Promise<void> {
 	if (!searchTerm) {
 		this.showModelSelector();
 		return;
@@ -561,7 +560,7 @@ export async function handleModelCommand(this: InteractiveMode, searchTerm?: str
 	this.showModelSelector(searchTerm);
 }
 
-export async function findExactModelMatch(this: InteractiveMode, searchTerm: string): Promise<Model<any> | undefined> {
+export async function findExactModelMatch(this: InteractiveHost, searchTerm: string): Promise<Model<any> | undefined> {
 	const cachedModels =
 		this.session.scopedModels.length > 0
 			? this.session.scopedModels.map((scoped) => scoped.model)
@@ -596,7 +595,7 @@ export async function findExactModelMatch(this: InteractiveMode, searchTerm: str
 }
 
 /** Update the footer's available provider count from the current snapshot without refreshing catalogs. */
-export function updateAvailableProviderCount(this: InteractiveMode): void {
+export function updateAvailableProviderCount(this: InteractiveHost): void {
 	const models =
 		this.session.scopedModels.length > 0
 			? this.session.scopedModels.map((scoped) => scoped.model)
@@ -606,7 +605,7 @@ export function updateAvailableProviderCount(this: InteractiveMode): void {
 	this.invalidateActiveFooter();
 }
 
-export async function maybeWarnAboutAnthropicSubscriptionAuth(this: InteractiveMode, 
+export async function maybeWarnAboutAnthropicSubscriptionAuth(this: InteractiveHost, 
 	model: Model<any> | undefined = this.session.model,
 ): Promise<void> {
 	if (this.settingsManager.getWarnings().anthropicExtraUsage === false) {
@@ -636,7 +635,7 @@ export async function maybeWarnAboutAnthropicSubscriptionAuth(this: InteractiveM
 	}
 }
 
-export function maybeSaveImplicitProjectTrustAfterReload(this: InteractiveMode): boolean {
+export function maybeSaveImplicitProjectTrustAfterReload(this: InteractiveHost): boolean {
 	const cwd = this.sessionManager.getCwd();
 	if (this.autoTrustOnReloadCwd !== cwd) {
 		return false;
@@ -662,7 +661,7 @@ export function maybeSaveImplicitProjectTrustAfterReload(this: InteractiveMode):
 	}
 }
 
-export function showTrustSelector(this: InteractiveMode): void {
+export function showTrustSelector(this: InteractiveHost): void {
 	const cwd = this.sessionManager.getCwd();
 	const trustStore = new ProjectTrustStore(this.runtimeHost.services.agentDir);
 	const savedDecision = trustStore.getEntry(cwd);
@@ -687,7 +686,7 @@ export function showTrustSelector(this: InteractiveMode): void {
 	});
 }
 
-export function showModelSelector(this: InteractiveMode, initialSearchInput?: string): void {
+export function showModelSelector(this: InteractiveHost, initialSearchInput?: string): void {
 	this.showSelector((done) => {
 		const selectModel = async (model: Model<any>, persist: boolean) => {
 			try {
@@ -723,7 +722,7 @@ export function showModelSelector(this: InteractiveMode, initialSearchInput?: st
 	});
 }
 
-export function showModelsSelector(this: InteractiveMode): void {
+export function showModelsSelector(this: InteractiveHost): void {
 	let availableModels = [...this.session.modelRuntime.getAvailableSnapshot()];
 	let availableModelIds = new Set(availableModels.map((model) => `${model.provider}/${model.id}`));
 	const configuredPatterns = this.settingsManager.getEnabledModels();
@@ -845,7 +844,7 @@ export function showModelsSelector(this: InteractiveMode): void {
 	});
 }
 
-export function showUserMessageSelector(this: InteractiveMode): void {
+export function showUserMessageSelector(this: InteractiveHost): void {
 	const userMessages = this.session.getUserMessagesForForking();
 
 	if (userMessages.length === 0) {
@@ -883,7 +882,7 @@ export function showUserMessageSelector(this: InteractiveMode): void {
 	});
 }
 
-export async function handleCloneCommand(this: InteractiveMode): Promise<void> {
+export async function handleCloneCommand(this: InteractiveHost): Promise<void> {
 	const leafId = this.sessionManager.getLeafId();
 	if (!leafId) {
 		this.showStatus("Nothing to clone yet");
@@ -904,7 +903,7 @@ export async function handleCloneCommand(this: InteractiveMode): Promise<void> {
 	}
 }
 
-export function showTreeSelector(this: InteractiveMode, initialSelectedId?: string): void {
+export function showTreeSelector(this: InteractiveHost, initialSelectedId?: string): void {
 	const tree = this.sessionManager.getTree();
 	const realLeafId = this.sessionManager.getLeafId();
 	const initialFilterMode = this.settingsManager.getTreeFilterMode();
@@ -1053,7 +1052,7 @@ export function showTreeSelector(this: InteractiveMode, initialSelectedId?: stri
 	});
 }
 
-export function showSessionSelector(this: InteractiveMode): void {
+export function showSessionSelector(this: InteractiveHost): void {
 	this.showSelector((done) => {
 		const selector = new SessionSelectorComponent(
 			(onProgress, signal) =>
@@ -1100,7 +1099,7 @@ export function showSessionSelector(this: InteractiveMode): void {
 	});
 }
 
-export async function handleResumeSession(this: InteractiveMode, 
+export async function handleResumeSession(this: InteractiveHost, 
 	sessionPath: string,
 	options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 ): Promise<{ cancelled: boolean }> {
@@ -1137,7 +1136,7 @@ export async function handleResumeSession(this: InteractiveMode,
 	}
 }
 
-export function getLoginProviderOptions(this: InteractiveMode, authType?: "oauth" | "api_key"): AuthSelectorProvider[] {
+export function getLoginProviderOptions(this: InteractiveHost, authType?: "oauth" | "api_key"): AuthSelectorProvider[] {
 	const options: AuthSelectorProvider[] = [];
 	for (const provider of this.session.modelRuntime.getProviders()) {
 		const authStatus = this.session.modelRuntime.getProviderAuthStatus(provider.id);
@@ -1172,7 +1171,7 @@ export function getLoginProviderOptions(this: InteractiveMode, authType?: "oauth
 	return options.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export async function getLogoutProviderOptions(this: InteractiveMode): Promise<AuthSelectorProvider[]> {
+export async function getLogoutProviderOptions(this: InteractiveHost): Promise<AuthSelectorProvider[]> {
 	return (await this.session.modelRuntime.listCredentials({ signal: AbortSignal.timeout(15_000) }))
 		.map(({ providerId, type }) => {
 			const provider = this.session.modelRuntime.getProvider(providerId);
@@ -1187,7 +1186,7 @@ export async function getLogoutProviderOptions(this: InteractiveMode): Promise<A
 		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function findLoginProviderOptions(this: InteractiveMode, providerRef: string): AuthSelectorProvider[] {
+export function findLoginProviderOptions(this: InteractiveHost, providerRef: string): AuthSelectorProvider[] {
 	const normalizedProviderRef = providerRef.trim().toLowerCase();
 	if (!normalizedProviderRef) {
 		return [];
@@ -1200,7 +1199,7 @@ export function findLoginProviderOptions(this: InteractiveMode, providerRef: str
 	);
 }
 
-export async function handleLoginCommand(this: InteractiveMode, providerRef?: string): Promise<void> {
+export async function handleLoginCommand(this: InteractiveHost, providerRef?: string): Promise<void> {
 	if (!providerRef) {
 		this.showLoginAuthTypeSelector();
 		return;
@@ -1224,7 +1223,7 @@ export async function handleLoginCommand(this: InteractiveMode, providerRef?: st
 }
 
 /** `onBack` reopens the selector the login was started from when the user cancels it. */
-export async function startProviderLogin(this: InteractiveMode, providerOption: AuthSelectorProvider, onBack?: () => void): Promise<void> {
+export async function startProviderLogin(this: InteractiveHost, providerOption: AuthSelectorProvider, onBack?: () => void): Promise<void> {
 	if (providerOption.authType === "oauth") {
 		await this.showLoginDialog(providerOption.id, providerOption.name, onBack);
 	} else if (providerOption.method?.login) {
@@ -1234,7 +1233,7 @@ export async function startProviderLogin(this: InteractiveMode, providerOption: 
 	}
 }
 
-export function showLoginAuthTypeSelector(this: InteractiveMode, providerOptions?: AuthSelectorProvider[]): void {
+export function showLoginAuthTypeSelector(this: InteractiveHost, providerOptions?: AuthSelectorProvider[]): void {
 	const oauthProvider = providerOptions?.find((provider) => provider.authType === "oauth");
 	const oauthLoginLabel =
 		oauthProvider?.method && "loginLabel" in oauthProvider.method ? oauthProvider.method.loginLabel : undefined;
@@ -1289,7 +1288,7 @@ export function showLoginAuthTypeSelector(this: InteractiveMode, providerOptions
 	});
 }
 
-export function showLoginProviderSelector(this: InteractiveMode, authType?: AuthSelectorProvider["authType"], initialSearchInput?: string): void {
+export function showLoginProviderSelector(this: InteractiveHost, authType?: AuthSelectorProvider["authType"], initialSearchInput?: string): void {
 	const providerOptions = this.getLoginProviderOptions(authType);
 	if (providerOptions.length === 0) {
 		const message =
@@ -1334,7 +1333,7 @@ export function showLoginProviderSelector(this: InteractiveMode, authType?: Auth
 	});
 }
 
-export async function showOAuthSelector(this: InteractiveMode, mode: "login" | "logout"): Promise<void> {
+export async function showOAuthSelector(this: InteractiveHost, mode: "login" | "logout"): Promise<void> {
 	if (mode === "login") {
 		this.showLoginAuthTypeSelector();
 		return;
@@ -1394,7 +1393,7 @@ export async function showOAuthSelector(this: InteractiveMode, mode: "login" | "
 	});
 }
 
-export async function completeProviderAuthentication(this: InteractiveMode, 
+export async function completeProviderAuthentication(this: InteractiveHost, 
 	providerId: string,
 	providerName: string,
 	authType: "oauth" | "api_key",
@@ -1484,7 +1483,7 @@ export async function completeProviderAuthentication(this: InteractiveMode,
 		.finally(() => clearTimeout(timeout));
 }
 
-export function showAmbientAuthDialog(this: InteractiveMode, providerOption: AuthSelectorProvider, onBack?: () => void): void {
+export function showAmbientAuthDialog(this: InteractiveHost, providerOption: AuthSelectorProvider, onBack?: () => void): void {
 	const restoreEditor = () => {
 		this.editorContainer.clear();
 		this.editorContainer.addChild(this.editor);
@@ -1514,7 +1513,7 @@ export function showAmbientAuthDialog(this: InteractiveMode, providerOption: Aut
 	this.ui.requestRender();
 }
 
-export async function showApiKeyLoginDialog(this: InteractiveMode, providerId: string, providerName: string, onBack?: () => void): Promise<void> {
+export async function showApiKeyLoginDialog(this: InteractiveHost, providerId: string, providerName: string, onBack?: () => void): Promise<void> {
 	const previousModel = this.session.model;
 
 	const dialog = new LoginDialogComponent(
@@ -1565,7 +1564,7 @@ export async function showApiKeyLoginDialog(this: InteractiveMode, providerId: s
 	}
 }
 
-export function showAuthSelect(this: InteractiveMode, 
+export function showAuthSelect(this: InteractiveHost, 
 	dialog: LoginDialogComponent,
 	prompt: Extract<AuthPrompt, { type: "select" }>,
 	_providerId: string,
@@ -1599,7 +1598,7 @@ export function showAuthSelect(this: InteractiveMode,
 	});
 }
 
-export async function showAuthPrompt(this: InteractiveMode, dialog: LoginDialogComponent, prompt: AuthPrompt, providerId: string): Promise<string> {
+export async function showAuthPrompt(this: InteractiveHost, dialog: LoginDialogComponent, prompt: AuthPrompt, providerId: string): Promise<string> {
 	let response: Promise<string>;
 	if (prompt.type === "select") {
 		response = this.showAuthSelect(dialog, prompt, providerId);
@@ -1623,7 +1622,7 @@ export async function showAuthPrompt(this: InteractiveMode, dialog: LoginDialogC
 	}
 }
 
-export function notifyAuthDialog(this: InteractiveMode, dialog: LoginDialogComponent, event: AuthEvent): void {
+export function notifyAuthDialog(this: InteractiveHost, dialog: LoginDialogComponent, event: AuthEvent): void {
 	if (event.type === "auth_url") {
 		dialog.showAuth(event.url, event.instructions);
 	} else if (event.type === "device_code") {
@@ -1636,7 +1635,7 @@ export function notifyAuthDialog(this: InteractiveMode, dialog: LoginDialogCompo
 	}
 }
 
-export async function loginProvider(this: InteractiveMode, 
+export async function loginProvider(this: InteractiveHost, 
 	dialog: LoginDialogComponent,
 	providerId: string,
 	providerName: string,
@@ -1659,7 +1658,7 @@ export async function loginProvider(this: InteractiveMode,
 	}
 }
 
-export async function showLoginDialog(this: InteractiveMode, providerId: string, providerName: string, onBack?: () => void): Promise<void> {
+export async function showLoginDialog(this: InteractiveHost, providerId: string, providerName: string, onBack?: () => void): Promise<void> {
 	const previousModel = this.session.model;
 	const dialog = new LoginDialogComponent(this.ui, providerId, (_success, _message) => {}, providerName);
 	this.editorContainer.clear();

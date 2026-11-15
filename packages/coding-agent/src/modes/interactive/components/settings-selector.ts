@@ -12,8 +12,8 @@ import {
 	Text,
 	type WheelScrollLines,
 } from "pi-tui";
-import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
-import { SETTINGS_DEFAULTS } from "../../../core/settings-defaults.ts";
+import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../models/observability/http-dispatcher.ts";
+import { SETTINGS_DEFAULTS } from "../../../shared/settings-defaults.ts";
 import {
 	CACHE_WARMING_MODES,
 	type CacheWarmingMode,

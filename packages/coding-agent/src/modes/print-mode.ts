@@ -7,8 +7,8 @@
  */
 
 import type { AssistantMessage, ImageContent } from "pi-ai";
-import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
-import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
+import type { AgentSessionRuntime } from "../session/agent-session-runtime.ts";
+import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../utils/output-guard.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import { toJsonEvent } from "./json-event.ts";
 import { createModeCommandActions } from "./mode-command-actions.ts";

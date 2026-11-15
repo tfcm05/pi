@@ -5,6 +5,7 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
+import type { AgentSessionRuntimeDiagnostic } from "./shared/diagnostics.ts";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "pi-ai";
 import { setCapabilityOverrides } from "pi-tui";
@@ -30,33 +31,32 @@ import { resolveCredentialForPrint } from "./cli/credential-print.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
-import { createProjectTrustContext } from "./cli/project-trust.ts";
-import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./config.ts";
-import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
+import { createProjectTrustContext, resolveProjectTrustedWithExtensions } from "./cli/project-trust.ts";
+import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./utils/config.ts";
+import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./session/agent-session-runtime.ts";
 import {
-	type AgentSessionRuntimeDiagnostic,
 	createAgentSessionServices,
-} from "./core/agent-session-services.ts";
-import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
-import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
+} from "./session/agent-session-services.ts";
+import { formatNoModelsAvailableMessage } from "./models/auth-guidance.ts";
+import { AuthStorage, ReadOnlyAuthStorage } from "./models/auth-storage.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
-import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
-import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.ts";
-import { ModelRuntime } from "./core/model-runtime.ts";
-import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
-import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
-import { type CreateAgentSessionOptions, createAgentSession } from "./core/sdk.ts";
+import { applyHttpProxySettings, configureHttpDispatcher } from "./models/observability/http-dispatcher.ts";
+import { resolveCliModel, resolveModelScope, type ScopedModel } from "./models/model-resolver.ts";
+import { ModelRuntime } from "./models/model-runtime.ts";
+import { restoreStdout, takeOverStdout } from "./utils/output-guard.ts";
+import { type AppMode } from "./settings/project-trust.ts";
+import { type CreateAgentSessionOptions, createAgentSession } from "./session/sdk.ts";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdIssue,
 	MissingSessionCwdError,
 	type SessionCwdIssue,
-} from "./core/session-cwd.ts";
+} from "./persistence/session-cwd.ts";
 import { assertValidSessionId, SessionManager } from "./persistence/session-manager.ts";
-import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
+import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./settings/settings-diagnostics.ts";
 import { SettingsManager } from "./settings/settings-manager.ts";
-import { printTimings, resetTimings, time } from "./core/timings.ts";
-import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+import { printTimings, resetTimings, time } from "./utils/timings.ts";
+import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./settings/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
@@ -595,7 +595,7 @@ export async function main(args: string[], options?: MainOptions) {
 		cleanupManagedInstall,
 		handleConfigCommand,
 		handlePackageCommand,
-	} = await import("./packages/package-manager-cli.ts");
+	} = await import("./cli/package-command.ts");
 	cleanupManagedInstall();
 
 	const cwd = process.cwd();
@@ -747,7 +747,7 @@ export async function main(args: string[], options?: MainOptions) {
 			resourceLoaderReloadOptions: shouldResolveProjectTrust
 				? {
 						resolveProjectTrust: async ({ extensionsResult }) => {
-							const trusted = await resolveProjectTrusted({
+							const trusted = await resolveProjectTrustedWithExtensions({
 								cwd,
 								trustStore,
 								trustOverride: parsed.projectTrustOverride,

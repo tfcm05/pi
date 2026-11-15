@@ -164,7 +164,6 @@ import type {
 	AgentSession,
 	AgentSessionEvent,
 	AgentSessionRuntime,
-	AgentSessionRuntimeDiagnostic,
 	CacheMiss,
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -227,29 +226,29 @@ import {
 	isUsageSessionEntry,
 	quoteIfNeeded,
 } from "./interactive-shared.ts";
-import type { InteractiveMode } from "./interactive-mode.ts";
+import type { InteractiveHost } from "./interactive-host.ts";
 
 // UI helpers
 // =========================================================================
 
-export function clearEditor(this: InteractiveMode): void {
+export function clearEditor(this: InteractiveHost): void {
 	this.editor.setText("");
 	this.ui.requestRender();
 }
 
-export function showError(this: InteractiveMode, errorMessage: string): void {
+export function showError(this: InteractiveHost, errorMessage: string): void {
 	this.chatContainer.addChild(new Spacer(1));
 	this.chatContainer.addChild(new ThemedText(() => theme.fg("error", `Error: ${errorMessage}`), this.outputPad, 0));
 	this.ui.requestRender();
 }
 
-export function showWarning(this: InteractiveMode, warningMessage: string): void {
+export function showWarning(this: InteractiveHost, warningMessage: string): void {
 	this.chatContainer.addChild(new Spacer(1));
 	this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `Warning: ${warningMessage}`), 1, 0));
 	this.ui.requestRender();
 }
 
-export function showPackageUpdateNotification(this: InteractiveMode, packages: string[]): void {
+export function showPackageUpdateNotification(this: InteractiveHost, packages: string[]): void {
 	const updateInstruction = () =>
 		theme.fg("muted", "Package updates are available. Run ") +
 		theme.fg("accent", `${APP_NAME} update --extensions`);
@@ -273,7 +272,7 @@ export function showPackageUpdateNotification(this: InteractiveMode, packages: s
  * Get all queued messages (read-only).
  * Combines session queue and compaction queue.
  */
-export function getAllQueuedMessages(this: InteractiveMode): { steering: string[]; followUp: string[] } {
+export function getAllQueuedMessages(this: InteractiveHost): { steering: string[]; followUp: string[] } {
 	return {
 		steering: [
 			...this.session.getSteeringMessages(),
@@ -290,7 +289,7 @@ export function getAllQueuedMessages(this: InteractiveMode): { steering: string[
  * Clear all queued messages and return their contents.
  * Clears both session queue and compaction queue.
  */
-export function clearAllQueues(this: InteractiveMode): { steering: string[]; followUp: string[] } {
+export function clearAllQueues(this: InteractiveHost): { steering: string[]; followUp: string[] } {
 	const { steering, followUp } = this.session.clearQueue();
 	const compactionSteering = this.compactionQueuedMessages
 		.filter((msg) => msg.mode === "steer")
@@ -305,7 +304,7 @@ export function clearAllQueues(this: InteractiveMode): { steering: string[]; fol
 	};
 }
 
-export function updatePendingMessagesDisplay(this: InteractiveMode): void {
+export function updatePendingMessagesDisplay(this: InteractiveHost): void {
 	this.pendingMessagesContainer.clear();
 	const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
 	if (steeringMessages.length > 0 || followUpMessages.length > 0) {
@@ -324,7 +323,7 @@ export function updatePendingMessagesDisplay(this: InteractiveMode): void {
 	}
 }
 
-export function restoreQueuedMessagesToEditor(this: InteractiveMode, options?: { abort?: boolean; currentText?: string }): number {
+export function restoreQueuedMessagesToEditor(this: InteractiveHost, options?: { abort?: boolean; currentText?: string }): number {
 	const { steering, followUp } = this.clearAllQueues();
 	const allQueued = [...steering, ...followUp];
 	if (allQueued.length === 0) {
@@ -345,7 +344,7 @@ export function restoreQueuedMessagesToEditor(this: InteractiveMode, options?: {
 	return allQueued.length;
 }
 
-export function queueCompactionMessage(this: InteractiveMode, text: string, mode: "steer" | "followUp"): void {
+export function queueCompactionMessage(this: InteractiveHost, text: string, mode: "steer" | "followUp"): void {
 	this.compactionQueuedMessages.push({ text, mode });
 	this.editor.addToHistory?.(text);
 	this.editor.setText("");
@@ -353,7 +352,7 @@ export function queueCompactionMessage(this: InteractiveMode, text: string, mode
 	this.showStatus("Queued message for after compaction");
 }
 
-export function isExtensionCommand(this: InteractiveMode, text: string): boolean {
+export function isExtensionCommand(this: InteractiveHost, text: string): boolean {
 	if (!text.startsWith("/")) return false;
 
 	const extensionRunner = this.session.extensionRunner;
@@ -363,7 +362,7 @@ export function isExtensionCommand(this: InteractiveMode, text: string): boolean
 	return !!extensionRunner.getCommand(commandName);
 }
 
-export async function flushCompactionQueue(this: InteractiveMode, options?: { willRetry?: boolean }): Promise<void> {
+export async function flushCompactionQueue(this: InteractiveHost, options?: { willRetry?: boolean }): Promise<void> {
 	if (this.compactionQueuedMessages.length === 0) {
 		return;
 	}
@@ -443,7 +442,7 @@ export async function flushCompactionQueue(this: InteractiveMode, options?: { wi
 }
 
 /** Move pending bash components from pending area to chat */
-export function flushPendingBashComponents(this: InteractiveMode): void {
+export function flushPendingBashComponents(this: InteractiveHost): void {
 	for (const component of this.pendingBashComponents) {
 		this.pendingMessagesContainer.removeChild(component);
 		this.chatContainer.addChild(component);

@@ -37,7 +37,7 @@ import type { Readable } from "node:stream";
 import ignore from "ignore";
 import { minimatch } from "minimatch";
 import { gt, maxSatisfying, rcompare, satisfies, valid, validRange } from "semver";
-import { CONFIG_DIR_NAME } from "../config.ts";
+import { CONFIG_DIR_NAME } from "../utils/config.ts";
 import { spawnProcess, spawnProcessSync } from "../utils/child-process.ts";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import {
@@ -48,10 +48,11 @@ import {
 	resolvePath,
 } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { isStdoutTakenOver } from "../core/output-guard.ts";
-import { type PiManifest, readPiManifest } from "../core/pi-manifest.ts";
-import type { PackageSource, SettingsManager } from "../settings/settings-manager.ts";
-import { BUILTIN_PATH_PREFIX } from "../core/source-info.ts";
+import { isStdoutTakenOver } from "../utils/output-guard.ts";
+import { type PiManifest, readPiManifest } from "./pi-manifest.ts";
+import type { SettingsPort } from "../shared/settings-port.ts";
+import type { PackageSource } from "../shared/settings-schema.ts";
+import { BUILTIN_PATH_PREFIX, type SourceScope, type SourcePathMetadata } from "../shared/source-info.ts";
 
 const NETWORK_TIMEOUT_MS = 10000;
 const UPDATE_CHECK_CONCURRENCY = 4;
@@ -71,13 +72,8 @@ function getNpmVersionRange(version: string | undefined): string | undefined {
 	return version ? (validRange(version) ?? undefined) : undefined;
 }
 
-export interface PathMetadata {
-	source: string;
-	scope: SourceScope;
-	origin: "package" | "top-level";
-	baseDir?: string;
-	packageRoot?: string;
-}
+/** Provenance of a resolved package resource, aliased to the `shared/` declaration. */
+export type PathMetadata = SourcePathMetadata;
 
 export interface ResolvedResource {
 	path: string;
@@ -138,12 +134,11 @@ export interface PackageManager {
 interface PackageManagerOptions {
 	cwd: string;
 	agentDir: string;
-	settingsManager: SettingsManager;
+	settingsManager: SettingsPort;
 	/** Names of built-in extensions, resolved as `builtin:<name>` extension resources. */
 	builtinExtensions?: string[];
 }
 
-type SourceScope = "user" | "project" | "temporary";
 
 type NpmSource = {
 	type: "npm";
@@ -818,7 +813,7 @@ function applyAutoloadDisabledPatterns(allPaths: string[], patterns: string[], b
 export class DefaultPackageManager implements PackageManager {
 	private cwd: string;
 	private agentDir: string;
-	private settingsManager: SettingsManager;
+	private settingsManager: SettingsPort;
 	private builtinExtensions: string[];
 	private globalNpmRoot: string | undefined;
 	private globalNpmRootCommandKey: string | undefined;
@@ -2418,8 +2413,8 @@ export class DefaultPackageManager implements PackageManager {
 
 	private addAutoDiscoveredResources(
 		accumulator: ResourceAccumulator,
-		globalSettings: ReturnType<SettingsManager["getGlobalSettings"]>,
-		projectSettings: ReturnType<SettingsManager["getProjectSettings"]>,
+		globalSettings: ReturnType<SettingsPort["getGlobalSettings"]>,
+		projectSettings: ReturnType<SettingsPort["getProjectSettings"]>,
 		globalBaseDir: string,
 		projectBaseDir: string,
 	): void {

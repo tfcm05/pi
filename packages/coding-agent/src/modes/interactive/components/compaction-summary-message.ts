@@ -1,5 +1,5 @@
 import { Box, Container, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text } from "pi-tui";
-import type { CompactionSummaryMessage } from "../../../core/messages.ts";
+import type { CompactionSummaryMessage } from "../../../shared/messages.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { keyText } from "./keybinding-hints.ts";
 

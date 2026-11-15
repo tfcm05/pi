@@ -164,7 +164,6 @@ import type {
 	AgentSession,
 	AgentSessionEvent,
 	AgentSessionRuntime,
-	AgentSessionRuntimeDiagnostic,
 	CacheMiss,
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -227,12 +226,12 @@ import {
 	isUsageSessionEntry,
 	quoteIfNeeded,
 } from "./interactive-shared.ts";
-import type { InteractiveMode } from "./interactive-mode.ts";
+import type { InteractiveHost } from "./interactive-host.ts";
 
 // Key Handlers
 // =========================================================================
 
-export function setupKeyHandlers(this: InteractiveMode): void {
+export function setupKeyHandlers(this: InteractiveHost): void {
 	// Set up handlers on defaultEditor - they use this.editor for text access
 	// so they work correctly regardless of which editor is active
 	this.defaultEditor.onEscape = () => {
@@ -303,7 +302,7 @@ export function setupKeyHandlers(this: InteractiveMode): void {
 	};
 }
 
-export async function handleClipboardPaste(this: InteractiveMode): Promise<void> {
+export async function handleClipboardPaste(this: InteractiveHost): Promise<void> {
 	try {
 		const image = await readClipboardImage();
 		if (image) {
@@ -328,12 +327,12 @@ export async function handleClipboardPaste(this: InteractiveMode): Promise<void>
 	}
 }
 
-export function handleStartupSubmit(this: InteractiveMode, text: string): void {
+export function handleStartupSubmit(this: InteractiveHost, text: string): void {
 	this.editor.setText(text);
 	this.showStatus("Startup is still in progress");
 }
 
-export function setupEditorSubmitHandler(this: InteractiveMode): void {
+export function setupEditorSubmitHandler(this: InteractiveHost): void {
 	this.defaultEditor.onSubmit = async (text: string) => {
 		text = text.trim();
 		if (!text) return;
@@ -513,13 +512,13 @@ export function setupEditorSubmitHandler(this: InteractiveMode): void {
 	};
 }
 
-export function subscribeToAgent(this: InteractiveMode): void {
+export function subscribeToAgent(this: InteractiveHost): void {
 	this.unsubscribe = this.session.subscribe(async (event) => {
 		await this.handleEvent(event);
 	});
 }
 
-export async function handleEvent(this: InteractiveMode, event: AgentSessionEvent): Promise<void> {
+export async function handleEvent(this: InteractiveHost, event: AgentSessionEvent): Promise<void> {
 	if (!this.isInitialized) {
 		await this.init();
 	}
@@ -929,7 +928,7 @@ export async function handleEvent(this: InteractiveMode, event: AgentSessionEven
 }
 
 /** Extract text content from a user message */
-export function getUserMessageText(this: InteractiveMode, message: Message): string {
+export function getUserMessageText(this: InteractiveHost, message: Message): string {
 	if (message.role !== "user") return "";
 	const textBlocks =
 		typeof message.content === "string"
@@ -939,7 +938,7 @@ export function getUserMessageText(this: InteractiveMode, message: Message): str
 }
 
 /** Show a managed-tool status update in the chat. */
-export function showManagedToolStatus(this: InteractiveMode, status: ToolStatus): void {
+export function showManagedToolStatus(this: InteractiveHost, status: ToolStatus): void {
 	if (!this.managedToolStatusStarted) {
 		this.chatContainer.addChild(new Spacer(1));
 		this.managedToolStatusStarted = true;
@@ -958,7 +957,7 @@ export function showManagedToolStatus(this: InteractiveMode, status: ToolStatus)
  * If multiple status messages are emitted back-to-back (without anything else being added to the chat),
  * we update the previous status line instead of appending new ones to avoid log spam.
  */
-export function showStatus(this: InteractiveMode, message: string): void {
+export function showStatus(this: InteractiveHost, message: string): void {
 	const children = this.chatContainer.children;
 	const last = children.length > 0 ? children[children.length - 1] : undefined;
 	const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
@@ -980,7 +979,7 @@ export function showStatus(this: InteractiveMode, message: string): void {
 	this.ui.requestRender();
 }
 
-export function addCustomEntryToChat(this: InteractiveMode, entry: Extract<SessionEntry, { type: "custom" }>): void {
+export function addCustomEntryToChat(this: InteractiveHost, entry: Extract<SessionEntry, { type: "custom" }>): void {
 	const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
 	if (!renderer) {
 		return;
@@ -1002,7 +1001,7 @@ export function addCustomEntryToChat(this: InteractiveMode, entry: Extract<Sessi
 	this.chatContainer.addChild(component);
 }
 
-export function addMessageToChat(this: InteractiveMode, message: AgentMessage, options?: { populateHistory?: boolean }): void {
+export function addMessageToChat(this: InteractiveHost, message: AgentMessage, options?: { populateHistory?: boolean }): void {
 	switch (message.role) {
 		case "bashExecution": {
 			const component = new BashExecutionComponent(
@@ -1125,7 +1124,7 @@ export function addMessageToChat(this: InteractiveMode, message: AgentMessage, o
 	}
 }
 
-export function renderSessionItems(this: InteractiveMode, 
+export function renderSessionItems(this: InteractiveHost, 
 	items: readonly RenderSessionItem[],
 	options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 ): void {
@@ -1225,7 +1224,7 @@ export function renderSessionItems(this: InteractiveMode,
  * @param options.updateFooter Update footer state
  * @param options.populateHistory Add user messages to editor history
  */
-export function entriesToRenderItems(this: InteractiveMode, entries: readonly SessionEntry[]): RenderSessionItem[] {
+export function entriesToRenderItems(this: InteractiveHost, entries: readonly SessionEntry[]): RenderSessionItem[] {
 	return entries.flatMap((entry): RenderSessionItem[] => {
 		if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
 			return [entry];
@@ -1238,7 +1237,7 @@ export function entriesToRenderItems(this: InteractiveMode, entries: readonly Se
 	});
 }
 
-export function renderSessionEntries(this: InteractiveMode, 
+export function renderSessionEntries(this: InteractiveHost, 
 	entries: SessionEntry[],
 	options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 ): void {
@@ -1248,7 +1247,7 @@ export function renderSessionEntries(this: InteractiveMode,
 }
 
 /** Keep scroll-up window state aligned after a full or partial chat remount. */
-export function syncContextUiState(this: InteractiveMode, entries: SessionEntry[], mountedFromStart: boolean): void {
+export function syncContextUiState(this: InteractiveHost, entries: SessionEntry[], mountedFromStart: boolean): void {
 	this.contextUiEntries = entries;
 	this.contextUiStart = mountedFromStart
 		? 0
@@ -1256,7 +1255,7 @@ export function syncContextUiState(this: InteractiveMode, entries: SessionEntry[
 }
 
 /** First paint / rebuild: mount only the recent context window. */
-export function mountContextUiWindow(this: InteractiveMode, options: { updateFooter?: boolean; populateHistory?: boolean } = {}): void {
+export function mountContextUiWindow(this: InteractiveHost, options: { updateFooter?: boolean; populateHistory?: boolean } = {}): void {
 	const slice = this.contextUiEntries.slice(this.contextUiStart);
 	this.renderSessionEntries(slice, options);
 	if (this.contextUiStart > 0 && this.chatContainer.children.length > 0) {
@@ -1268,7 +1267,7 @@ export function mountContextUiWindow(this: InteractiveMode, options: { updateFoo
 	}
 }
 
-export function onTranscriptScroll(this: InteractiveMode, scrollTop: number): void {
+export function onTranscriptScroll(this: InteractiveHost, scrollTop: number): void {
 	if (scrollTop > 8) return;
 	void this.loadOlderContextUi();
 }
@@ -1277,7 +1276,7 @@ export function onTranscriptScroll(this: InteractiveMode, scrollTop: number): vo
  * Prepend an older page of compaction-aware context when the user scrolls near the top.
  * Does not change model context (buildContextEntries / SessionManager working set).
  */
-export function loadOlderContextUi(this: InteractiveMode): void {
+export function loadOlderContextUi(this: InteractiveHost): void {
 	if (this.contextUiLoadingOlder || this.contextUiStart <= 0) return;
 	this.contextUiLoadingOlder = true;
 	try {
@@ -1337,7 +1336,7 @@ export function loadOlderContextUi(this: InteractiveMode): void {
 	}
 }
 
-export function addCacheWarmingUsage(this: InteractiveMode, entry: UsageEntry): void {
+export function addCacheWarmingUsage(this: InteractiveHost, entry: UsageEntry): void {
 	if (!this.settingsManager.getShowCacheMissNotices()) return;
 	this.chatContainer.addChild(new Spacer(1));
 	const usage = formatCacheWarmingUsage(entry);
@@ -1348,7 +1347,7 @@ export function addCacheWarmingUsage(this: InteractiveMode, entry: UsageEntry): 
  * Render billing usage for a compaction or branch summary. The notice is derived
  * from persisted summary usage and is not stored as a separate session entry.
  */
-export function addCompactionCostNotice(this: InteractiveMode, notice: CompactionCostNotice): void {
+export function addCompactionCostNotice(this: InteractiveHost, notice: CompactionCostNotice): void {
 	if (!this.settingsManager.getShowCacheMissNotices()) return;
 
 	const { usage } = notice;
@@ -1377,7 +1376,7 @@ export function countDroppedThinkingBlocks(message: AssistantMessage): number {
 	return count;
 }
 
-export function maybeShowThinkingDropNotice(this: InteractiveMode, message: AssistantMessage): void {
+export function maybeShowThinkingDropNotice(this: InteractiveHost, message: AssistantMessage): void {
 	if (!this.settingsManager.getShowCacheMissNotices()) return;
 
 	const droppedCount = countDroppedThinkingBlocks(message);
@@ -1412,7 +1411,7 @@ export function maybeShowThinkingDropNotice(this: InteractiveMode, message: Assi
  * significant cache miss. Only states observable facts: the miss itself,
  * a model switch, or an idle gap past the cache TTL.
  */
-export function maybeShowCacheMissNotice(this: InteractiveMode, message: AssistantMessage): void {
+export function maybeShowCacheMissNotice(this: InteractiveHost, message: AssistantMessage): void {
 	if (!this.settingsManager.getShowCacheMissNotices()) return;
 
 	// Entries don't contain `message` yet: message_end fires before persistence.
@@ -1420,7 +1419,7 @@ export function maybeShowCacheMissNotice(this: InteractiveMode, message: Assista
 	if (miss) this.addCacheMissNotice(miss);
 }
 
-export function addCacheMissNotice(this: InteractiveMode, miss: CacheMiss): void {
+export function addCacheMissNotice(this: InteractiveHost, miss: CacheMiss): void {
 	if (miss.missedTokens < 20_000 && miss.missedCost < 0.1) return;
 
 	const cost = miss.missedCost >= 0.01 ? ` (~$${miss.missedCost.toFixed(2)})` : "";
@@ -1435,7 +1434,7 @@ export function addCacheMissNotice(this: InteractiveMode, miss: CacheMiss): void
 	this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `${label}: ${reBilled}`), 1, 0));
 }
 
-export function renderInitialMessages(this: InteractiveMode): void {
+export function renderInitialMessages(this: InteractiveHost): void {
 	this.contextUiEntries = this.sessionManager.buildContextEntries();
 	this.contextUiStart = Math.max(
 		0,
@@ -1458,7 +1457,7 @@ export function renderInitialMessages(this: InteractiveMode): void {
 	}
 }
 
-export function renderProjectTrustWarningIfNeeded(this: InteractiveMode): void {
+export function renderProjectTrustWarningIfNeeded(this: InteractiveHost): void {
 	if (this.settingsManager.isProjectTrusted() || !hasTrustRequiringProjectResources(this.sessionManager.getCwd())) {
 		return;
 	}
@@ -1479,7 +1478,7 @@ export function renderProjectTrustWarningIfNeeded(this: InteractiveMode): void {
 	);
 }
 
-export async function getUserInput(this: InteractiveMode): Promise<string> {
+export async function getUserInput(this: InteractiveHost): Promise<string> {
 	const queuedInput = this.pendingUserInputs.shift();
 	if (queuedInput !== undefined) {
 		return queuedInput;
@@ -1493,7 +1492,7 @@ export async function getUserInput(this: InteractiveMode): Promise<string> {
 	});
 }
 
-export function rebuildChatFromMessages(this: InteractiveMode): void {
+export function rebuildChatFromMessages(this: InteractiveHost): void {
 	this.chatContainer.clear();
 	this.contextUiEntries = this.sessionManager.buildContextEntries();
 	this.contextUiStart = Math.max(
@@ -1507,7 +1506,7 @@ export function rebuildChatFromMessages(this: InteractiveMode): void {
 // Key handlers
 // =========================================================================
 
-export function handleCtrlC(this: InteractiveMode): void {
+export function handleCtrlC(this: InteractiveHost): void {
 	const now = Date.now();
 	if (now - this.lastSigintTime < 500) {
 		void this.shutdown();
@@ -1517,7 +1516,7 @@ export function handleCtrlC(this: InteractiveMode): void {
 	}
 }
 
-export function handleCtrlD(this: InteractiveMode): void {
+export function handleCtrlD(this: InteractiveHost): void {
 	// Only called when editor is empty (enforced by CustomEditor)
 	void this.shutdown();
 }
@@ -1527,7 +1526,7 @@ export function handleCtrlD(this: InteractiveMode): void {
  * Stops the TUI before emitting shutdown events so extension UI cleanup cannot
  * repaint the final frame while the process is exiting.
  */
-export async function shutdown(this: InteractiveMode, options?: { fromSignal?: boolean }): Promise<void> {
+export async function shutdown(this: InteractiveHost, options?: { fromSignal?: boolean }): Promise<void> {
 	if (this.isShuttingDown) return;
 	this.isShuttingDown = true;
 	// Keep signal handlers registered until terminal cleanup has completed.
@@ -1568,7 +1567,7 @@ export async function shutdown(this: InteractiveMode, options?: { fromSignal?: b
 	process.exit(0);
 }
 
-export function emergencyTerminalExit(this: InteractiveMode): never {
+export function emergencyTerminalExit(this: InteractiveHost): never {
 	this.isShuttingDown = true;
 	this.unregisterSignalHandlers();
 	killTrackedDetachedChildren();
@@ -1588,7 +1587,7 @@ export function emergencyTerminalExit(this: InteractiveMode): never {
  * call ui.stop() to restore cooked mode, the cursor, and disable bracketed
  * paste / Kitty / modifyOtherKeys sequences.
  */
-export function uncaughtCrash(this: InteractiveMode, error: Error): never {
+export function uncaughtCrash(this: InteractiveHost, error: Error): never {
 	// A dead terminal is not a pi crash. Do not try to restore it or record it.
 	if (isDeadTerminalError(error)) {
 		this.emergencyTerminalExit();
@@ -1617,12 +1616,12 @@ export function uncaughtCrash(this: InteractiveMode, error: Error): never {
 /**
  * Check if shutdown was requested and perform shutdown if so.
  */
-export async function checkShutdownRequested(this: InteractiveMode): Promise<void> {
+export async function checkShutdownRequested(this: InteractiveHost): Promise<void> {
 	if (!this.shutdownRequested) return;
 	await this.shutdown();
 }
 
-export function registerSignalHandlers(this: InteractiveMode): void {
+export function registerSignalHandlers(this: InteractiveHost): void {
 	this.unregisterSignalHandlers();
 
 	const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
@@ -1662,14 +1661,14 @@ export function registerSignalHandlers(this: InteractiveMode): void {
 	this.signalCleanupHandlers.push(() => process.off("uncaughtException", uncaughtExceptionHandler));
 }
 
-export function unregisterSignalHandlers(this: InteractiveMode): void {
+export function unregisterSignalHandlers(this: InteractiveHost): void {
 	for (const cleanup of this.signalCleanupHandlers) {
 		cleanup();
 	}
 	this.signalCleanupHandlers = [];
 }
 
-export function handleCtrlZ(this: InteractiveMode): void {
+export function handleCtrlZ(this: InteractiveHost): void {
 	// Keep the event loop alive while suspended. Without this, stopping the TUI
 	// can leave Node with no ref'ed handles, causing the process to exit on fg
 	// before the SIGCONT handler gets a chance to restore the terminal.
@@ -1701,7 +1700,7 @@ export function handleCtrlZ(this: InteractiveMode): void {
 	}
 }
 
-export async function handleFollowUp(this: InteractiveMode): Promise<void> {
+export async function handleFollowUp(this: InteractiveHost): Promise<void> {
 	const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 	if (!text) return;
 
@@ -1733,7 +1732,7 @@ export async function handleFollowUp(this: InteractiveMode): Promise<void> {
 	}
 }
 
-export function handleDequeue(this: InteractiveMode): void {
+export function handleDequeue(this: InteractiveHost): void {
 	const restored = this.restoreQueuedMessagesToEditor();
 	if (restored === 0) {
 		this.showStatus("No queued messages to restore");
@@ -1742,7 +1741,7 @@ export function handleDequeue(this: InteractiveMode): void {
 	}
 }
 
-export function updateEditorBorderColor(this: InteractiveMode): void {
+export function updateEditorBorderColor(this: InteractiveHost): void {
 	if (this.isBashMode) {
 		this.editor.borderColor = theme.getBashModeBorderColor();
 	} else {
@@ -1753,7 +1752,7 @@ export function updateEditorBorderColor(this: InteractiveMode): void {
 	this.ui.requestRender();
 }
 
-export function cycleThinkingLevel(this: InteractiveMode): void {
+export function cycleThinkingLevel(this: InteractiveHost): void {
 	const newLevel = this.session.cycleThinkingLevel();
 	if (newLevel === undefined) {
 		this.showStatus("Current model does not support thinking");
@@ -1764,7 +1763,7 @@ export function cycleThinkingLevel(this: InteractiveMode): void {
 	}
 }
 
-export async function cycleModel(this: InteractiveMode, direction: "forward" | "backward"): Promise<void> {
+export async function cycleModel(this: InteractiveHost, direction: "forward" | "backward"): Promise<void> {
 	try {
 		const result = await this.session.cycleModel(direction);
 		if (result === undefined) {
@@ -1783,11 +1782,11 @@ export async function cycleModel(this: InteractiveMode, direction: "forward" | "
 	}
 }
 
-export function toggleToolOutputExpansion(this: InteractiveMode): void {
+export function toggleToolOutputExpansion(this: InteractiveHost): void {
 	this.setToolsExpanded(!this.toolOutputExpanded);
 }
 
-export function setToolsExpanded(this: InteractiveMode, expanded: boolean): void {
+export function setToolsExpanded(this: InteractiveHost, expanded: boolean): void {
 	if (expanded === this.toolOutputExpanded) return;
 
 	this.toolOutputExpanded = expanded;
@@ -1806,7 +1805,7 @@ export function setToolsExpanded(this: InteractiveMode, expanded: boolean): void
 }
 
 /** Update rendered assistant messages without rebuilding live tool components. */
-export function updateThinkingBlockVisibility(this: InteractiveMode): void {
+export function updateThinkingBlockVisibility(this: InteractiveHost): void {
 	for (const child of this.chatContainer.children) {
 		if (child instanceof AssistantMessageComponent) {
 			child.setHideThinkingBlock(this.hideThinkingBlock);
@@ -1815,14 +1814,14 @@ export function updateThinkingBlockVisibility(this: InteractiveMode): void {
 	this.ui.requestRender();
 }
 
-export function toggleThinkingBlockVisibility(this: InteractiveMode): void {
+export function toggleThinkingBlockVisibility(this: InteractiveHost): void {
 	this.hideThinkingBlock = !this.hideThinkingBlock;
 	this.settingsManager.setHideThinkingBlock(this.hideThinkingBlock);
 	this.updateThinkingBlockVisibility();
 	this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 }
 
-export async function handleOpenExternalEditor(this: InteractiveMode): Promise<void> {
+export async function handleOpenExternalEditor(this: InteractiveHost): Promise<void> {
 	const editorCmd = this.settingsManager.getExternalEditorCommand();
 	const content = this.editor.getExpandedText?.() ?? this.editor.getText();
 	this.ui.stop();

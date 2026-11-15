@@ -1,8 +1,8 @@
 import { type TSchema, Type } from "typebox";
-import { KeybindingValueSchema, keybindingValueSchema } from "../core/key-id-schema.ts";
+import { KeybindingValueSchema, keybindingValueSchema } from "./key-id-schema.ts";
 import { KEYBINDINGS } from "./keybindings.ts";
 
-export { KeybindingValueSchema } from "../core/key-id-schema.ts";
+export { KeybindingValueSchema } from "./key-id-schema.ts";
 
 const properties: Record<string, TSchema> = {
 	$schema: Type.Optional(Type.String()),

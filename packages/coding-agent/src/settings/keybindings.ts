@@ -9,9 +9,9 @@ import {
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { Compile } from "typebox/compile";
-import { getAgentDir } from "../config.ts";
+import { getAgentDir } from "../utils/config.ts";
 import { stripBom } from "../utils/text.ts";
-import { KeybindingValueSchema } from "../core/key-id-schema.ts";
+import { KeybindingValueSchema } from "./key-id-schema.ts";
 
 const APP_KEYBINDINGS = {
 	"app.interrupt": { defaultKeys: "escape", description: "Cancel or abort" },

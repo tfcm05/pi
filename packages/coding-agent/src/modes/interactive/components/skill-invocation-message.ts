@@ -1,5 +1,5 @@
 import { Box, Container, Markdown, type MarkdownTheme, MouseRegion, Text } from "pi-tui";
-import type { ParsedSkillBlock } from "../../../core/agent-session.ts";
+import type { ParsedSkillBlock } from "../../../session/agent-session.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { keyText } from "./keybinding-hints.ts";
 

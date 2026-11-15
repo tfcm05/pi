@@ -11,7 +11,7 @@ import { readGlobalTheme } from "./theme-global.ts";
 /** Proxy matching theme.ts `theme` — requires initTheme() (or setThemeInstance) first. */
 export const theme: Theme = new Proxy({} as Theme, {
 	get(_target, prop) {
-		const t = readGlobalTheme();
+		const t = readGlobalTheme<Theme>();
 		if (!t) throw new Error("Theme not initialized. Call initTheme() first.");
 		return (t as unknown as Record<string | symbol, unknown>)[prop];
 	},

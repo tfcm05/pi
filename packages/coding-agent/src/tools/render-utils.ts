@@ -6,7 +6,7 @@ import type { Theme } from "../ui-kit/theme/theme.ts";
 import { stripAnsi } from "../utils/ansi.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { sanitizeBinaryOutput } from "../utils/shell.ts";
-import type { ToolRenderContext } from "../core/extensions/types.ts";
+import type { ToolRenderContext } from "./tool-protocol.ts";
 
 export function shortenPath(path: unknown): string {
 	if (typeof path !== "string") return "";

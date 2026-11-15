@@ -61,20 +61,20 @@ import {
 	getAuthPath,
 	getDebugLogPath,
 	VERSION,
-} from "../../config.ts";
-import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
-import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
-import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
+} from "../../utils/config.ts";
+import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../session/agent-session.ts";
+import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../session/agent-session-runtime.ts";
+import type { AgentSessionRuntimeDiagnostic } from "../../session/agent-session-services.ts";
 import {
 	CACHE_TTL_MS,
 	type CacheMiss,
 	collectCacheMisses,
 	computeCacheWaste,
 	detectCacheMiss,
-} from "../../core/cache-stats.ts";
-import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
-import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
-import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
+} from "../../models/observability/cache-stats.ts";
+import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../models/observability/cache-warmer.ts";
+import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/extensions/crash-log.ts";
+import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../shared/defaults.ts";
 import type {
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -89,19 +89,19 @@ import type {
 	UserBashEventResult,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
-import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
-import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
+import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../shared/footer-data-provider.ts";
+import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../models/observability/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../settings/keybindings.ts";
-import { createCompactionSummaryMessage, createCustomMessage } from "../../core/messages.ts";
+import { createCompactionSummaryMessage, createCustomMessage } from "../../shared/messages.ts";
 import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
 	resolveModelScopeFromModels,
-} from "../../core/model-resolver.ts";
-import { CredentialSynchronizationError } from "../../core/model-runtime.ts";
+} from "../../models/model-resolver.ts";
+import { CredentialSynchronizationError } from "../../models/model-runtime.ts";
 import { DefaultPackageManager } from "../../packages/package-manager.ts";
 import type { ResourceDiagnostic } from "../../resources/resource-loader.ts";
-import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.ts";
+import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../persistence/session-cwd.ts";
 import {
 	type SessionEntry,
 	SessionManager,
@@ -109,12 +109,12 @@ import {
 	type UsageEntry,
 } from "../../persistence/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../settings/settings-manager.ts";
-import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
-import type { SourceInfo } from "../../core/source-info.ts";
+import { BUILTIN_SLASH_COMMANDS } from "../../shared/slash-commands.ts";
+import type { SourceInfo } from "../../shared/source-info.ts";
 import { withBuiltInRenderers } from "../../tools/renderers/index.ts";
 import type { TruncationResult } from "../../tools/truncate.ts";
-import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
-import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
+import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../settings/trust-manager.ts";
+import { getUsageCostBreakdown } from "../../session/usage-totals.ts";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { parseGitUrl } from "../../utils/git.ts";
@@ -228,13 +228,18 @@ import * as keyHandlers from "./interactive-key-handlers.ts";
 import * as uiHelpers from "./interactive-ui-helpers.ts";
 import * as selectors from "./interactive-selectors.ts";
 import * as commands from "./interactive-commands.ts";
+import type { InteractiveHost } from "./interactive-host.ts";
 
 export { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
 export type { InteractiveModeOptions } from "./interactive-shared.ts";
 
 export { formatCrashExtensionHint } from "./interactive-shared.ts";
 
-export class InteractiveMode {
+/**
+ * `implements InteractiveHost`: the helper modules read this instance through that interface, so
+ * any member they need must exist here with a compatible signature.
+ */
+export class InteractiveMode implements InteractiveHost {
 	isShuttingDown = false;
 	runtimeHost: AgentSessionRuntime;
 	renderer: TuiMainScreen | TuiAltScreen;

@@ -9,8 +9,8 @@
 import { Box, Container, Spacer, Text } from "pi-tui";
 import { renderDiff } from "../../ui-kit/diff.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
-import type { ToolDefinition } from "../../core/extensions/types.ts";
-import type { EditToolDetails } from "../edit.ts";
+import type { ToolDefinition } from "../tool-protocol.ts";
+import type { EditToolDetails } from "../tool-details.ts";
 import { computeEditsDiff, type Edit, type EditDiffError, type EditDiffResult } from "../edit-diff.ts";
 import { renderToolPath, str } from "../render-utils.ts";
 

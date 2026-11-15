@@ -30,7 +30,8 @@ import {
 	type RgbColor,
 	rgbColor,
 } from "pi-tui";
-import type { ThemeAppearance, ThemeBg, ThemeColor, ThemeToken } from "./theme.ts";
+import type { ThemeAppearance } from "./theme-appearance.ts";
+import type { ThemeBg, ThemeColor, ThemeToken } from "./theme-tokens.ts";
 
 export const SYSTEM_THEME_NAME = "system";
 

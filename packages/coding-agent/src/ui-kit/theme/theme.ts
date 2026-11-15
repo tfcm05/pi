@@ -22,8 +22,9 @@ import {
 	type TerminalColors,
 	type TextAttributes,
 } from "pi-tui";
+import type { TerminalTheme, ThemeAppearance } from "./theme-appearance.ts";
 import chalk from "chalk";
-import { getCustomThemesDir, getThemesDir } from "../../config.ts";
+import { getCustomThemesDir, getThemesDir } from "../../utils/config.ts";
 import { readGlobalTheme, setGlobalTheme } from "./theme-global.ts";
 /** Structural theme provenance; compatible with core ThemeSourceInfo without importing core. */
 export interface ThemeSourceInfo {
@@ -134,7 +135,6 @@ function withThemeTokenFallbacks<Value>(values: ThemeColorValues<Value>): Resolv
 // ============================================================================
 
 /** The background a theme is designed for. */
-export type ThemeAppearance = TerminalTheme;
 
 // The terminal's reported colors. Replaced (never mutated) on update, so themes can cache resolved colors
 // by identity.
@@ -581,7 +581,7 @@ export function getThemeByName(name: string): Theme | undefined {
 	}
 }
 
-export type TerminalTheme = "dark" | "light";
+export type { TerminalTheme, ThemeAppearance } from "./theme-appearance.ts";
 
 export function parseAutoThemeSetting(
 	themeSetting: string | undefined,
@@ -657,7 +657,7 @@ export function getTerminalTheme(): TerminalTheme {
 // This ensures all module instances (node, jiti) see the same theme
 export const theme: Theme = new Proxy({} as Theme, {
 	get(_target, prop) {
-		const t = readGlobalTheme();
+		const t = readGlobalTheme<Theme>();
 		if (!t) throw new Error("Theme not initialized. Call initTheme() first.");
 		return (t as unknown as Record<string | symbol, unknown>)[prop];
 	},
@@ -923,7 +923,8 @@ function getCliHighlightTheme(t: Theme): CliHighlightTheme {
 	return cachedCliHighlightTheme;
 }
 
-export { getLanguageFromPath, highlightCode } from "./theme-highlight.ts";
+// `getLanguageFromPath` / `highlightCode` are not re-exported here; import them from
+// `theme-highlight.ts` directly.
 
 export function getMarkdownTheme(): MarkdownTheme {
 	return {

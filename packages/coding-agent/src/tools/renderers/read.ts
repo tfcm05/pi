@@ -9,14 +9,14 @@
 import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from "node:path";
 import type { ImageContent, TextContent } from "pi-ai";
 import { Text } from "pi-tui";
-import { getPackageDir } from "../../config.ts";
+import { getPackageDir } from "../../utils/config.ts";
 import { keyHint, keyText } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { getLanguageFromPath, highlightCode } from "../../ui-kit/theme/theme-highlight.ts";
 import { formatPathRelativeToCwdOrAbsolute } from "../../utils/paths.ts";
-import type { ToolDefinition, ToolRenderResultOptions } from "../../core/extensions/types.ts";
+import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
 import { resolveToCwd } from "../path-utils.ts";
-import type { ReadToolDetails } from "../read.ts";
+import type { ReadToolDetails } from "../tool-details.ts";
 import { formatReadLineRange, getTextOutput, renderToolPath, replaceTabs, str } from "../render-utils.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "../truncate.ts";
 

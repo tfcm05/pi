@@ -1,11 +1,8 @@
 /**
- * Cold-path-safe global Theme instance keys and accessors.
- *
- * Shared by theme.ts and theme-access.ts so Symbol.for keys stay single-source.
- * Must not value-import theme implementation / chalk / highlight.
+ * Global Theme instance keys and accessors. Single source for the `Symbol.for` keys.
+ * Must not import `theme.ts` in any form, including its type.
  */
 
-import type { Theme } from "./theme.ts";
 
 // Use globalThis to share theme across module loaders (node + jiti in dev mode).
 // Keep every historical Symbol.for key in sync: native ESM from published
@@ -18,8 +15,8 @@ export const THEME_KEYS = [
 	Symbol.for("@mariozechner/pi-coding-agent:theme"),
 ] as const;
 
-export function readGlobalTheme(): Theme | undefined {
-	const g = globalThis as Record<symbol, Theme | undefined>;
+export function readGlobalTheme<T>(): T | undefined {
+	const g = globalThis as Record<symbol, T | undefined>;
 	for (const key of THEME_KEYS) {
 		const t = g[key];
 		if (t) return t;
@@ -27,8 +24,8 @@ export function readGlobalTheme(): Theme | undefined {
 	return undefined;
 }
 
-export function setGlobalTheme(t: Theme): void {
-	const g = globalThis as Record<symbol, Theme>;
+export function setGlobalTheme(t: unknown): void {
+	const g = globalThis as Record<symbol, unknown>;
 	for (const key of THEME_KEYS) {
 		g[key] = t;
 	}

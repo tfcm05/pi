@@ -12,7 +12,7 @@
  */
 
 import * as crypto from "node:crypto";
-import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import type { AgentSessionRuntime } from "../../session/agent-session-runtime.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -24,7 +24,7 @@ import {
 	takeOverStdout,
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
-} from "../../core/output-guard.ts";
+} from "../../utils/output-guard.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";

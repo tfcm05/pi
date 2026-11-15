@@ -1,11 +1,177 @@
 /**
- * Long-tail surface: symbols the package root used to export but the keep
- * whitelist drops. src/index.ts re-exports this, so the root stays a superset.
+ * Long tail: every package export outside the root contract.
  *
- * Do NOT import this file directly. It is one half of the root surface.
- * Extension-facing names belong in src/api/keep.json (which src/api/public-surface.ts
- * satisfies); everything else that code outside the package might name lands here.
+ * Extensions resolve `pi-coding-agent` to src/api/extension-entry.ts
+ * (root ∪ this file), so dropping a name from the root never strands one.
+ * `pi-coding-agent/compat` resolves here, for callers that want only the tail.
  */
+
+export {
+	parseArgs,
+} from "../cli/args.ts";
+
+export {
+	calculateContextTokens,
+	compact,
+	DEFAULT_COMPACTION_SETTINGS,
+} from "../session/compaction/index.ts";
+
+export {
+	createEventBus,
+} from "../utils/event-bus.ts";
+
+export type {
+	AgentEndEvent,
+	AgentStartEvent,
+	AgentToolResult,
+	BeforeAgentStartEvent,
+	BeforeAgentStartEventResult,
+	BeforeProviderHeadersEvent,
+	BuildSystemPromptOptions,
+	Extension,
+	ExtensionCommandContext,
+	ExtensionContext,
+	ExtensionFactory,
+	ExtensionHandler,
+	ExtensionToolContext,
+	ExtensionUIContext,
+	MessageEndEvent,
+	MessageEndEventResult,
+	NormalizedBuildSystemPromptOptions,
+	ProjectTrustHandler,
+	ProviderConfig,
+	ProviderModelConfig,
+	RegisteredCommand,
+	SessionBeforeCompactEvent,
+	SessionBeforeTreeEvent,
+	SessionCompactEvent,
+	SessionInfoChangedEvent,
+	SessionShutdownEvent,
+	SessionStartEvent,
+	SessionTreeEvent,
+	SourceInfo,
+	ToolCallEvent,
+	ToolCallEventResult,
+	ToolDefinition,
+	ToolInfo,
+	ToolResultEvent,
+	TurnEndEvent,
+	TurnStartEvent,
+} from "../core/extensions/index.ts";
+
+export {
+	defineTool,
+	discoverAndLoadExtensions,
+	isBashToolResult,
+	isToolCallEventType,
+} from "../core/extensions/index.ts";
+
+export {
+	convertToLlm,
+} from "../shared/messages.ts";
+
+export {
+	resolveCliModel,
+} from "../models/model-resolver.ts";
+
+export {
+	ModelRuntime,
+} from "../models/model-runtime.ts";
+
+export type {
+	ResourceLoader,
+} from "../resources/resource-loader.ts";
+
+export {
+	DefaultResourceLoader,
+} from "../resources/resource-loader.ts";
+
+export {
+	createReadTool,
+} from "../session/sdk.ts";
+
+export {
+	AgentSessionRuntime,
+	type AgentSessionServices,
+	type CreateAgentSessionRuntimeFactory,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
+} from "../session/agent-session-runtime.ts";
+
+export {
+	type ProjectedSessionEntry,
+	type SessionEntry,
+	SessionManager,
+	type SessionMessageEntry,
+} from "../persistence/session-manager.ts";
+
+export {
+	SettingsManager,
+} from "../settings/settings-manager.ts";
+
+export type {
+	Skill,
+} from "../resources/skills.ts";
+
+export {
+	type BashOperations,
+	createBashToolDefinition,
+	createEditToolDefinition,
+	createFindToolDefinition,
+	createGrepToolDefinition,
+	createLsToolDefinition,
+	createReadToolDefinition,
+	createWriteToolDefinition,
+	type EditOperations,
+	type ReadOperations,
+	type WriteOperations,
+} from "../tools/index.ts";
+
+export {
+	ProjectTrustStore,
+} from "../settings/trust-manager.ts";
+
+export {
+	createCodemodeExtension,
+} from "../extensions/codemode/index.ts";
+
+export {
+	createMcpExtension,
+} from "../extensions/mcp/index.ts";
+
+export {
+	createToolSearchExtension,
+} from "../extensions/tool-search/index.ts";
+
+export {
+	AssistantMessageComponent,
+	keyHint,
+	keyText,
+	rawKeyHint,
+	renderDiff,
+} from "../modes/interactive/components/index.ts";
+
+export {
+	getMarkdownTheme,
+	getSelectListTheme,
+	getSettingsListTheme,
+	initTheme,
+	Theme,
+	type ThemeAppearance,
+	type ThemeBg,
+	type ThemeColor,
+	type ThemeStyle,
+	type ThemeToken,
+} from "../ui-kit/theme/theme.ts";
+
+export {
+	getLanguageFromPath,
+	highlightCode,
+} from "../ui-kit/theme/theme-highlight.ts";
+
+export {
+	parseFrontmatter,
+} from "../utils/frontmatter.ts";
 
 export type {
 	Args,
@@ -19,16 +185,16 @@ export {
 	type PromptOptions,
 	parseSkillBlock,
 	type SessionStats,
-} from "../core/agent-session.ts";
+} from "../session/agent-session.ts";
 
 export {
 	readStoredCredential,
-} from "../core/auth-storage.ts";
+} from "../models/auth-storage.ts";
 
 export type {
 	CacheWarmingDecision,
 	CacheWarmingStatus,
-} from "../core/cache-warmer.ts";
+} from "../models/observability/cache-warmer.ts";
 
 export {
 	type BranchPreparation,
@@ -49,12 +215,12 @@ export {
 	prepareBranchEntries,
 	serializeConversation,
 	shouldCompact,
-} from "../core/compaction/index.ts";
+} from "../session/compaction/index.ts";
 
 export type {
 	EventBus,
 	EventBusController,
-} from "../core/event-bus.ts";
+} from "../utils/event-bus.ts";
 
 export type {
 	AfterProviderResponseEvent,
@@ -181,11 +347,11 @@ export {
 
 export type {
 	ReadonlyFooterDataProvider,
-} from "../core/footer-data-provider.ts";
+} from "../shared/footer-data-provider.ts";
 
 export type {
 	RegisteredMcpServer,
-} from "../core/mcp-servers.ts";
+} from "../shared/mcp-servers.ts";
 
 export {
 	type ModelScopeDiagnostic,
@@ -193,14 +359,14 @@ export {
 	type ResolveModelScopeResult,
 	resolveModelScopeWithDiagnostics,
 	type ScopedModel,
-} from "../core/model-resolver.ts";
+} from "../models/model-resolver.ts";
 
 export {
 	type CreateModelRuntimeOptions,
 	CredentialSynchronizationError,
 	type CredentialSynchronizationOperation,
 	type ModelRuntimeAuthOverrides,
-} from "../core/model-runtime.ts";
+} from "../models/model-runtime.ts";
 
 export type {
 	PackageManager,
@@ -225,9 +391,6 @@ export {
 } from "../resources/resource-loader.ts";
 
 export {
-	type AgentSessionRuntimeDiagnostic,
-	type CreateAgentSessionRuntimeResult,
-	type CreateAgentSessionServicesOptions,
 	createBashTool,
 	createEditTool,
 	createFindTool,
@@ -236,7 +399,13 @@ export {
 	createReadOnlyTools,
 	createWriteTool,
 	type PromptTemplate,
-} from "../core/sdk.ts";
+} from "../session/sdk.ts";
+
+export type {
+	AgentSessionRuntimeDiagnostic,
+	CreateAgentSessionRuntimeResult,
+	CreateAgentSessionServicesOptions,
+} from "../session/agent-session-runtime.ts";
 
 export {
 	type BranchSummaryEntry,
@@ -287,11 +456,11 @@ export {
 	loadSkills,
 	loadSkillsFromDir,
 	type SkillFrontmatter,
-} from "../core/skills.ts";
+} from "../resources/skills.ts";
 
 export {
 	createSyntheticSourceInfo,
-} from "../core/source-info.ts";
+} from "../shared/source-info.ts";
 
 export {
 	type EditDiffResult,
@@ -347,7 +516,7 @@ export {
 	type ProjectTrustDecision,
 	type ProjectTrustStoreEntry,
 	type ProjectTrustUpdate,
-} from "../core/trust-manager.ts";
+} from "../settings/trust-manager.ts";
 
 export {
 	type ModelRoute,
@@ -356,7 +525,7 @@ export {
 	VIRTUAL_MODEL_STATE_ENTRY,
 	type VirtualModelDefinition,
 	type VirtualModelStateData,
-} from "../core/virtual-models.ts";
+} from "../models/virtual-models.ts";
 
 export type {
 	CodemodeExtensionOptions,

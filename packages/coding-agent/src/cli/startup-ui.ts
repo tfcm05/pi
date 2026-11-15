@@ -6,8 +6,8 @@ import {
 	TuiMainScreen,
 } from "pi-tui";
 import { existsSync } from "fs";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../config.ts";
-import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../utils/config.ts";
+import { areExperimentalFeaturesEnabled } from "../modes/interactive/experimental.ts";
 import { KeybindingsManager } from "../settings/keybindings.ts";
 import { DefaultPackageManager, type ResolvedResource } from "../packages/package-manager.ts";
 import { SettingsManager } from "../settings/settings-manager.ts";

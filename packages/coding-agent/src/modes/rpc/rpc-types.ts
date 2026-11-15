@@ -7,11 +7,11 @@
 
 import type { AgentMessage, ThinkingLevel } from "pi-agent-core";
 import type { ImageContent, Model } from "pi-ai";
-import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
-import type { BashResult } from "../../core/bash-executor.ts";
-import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../session/agent-session.ts";
+import type { BashResult } from "../../tools/bash-executor.ts";
+import type { CompactionResult } from "../../session/compaction/index.ts";
 import type { SessionEntry, SessionTreeNode } from "../../persistence/session-manager.ts";
-import type { SourceInfo } from "../../core/source-info.ts";
+import type { SourceInfo } from "../../shared/source-info.ts";
 
 // ============================================================================
 // RPC Commands (stdin)

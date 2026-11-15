@@ -1,10 +1,10 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { type Component, markAlwaysDirty, markComponentDirty, truncateToWidth, visibleWidth } from "pi-tui";
-import type { AgentSession } from "../../../core/agent-session.ts";
-import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
+import type { AgentSession } from "../../../session/agent-session.ts";
+import { areExperimentalFeaturesEnabled } from "../experimental.ts";
 import type { ContextUsage } from "../../../core/extensions/types.ts";
-import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
-import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../../../core/usage-totals.ts";
+import type { ReadonlyFooterDataProvider } from "../../../shared/footer-data-provider.ts";
+import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../../../session/usage-totals.ts";
 import { theme } from "../theme/theme.ts";
 
 /**

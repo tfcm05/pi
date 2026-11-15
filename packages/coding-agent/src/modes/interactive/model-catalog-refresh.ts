@@ -1,5 +1,5 @@
 import type { ModelsRefreshResult } from "pi-ai";
-import type { ModelRuntime } from "../../core/model-runtime.ts";
+import type { ModelRuntime } from "../../models/model-runtime.ts";
 import { raceWithAbortSignal } from "../../utils/abort.ts";
 
 type ModelCatalogRuntime = Pick<ModelRuntime, "refresh">;

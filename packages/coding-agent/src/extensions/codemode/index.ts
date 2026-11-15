@@ -7,7 +7,7 @@
  */
 
 import type { ExtensionAPI, ExtensionFactory } from "../../core/extensions/types.ts";
-import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
+import { SETTINGS_DEFAULTS } from "../../shared/settings-defaults.ts";
 import type { CodemodeMode } from "../../settings/settings-manager.ts";
 import { createCodemodeToolDefinition } from "./tool.ts";
 

@@ -27,12 +27,13 @@ import { renderToolOutputType, renderToolSample, toCodemodeIdentifier } from "pi
 import { CODEMODE_SOURCE_GRAMMAR } from "pi-codemode/source";
 import { type Static, Type } from "typebox";
 import type { ToolDefinition, ToolLoadout, ToolLoadoutChanges, ToolNamespace } from "../../core/extensions/types.ts";
-import type { ModelRegistry } from "../../core/model-registry.ts";
-import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
+import type { ModelRegistry } from "../../models/model-registry.ts";
+import { SETTINGS_DEFAULTS } from "../../shared/settings-defaults.ts";
 import type { CodemodeMode } from "../../settings/settings-manager.ts";
 import { wrapToolDefinition } from "../../tools/tool-definition-wrapper.ts";
 import { loadCodemodeExecutor } from "./execute.lazy.ts";
 import { codemodeRenderers } from "./renderer.ts";
+import type { CodemodeNestedCall, CodemodeNestedCallStatus, CodemodeToolDetails } from "./details.ts";
 
 export const CODEMODE_TOOL_NAME = "codemode";
 
@@ -81,27 +82,7 @@ export const codemodeSchema = Type.Object({
 
 export type CodemodeToolInput = Static<typeof codemodeSchema>;
 
-export type CodemodeNestedCallStatus = "running" | "ok" | "error" | "cancelled";
-
-export interface CodemodeNestedCall {
-	/** Tool call id of the nested call, `<codemode call id>/<n>`. */
-	id: string;
-	name: string;
-	/** Compact JSON of the arguments, truncated for display. */
-	args: string;
-	status: CodemodeNestedCallStatus;
-	durationMs?: number;
-	/** Error text, truncated for display. */
-	error?: string;
-	/** Cost in USD of a `models.*` call that reported usage. */
-	cost?: number;
-}
-
-export interface CodemodeToolDetails {
-	calls: CodemodeNestedCall[];
-	/** Temp file with the full text output, when the output was truncated. */
-	fullOutputPath?: string;
-}
+export type { CodemodeNestedCall, CodemodeNestedCallStatus, CodemodeToolDetails };
 
 export const codemodeToolSystemPromptContribution = {
 	snippet: "Run JavaScript that calls other tools",

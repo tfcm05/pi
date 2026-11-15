@@ -29,8 +29,8 @@ import {
 	StreamableHttpTransport,
 } from "pi-mcp";
 import { McpOAuthAuthorizationRequiredError, type OAuthChallenge } from "pi-mcp/oauth";
-import { VERSION } from "../../config.ts";
-import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
+import { VERSION } from "../../utils/config.ts";
+import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../models/resolve-config-value.ts";
 import type { McpServerEntry } from "./config.ts";
 import type { McpServerLog } from "./log.ts";
 import {

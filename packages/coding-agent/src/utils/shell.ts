@@ -1,7 +1,7 @@
 import { accessSync, constants } from "node:fs";
 import { delimiter } from "node:path";
 import { spawnSync } from "child_process";
-import { getBinDir } from "../config.ts";
+import { getBinDir } from "../utils/config.ts";
 
 export interface ShellConfig {
 	shell: string;

@@ -5,8 +5,8 @@
 import type { Api, Model } from "pi-ai";
 import { fuzzyFilter } from "pi-tui";
 import chalk from "chalk";
-import { formatNoModelsAvailableMessage } from "../core/auth-guidance.ts";
-import type { ModelRuntime } from "../core/model-runtime.ts";
+import { formatNoModelsAvailableMessage } from "../models/auth-guidance.ts";
+import type { ModelRuntime } from "../models/model-runtime.ts";
 
 /**
  * Format a number as human-readable (e.g., 200000 -> "200K", 1000000 -> "1M")

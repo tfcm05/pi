@@ -4,9 +4,10 @@
 
 import type { ThinkingLevel } from "pi-agent-core";
 import chalk from "chalk";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../utils/config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
 import { getToolListError, type TuiMode } from "../settings/settings-manager.ts";
+import { isValidThinkingLevel, VALID_THINKING_LEVELS } from "../models/thinking-level.ts";
 
 export type Mode = "text" | "json" | "rpc";
 
@@ -57,11 +58,8 @@ export interface Args {
 	diagnostics: Array<{ type: "warning" | "error"; message: string }>;
 }
 
-const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-
-export function isValidThinkingLevel(level: string): level is ThinkingLevel {
-	return VALID_THINKING_LEVELS.includes(level as ThinkingLevel);
-}
+// The thinking-level vocabulary lives in the model layer; re-exported for existing call sites.
+export { isValidThinkingLevel, VALID_THINKING_LEVELS };
 
 export function normalizeSessionName(value: string): string | undefined {
 	const name = value.trim();

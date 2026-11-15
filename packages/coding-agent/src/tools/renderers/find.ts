@@ -9,8 +9,8 @@
 import { Text } from "pi-tui";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
-import type { ToolDefinition, ToolRenderResultOptions } from "../../core/extensions/types.ts";
-import type { FindToolDetails } from "../find.ts";
+import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
+import type { FindToolDetails } from "../tool-details.ts";
 import { getTextOutput, invalidArgText, shortenPath, str } from "../render-utils.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 

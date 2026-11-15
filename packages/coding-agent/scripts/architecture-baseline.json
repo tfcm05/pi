@@ -1,0 +1,9 @@
+{
+  "note": "Accepted architecture debt: inherited layer violations (runtime and type-only) plus type-only module cycles. This list may only shrink. Regenerate with --update-baseline; growing it is a deliberate, reviewable decision. Every entry needs a reason in `reasons`; the check fails on an unexplained one.",
+  "violations": [
+    "layer violation [runtime]: core <- api — core/extensions/loader.ts -> api/extension-entry.ts"
+  ],
+  "reasons": {
+    "layer violation [runtime]: core <- api — core/extensions/loader.ts -> api/extension-entry.ts": "The extension loader must construct the extension-facing API surface for each loaded extension, so it reaches api/ by design. api/ is a thin façade: api/extension-entry.ts in turn imports only shared/, resource types, and the extension contract — it does not pull the CLI or interactive mode, so loading an extension still cannot drag the UI chain into a cold path (check-cold-path-imports.mjs pins that separately on the module graph). Removing this edge needs a host namespace injected into the loader; there is no test coverage for extension registration, so that refactor would trade a visible, pinned dependency for a silent one. Revisit together with tests for the extension host."
+  }
+}

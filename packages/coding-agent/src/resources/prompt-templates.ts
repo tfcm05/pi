@@ -1,10 +1,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve, sep } from "path";
-import { CONFIG_DIR_NAME } from "../config.ts";
+import { CONFIG_DIR_NAME } from "../utils/config.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { resolvePath } from "../utils/paths.ts";
-import type { ResourceDiagnostic } from "../core/diagnostics.ts";
-import { createSyntheticSourceInfo, type SourceInfo } from "../core/source-info.ts";
+import type { ResourceDiagnostic } from "./diagnostics.ts";
+import { createSyntheticSourceInfo, type SourceInfo } from "../shared/source-info.ts";
 
 /**
  * Represents a prompt template loaded from a markdown file

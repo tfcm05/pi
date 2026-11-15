@@ -1,3 +1,4 @@
+import type { AgentSessionRuntimeDiagnostic } from "../../shared/diagnostics.ts";
 import {
 	crypto,
 	fs,
@@ -164,7 +165,6 @@ import type {
 	AgentSession,
 	AgentSessionEvent,
 	AgentSessionRuntime,
-	AgentSessionRuntimeDiagnostic,
 	CacheMiss,
 	AutocompleteProviderFactory,
 	EditorFactory,

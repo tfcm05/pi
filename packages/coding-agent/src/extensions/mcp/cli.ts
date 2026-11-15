@@ -9,9 +9,9 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import chalk from "chalk";
-import { APP_NAME, CONFIG_DIR_NAME } from "../../config.ts";
-import { validateMcpServerConfig } from "../../core/mcp-servers.ts";
-import { ProjectTrustStore } from "../../core/trust-manager.ts";
+import { APP_NAME, CONFIG_DIR_NAME } from "../../utils/config.ts";
+import { validateMcpServerConfig } from "../../shared/mcp-servers.ts";
+import { ProjectTrustStore } from "../../settings/trust-manager.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import {
 	addMcpServerConfig,

@@ -14,7 +14,7 @@ import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import { VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { highlightCode } from "../../ui-kit/theme/theme-highlight.ts";
-import type { CodemodeNestedCall, CodemodeToolDetails } from "./tool.ts";
+import type { CodemodeNestedCall, CodemodeToolDetails } from "./details.ts";
 
 const CODE_PREVIEW_LINES = 10;
 const CALL_PREVIEW_COUNT = 8;

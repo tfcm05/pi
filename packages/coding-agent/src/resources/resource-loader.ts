@@ -2,16 +2,16 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "pi-tui";
 import chalk from "chalk";
-import { CONFIG_DIR_NAME } from "../config.ts";
+import { CONFIG_DIR_NAME } from "../utils/config.ts";
 import type { Theme } from "../ui-kit/theme/theme.ts";
 import { themeRuntime } from "../ui-kit/theme/theme-runtime.ts";
-import type { ResourceDiagnostic } from "../core/diagnostics.ts";
+import type { ResourceDiagnostic } from "./diagnostics.ts";
 
-export type { ResourceCollision, ResourceDiagnostic } from "../core/diagnostics.ts";
+export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 
 import { canonicalizePath, isLocalPath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { createEventBus, type EventBus } from "../core/event-bus.ts";
+import { createEventBus, type EventBus } from "../utils/event-bus.ts";
 import {
 	clearExtensionCache,
 	createExtensionRuntime,
@@ -25,21 +25,21 @@ import type {
 	InlineExtension,
 	LoadExtensionsResult,
 } from "../core/extensions/types.ts";
-import { findGitPaths } from "../core/footer-data-provider.ts";
+import { findGitPaths } from "../shared/footer-data-provider.ts";
 import { DefaultPackageManager, type PathMetadata, type ResolvedResource } from "../packages/package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
-import { SettingsManager } from "../settings/settings-manager.ts";
-import type { Skill } from "../core/skills.ts";
-import { loadSkills } from "../core/skills.ts";
+import type { SettingsPort } from "../shared/settings-port.ts";
+import type { Skill } from "./skills.ts";
+import { loadSkills } from "./skills.ts";
 import {
 	BUILTIN_PATH_PREFIX,
 	createSourceInfo,
 	getSyntheticPathSource,
 	isSyntheticPath,
 	type SourceInfo,
-} from "../core/source-info.ts";
-import { resetTimings } from "../core/timings.ts";
+} from "../shared/source-info.ts";
+import { resetTimings } from "../utils/timings.ts";
 
 export interface ResourceExtensionPaths {
 	skillPaths?: Array<{ path: string; metadata: PathMetadata }>;
@@ -277,7 +277,7 @@ export function loadProjectContextFiles(options: {
 export interface DefaultResourceLoaderOptions {
 	cwd: string;
 	agentDir: string;
-	settingsManager?: SettingsManager;
+	settingsManager: SettingsPort;
 	eventBus?: EventBus;
 	additionalExtensionPaths?: string[];
 	additionalSkillPaths?: string[];
@@ -316,7 +316,7 @@ export interface DefaultResourceLoaderOptions {
 export class DefaultResourceLoader implements ResourceLoader {
 	private cwd: string;
 	private agentDir: string;
-	private settingsManager: SettingsManager;
+	private settingsManager: SettingsPort;
 	private eventBus: EventBus;
 	private packageManager: DefaultPackageManager;
 	private additionalExtensionPaths: string[];
@@ -376,7 +376,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	constructor(options: DefaultResourceLoaderOptions) {
 		this.cwd = resolvePath(options.cwd);
 		this.agentDir = resolvePath(options.agentDir);
-		this.settingsManager = options.settingsManager ?? SettingsManager.create(this.cwd, this.agentDir);
+		this.settingsManager = options.settingsManager;
 		this.eventBus = options.eventBus ?? createEventBus();
 		const factories = options.extensionFactories ?? [];
 		this.extensionFactories = factories.filter((input) => !isBuiltinExtension(input));
@@ -525,7 +525,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.settingsManager.setProjectTrusted(projectTrusted);
 		}
 
-		// reload() preserves SettingsManager.projectTrusted and reloads settings for that trust state.
+		// reload() preserves the store's projectTrusted flag and reloads settings for that trust state.
 		await this.settingsManager.reload();
 		const resolvedPaths = await this.packageManager.resolve();
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {

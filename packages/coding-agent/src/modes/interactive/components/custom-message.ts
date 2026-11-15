@@ -2,7 +2,7 @@ import type { TextContent } from "pi-ai";
 import type { Component } from "pi-tui";
 import { Box, Container, Markdown, type MarkdownTheme, Spacer, Text } from "pi-tui";
 import type { MessageRenderer } from "../../../core/extensions/types.ts";
-import type { CustomMessage } from "../../../core/messages.ts";
+import type { CustomMessage } from "../../../shared/messages.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 
 /**

@@ -13,19 +13,19 @@ import {
 import type { KeyId } from "pi-tui";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { theme } from "../../ui-kit/theme/theme-access.ts";
-import type { CacheWarmingAction } from "../cache-warmer.ts";
-import type { ResourceDiagnostic } from "../diagnostics.ts";
+import type { CacheWarmingAction } from "../../models/observability/cache-warmer.ts";
+import type { ResourceDiagnostic } from "../../resources/diagnostics.ts";
 import type { KeybindingsConfig } from "../../settings/keybindings.ts";
-import type { ModelRegistry } from "../model-registry.ts";
-import type { ScopedModel } from "../model-resolver.ts";
+import type { ModelRegistry } from "../../models/model-registry.ts";
+import type { ScopedModel } from "../../models/model-resolver.ts";
 import type { SessionManager } from "../../persistence/session-manager.ts";
 import {
 	type BuildSystemPromptOptions,
 	buildSystemPrompt,
 	type NormalizedBuildSystemPromptOptions,
 	normalizeBuildSystemPromptOptions,
-} from "../system-prompt.ts";
-import type { VirtualModelDefinition } from "../virtual-models.ts";
+} from "../../resources/system-prompt.ts";
+import type { VirtualModelDefinition } from "../../models/virtual-models.ts";
 import type {
 	AgentBeforeSettleEvent,
 	BeforeAgentStartCustomEvent,

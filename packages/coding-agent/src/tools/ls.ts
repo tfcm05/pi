@@ -2,11 +2,13 @@ import { readdir as fsReaddir, stat as fsStat } from "node:fs/promises";
 import type { AgentTool } from "pi-agent-core";
 import nodePath from "path";
 import { type Static, Type } from "typebox";
-import type { ExtensionContext, ToolDefinition } from "../core/extensions/types.ts";
+import type { ToolDefinition, ToolExecutionContext } from "./tool-protocol.ts";
 import { pathExists, resolveToCwd } from "./path-utils.ts";
 import { lsRenderers } from "./renderers/ls.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+import type { LsToolDetails } from "./tool-details.ts";
+export type { LsToolDetails };
 
 const lsSchema = Type.Object({
 	path: Type.Optional(Type.String({ description: "Directory to list (default: current directory)" })),
@@ -21,11 +23,6 @@ export const lsToolSystemPromptContribution = {
 export type LsToolInput = Static<typeof lsSchema>;
 
 const DEFAULT_LIMIT = 500;
-
-export interface LsToolDetails {
-	truncation?: TruncationResult;
-	entryLimitReached?: number;
-}
 
 /**
  * Pluggable operations for the ls tool.
@@ -67,7 +64,7 @@ export function createLsToolDefinition(
 			{ path, limit }: { path?: string; limit?: number },
 			signal?: AbortSignal,
 			_onUpdate?,
-			ctx?: ExtensionContext,
+			ctx?: ToolExecutionContext,
 		) {
 			return new Promise((resolve, reject) => {
 				if (signal?.aborted) {

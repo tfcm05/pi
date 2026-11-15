@@ -3,7 +3,7 @@ import { constants } from "fs";
 import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "fs/promises";
 import { type Static, Type } from "typebox";
 import { splitBom } from "../utils/text.ts";
-import type { ExtensionContext, ToolDefinition } from "../core/extensions/types.ts";
+import type { ToolDefinition, ToolExecutionContext } from "./tool-protocol.ts";
 import {
 	applyEditsToNormalizedContent,
 	detectLineEnding,
@@ -17,6 +17,8 @@ import { withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+import type { EditToolDetails } from "./tool-details.ts";
+export type { EditToolDetails };
 
 const replaceEditSchema = Type.Object(
 	{
@@ -65,15 +67,6 @@ function isSingleEditInput(value: unknown): value is SingleEditInput {
 
 	const edit = value as Record<string, unknown>;
 	return typeof edit.oldText === "string" && typeof edit.newText === "string";
-}
-
-export interface EditToolDetails {
-	/** Display-oriented diff of the changes made */
-	diff: string;
-	/** Standard unified patch of the changes made */
-	patch: string;
-	/** Line number of the first change in the new file (for editor navigation) */
-	firstChangedLine?: number;
 }
 
 /**
@@ -156,7 +149,7 @@ export function createEditToolDefinition(
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		renderShell: "self",
 		prepareArguments: prepareEditArguments,
-		async execute(_toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, ctx?: ExtensionContext) {
+		async execute(_toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, ctx?: ToolExecutionContext) {
 			const { path, edits } = validateEditInput(input);
 			const absolutePath = resolveToCwd(path, ctx?.cwd || cwd);
 

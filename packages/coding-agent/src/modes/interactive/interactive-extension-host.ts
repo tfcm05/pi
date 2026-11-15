@@ -164,7 +164,6 @@ import type {
 	AgentSession,
 	AgentSessionEvent,
 	AgentSessionRuntime,
-	AgentSessionRuntimeDiagnostic,
 	CacheMiss,
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -227,12 +226,12 @@ import {
 	isUsageSessionEntry,
 	quoteIfNeeded,
 } from "./interactive-shared.ts";
-import type { InteractiveMode } from "./interactive-mode.ts";
+import type { InteractiveHost } from "./interactive-host.ts";
 
 // Extension System
 // =========================================================================
 
-export function formatDisplayPath(this: InteractiveMode, p: string): string {
+export function formatDisplayPath(this: InteractiveHost, p: string): string {
 	const home = os.homedir();
 	let result = p;
 
@@ -244,13 +243,13 @@ export function formatDisplayPath(this: InteractiveMode, p: string): string {
 	return result;
 }
 
-export function formatExtensionDisplayPath(this: InteractiveMode, path: string): string {
+export function formatExtensionDisplayPath(this: InteractiveHost, path: string): string {
 	let result = this.formatDisplayPath(path);
 	result = result.replace(/\/index\.ts$/, "").replace(/\/index\.js$/, "");
 	return result;
 }
 
-export function formatContextPath(this: InteractiveMode, p: string): string {
+export function formatContextPath(this: InteractiveHost, p: string): string {
 	const cwd = path.resolve(this.sessionManager.getCwd());
 	const absolutePath = path.isAbsolute(p) ? path.resolve(p) : path.resolve(cwd, p);
 	const relativePath = getCwdRelativePath(absolutePath, cwd);
@@ -261,24 +260,24 @@ export function formatContextPath(this: InteractiveMode, p: string): string {
 	return this.formatDisplayPath(absolutePath);
 }
 
-export function getStartupExpansionState(this: InteractiveMode): boolean {
+export function getStartupExpansionState(this: InteractiveHost): boolean {
 	return this.options.verbose || this.toolOutputExpanded;
 }
 
 /** Startup header (logo, version, key hints). Hidden only by quietStartup: true. */
-export function shouldShowStartupHeader(this: InteractiveMode): boolean {
+export function shouldShowStartupHeader(this: InteractiveHost): boolean {
 	return this.options.verbose === true || this.settingsManager.getQuietStartup() !== true;
 }
 
 /** Startup details (model scope, loaded resources). Hidden by quietStartup: true or "header". */
-export function shouldShowStartupDetails(this: InteractiveMode): boolean {
+export function shouldShowStartupDetails(this: InteractiveHost): boolean {
 	return this.options.verbose === true || this.settingsManager.getQuietStartup() === false;
 }
 
 /**
  * Get a short path relative to the package root for display.
  */
-export function getShortPath(this: InteractiveMode, fullPath: string, sourceInfo?: SourceInfo): string {
+export function getShortPath(this: InteractiveHost, fullPath: string, sourceInfo?: SourceInfo): string {
 	const normalizedFullPath = fullPath.replace(/\\/g, "/");
 	const baseDir = sourceInfo?.baseDir;
 	if (baseDir && this.isPackageSource(sourceInfo)) {
@@ -315,7 +314,7 @@ export function getShortPath(this: InteractiveMode, fullPath: string, sourceInfo
 	return this.formatDisplayPath(fullPath);
 }
 
-export function getCompactPathLabel(this: InteractiveMode, resourcePath: string, sourceInfo?: SourceInfo): string {
+export function getCompactPathLabel(this: InteractiveHost, resourcePath: string, sourceInfo?: SourceInfo): string {
 	const shortPath = this.getShortPath(resourcePath, sourceInfo);
 	const normalizedPath = shortPath.replace(/\\/g, "/");
 	const segments = normalizedPath.split("/").filter((segment) => segment.length > 0 && segment !== "~");
@@ -325,7 +324,7 @@ export function getCompactPathLabel(this: InteractiveMode, resourcePath: string,
 	return shortPath;
 }
 
-export function getCompactPackageSourceLabel(this: InteractiveMode, sourceInfo?: SourceInfo): string {
+export function getCompactPackageSourceLabel(this: InteractiveHost, sourceInfo?: SourceInfo): string {
 	const source = sourceInfo?.source ?? "";
 	if (source.startsWith("npm:")) {
 		return source.slice("npm:".length) || source;
@@ -339,7 +338,7 @@ export function getCompactPackageSourceLabel(this: InteractiveMode, sourceInfo?:
 	return source;
 }
 
-export function getCompactExtensionLabel(this: InteractiveMode, resourcePath: string, sourceInfo?: SourceInfo): string {
+export function getCompactExtensionLabel(this: InteractiveHost, resourcePath: string, sourceInfo?: SourceInfo): string {
 	if (!this.isPackageSource(sourceInfo)) {
 		return this.getCompactPathLabel(resourcePath, sourceInfo);
 	}
@@ -360,14 +359,14 @@ export function getCompactExtensionLabel(this: InteractiveMode, resourcePath: st
 	return `${sourceLabel}:${packagePath}`;
 }
 
-export function getCompactDisplayPathSegments(this: InteractiveMode, resourcePath: string): string[] {
+export function getCompactDisplayPathSegments(this: InteractiveHost, resourcePath: string): string[] {
 	return this.formatDisplayPath(resourcePath)
 		.replace(/\\/g, "/")
 		.split("/")
 		.filter((segment) => segment.length > 0 && segment !== "~");
 }
 
-export function getCompactNonPackageExtensionLabel(this: InteractiveMode, 
+export function getCompactNonPackageExtensionLabel(this: InteractiveHost, 
 	resourcePath: string,
 	index: number,
 	allPaths: Array<{ path: string; segments: string[] }>,
@@ -394,7 +393,7 @@ export function getCompactNonPackageExtensionLabel(this: InteractiveMode,
 	return segments.join("/");
 }
 
-export function getCompactExtensionLabels(this: InteractiveMode, extensions: Array<{ path: string; sourceInfo?: SourceInfo }>): string[] {
+export function getCompactExtensionLabels(this: InteractiveHost, extensions: Array<{ path: string; sourceInfo?: SourceInfo }>): string[] {
 	const nonPackageExtensions = extensions
 		.map((extension) => {
 			const segments = this.getCompactDisplayPathSegments(extension.path);
@@ -424,7 +423,7 @@ export function getCompactExtensionLabels(this: InteractiveMode, extensions: Arr
 	});
 }
 
-export function getDisplaySourceInfo(this: InteractiveMode, sourceInfo?: SourceInfo): {
+export function getDisplaySourceInfo(this: InteractiveHost, sourceInfo?: SourceInfo): {
 	label: string;
 	scopeLabel?: string;
 	color: "accent" | "muted";
@@ -453,7 +452,7 @@ export function getDisplaySourceInfo(this: InteractiveMode, sourceInfo?: SourceI
 	return { label: source, scopeLabel, color: "accent" };
 }
 
-export function getScopeGroup(this: InteractiveMode, sourceInfo?: SourceInfo): "user" | "project" | "path" {
+export function getScopeGroup(this: InteractiveHost, sourceInfo?: SourceInfo): "user" | "project" | "path" {
 	const source = sourceInfo?.source ?? "local";
 	const scope = sourceInfo?.scope ?? "project";
 	if (source === "cli" || scope === "temporary") return "path";
@@ -462,12 +461,12 @@ export function getScopeGroup(this: InteractiveMode, sourceInfo?: SourceInfo): "
 	return "path";
 }
 
-export function isPackageSource(this: InteractiveMode, sourceInfo?: SourceInfo): boolean {
+export function isPackageSource(this: InteractiveHost, sourceInfo?: SourceInfo): boolean {
 	const source = sourceInfo?.source ?? "";
 	return source.startsWith("npm:") || source.startsWith("git:");
 }
 
-export function buildScopeGroups(this: InteractiveMode, items: Array<{ path: string; sourceInfo?: SourceInfo }>): Array<{
+export function buildScopeGroups(this: InteractiveHost, items: Array<{ path: string; sourceInfo?: SourceInfo }>): Array<{
 	scope: "user" | "project" | "path";
 	paths: Array<{ path: string; sourceInfo?: SourceInfo }>;
 	packages: Map<string, Array<{ path: string; sourceInfo?: SourceInfo }>>;
@@ -504,7 +503,7 @@ export function buildScopeGroups(this: InteractiveMode, items: Array<{ path: str
 	);
 }
 
-export function formatScopeGroups(this: InteractiveMode, 
+export function formatScopeGroups(this: InteractiveHost, 
 	groups: Array<{
 		scope: "user" | "project" | "path";
 		paths: Array<{ path: string; sourceInfo?: SourceInfo }>;
@@ -538,7 +537,7 @@ export function formatScopeGroups(this: InteractiveMode,
 	return lines.join("\n");
 }
 
-export function findSourceInfoForPath(this: InteractiveMode, p: string, sourceInfos: Map<string, SourceInfo>): SourceInfo | undefined {
+export function findSourceInfoForPath(this: InteractiveHost, p: string, sourceInfos: Map<string, SourceInfo>): SourceInfo | undefined {
 	const exact = sourceInfos.get(p);
 	if (exact) return exact;
 
@@ -552,7 +551,7 @@ export function findSourceInfoForPath(this: InteractiveMode, p: string, sourceIn
 	return undefined;
 }
 
-export function formatPathWithSource(this: InteractiveMode, p: string, sourceInfo?: SourceInfo): string {
+export function formatPathWithSource(this: InteractiveHost, p: string, sourceInfo?: SourceInfo): string {
 	if (sourceInfo) {
 		const shortPath = this.getShortPath(p, sourceInfo);
 		const { label, scopeLabel } = this.getDisplaySourceInfo(sourceInfo);
@@ -562,7 +561,7 @@ export function formatPathWithSource(this: InteractiveMode, p: string, sourceInf
 	return this.formatDisplayPath(p);
 }
 
-export function formatDiagnostics(this: InteractiveMode, diagnostics: readonly ResourceDiagnostic[], sourceInfos: Map<string, SourceInfo>): string {
+export function formatDiagnostics(this: InteractiveHost, diagnostics: readonly ResourceDiagnostic[], sourceInfos: Map<string, SourceInfo>): string {
 	const lines: string[] = [];
 
 	// Group collision diagnostics by name
@@ -615,7 +614,7 @@ export function formatDiagnostics(this: InteractiveMode, diagnostics: readonly R
 	return lines.join("\n");
 }
 
-export function showLoadedResources(this: InteractiveMode, options?: {
+export function showLoadedResources(this: InteractiveHost, options?: {
 	extensions?: Array<{ path: string; sourceInfo?: SourceInfo }>;
 	force?: boolean;
 	showDiagnosticsWhenQuiet?: boolean;
@@ -814,7 +813,7 @@ export function showLoadedResources(this: InteractiveMode, options?: {
 /**
  * Initialize the extension system with TUI-based UI context.
  */
-export async function bindCurrentSessionExtensions(this: InteractiveMode): Promise<void> {
+export async function bindCurrentSessionExtensions(this: InteractiveHost): Promise<void> {
 	const uiContext = this.createExtensionUIContext();
 	await this.session.bindExtensions({
 		uiContext,
@@ -889,19 +888,19 @@ export async function bindCurrentSessionExtensions(this: InteractiveMode): Promi
 	this.showLoadedResources({ force: false, showDiagnosticsWhenQuiet: true });
 }
 
-export function applyFullscreenScrollbarSetting(this: InteractiveMode): void {
+export function applyFullscreenScrollbarSetting(this: InteractiveHost): void {
 	this.transcriptScrollView?.setScrollbar(this.settingsManager.getFullscreenScrollbar());
 }
 
 /** Lets extension images use the PNG transcoder; tool results register it themselves. */
-export function ensurePngTranscoder(this: InteractiveMode): void {
+export function ensurePngTranscoder(this: InteractiveHost): void {
 	ensurePngTranscoderUtil(() => {
 		this.ui.invalidate();
 		this.ui.requestRender();
 	});
 }
 
-export function applyRuntimeSettings(this: InteractiveMode): void {
+export function applyRuntimeSettings(this: InteractiveHost): void {
 	setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
 	this.ensurePngTranscoder();
 	configureHttpDispatcher(this.settingsManager.getHttpIdleTimeoutMs());
@@ -931,7 +930,7 @@ export function applyRuntimeSettings(this: InteractiveMode): void {
 	}
 }
 
-export async function rebindCurrentSession(this: InteractiveMode, options: { renderBeforeBind?: boolean } = {}): Promise<void> {
+export async function rebindCurrentSession(this: InteractiveHost, options: { renderBeforeBind?: boolean } = {}): Promise<void> {
 	const session = this.session;
 
 	this.unsubscribe?.();
@@ -961,7 +960,7 @@ export async function rebindCurrentSession(this: InteractiveMode, options: { ren
 	this.updateTerminalTitle();
 }
 
-export async function handleFatalRuntimeError(this: InteractiveMode, prefix: string, error: unknown): Promise<never> {
+export async function handleFatalRuntimeError(this: InteractiveHost, prefix: string, error: unknown): Promise<never> {
 	const message = error instanceof Error ? error.message : String(error);
 	this.showError(`${prefix}: ${message}`);
 	const extensionHint = this.getCrashExtensionHint(error);
@@ -974,7 +973,7 @@ export async function handleFatalRuntimeError(this: InteractiveMode, prefix: str
 	process.exit(1);
 }
 
-export function getCrashExtensionHint(this: InteractiveMode, error: unknown): string | undefined {
+export function getCrashExtensionHint(this: InteractiveHost, error: unknown): string | undefined {
 	try {
 		return formatCrashExtensionHint(
 			findExtensionStackMatches(
@@ -988,7 +987,7 @@ export function getCrashExtensionHint(this: InteractiveMode, error: unknown): st
 }
 
 /** Persist a crash so the next start can mention it. Returns false when nothing was written. */
-export function recordCrash(this: InteractiveMode, kind: "uncaught_exception" | "fatal_error", error: unknown): boolean {
+export function recordCrash(this: InteractiveHost, kind: "uncaught_exception" | "fatal_error", error: unknown): boolean {
 	try {
 		return (
 			recordCrashToLog({
@@ -1004,7 +1003,7 @@ export function recordCrash(this: InteractiveMode, kind: "uncaught_exception" | 
 }
 
 /** Provider and cancellation errors are not a sign that this install was replaced mid-session. */
-export function maybeWarnInstallChanged(this: InteractiveMode, message: AssistantMessage): void {
+export function maybeWarnInstallChanged(this: InteractiveHost, message: AssistantMessage): void {
 	if (message.stopReason !== "error" || isRetryableAssistantError(message)) return;
 	if (/\b(?:abort(?:ed)?|cancel(?:l?ed)?)\b/i.test(message.errorMessage ?? "")) return;
 	this.maybeShowInstallChangeWarning();
@@ -1015,7 +1014,7 @@ export function maybeWarnInstallChanged(this: InteractiveMode, message: Assistan
  * Code loaded on demand then fails with missing modules until restart (#10439). Returns true when
  * the install changed.
  */
-export function maybeShowInstallChangeWarning(this: InteractiveMode): boolean {
+export function maybeShowInstallChangeWarning(this: InteractiveHost): boolean {
 	if (this.installChangeWarningShown) return true;
 	const change = detectInstallChange();
 	if (!change) return false;
@@ -1037,25 +1036,25 @@ export function maybeShowInstallChangeWarning(this: InteractiveMode): boolean {
  * burst does not re-lex the whole message on the event-handler path. message_end paints
  * the finished message itself.
  */
-export function applyScheduledStreamingContent(this: InteractiveMode): void {
+export function applyScheduledStreamingContent(this: InteractiveHost): void {
 	if (!this.streamingComponent || !this.streamingMessage) return;
 	this.streamingComponent.updateContent(this.streamingMessage, true);
 	this.ui.requestRender();
 }
 
-export function settleStreamingOutputPaints(this: InteractiveMode): void {
+export function settleStreamingOutputPaints(this: InteractiveHost): void {
 	this.bashComponent?.flushPendingPaint();
 	for (const component of this.pendingTools.values()) component.flushPendingPaint();
 	for (const component of this.pendingBashComponents) component.flushPendingPaint();
 }
 
-export function dropStreamingOutputPaints(this: InteractiveMode): void {
+export function dropStreamingOutputPaints(this: InteractiveHost): void {
 	this.bashComponent?.cancelPendingPaint();
 	for (const component of this.pendingTools.values()) component.cancelPendingPaint();
 	for (const component of this.pendingBashComponents) component.cancelPendingPaint();
 }
 
-export function renderCurrentSessionState(this: InteractiveMode): void {
+export function renderCurrentSessionState(this: InteractiveHost): void {
 	this.streamingContentCoalescer.cancel();
 	this.dropStreamingOutputPaints();
 	this.loadedResourcesContainer.clear();
@@ -1075,20 +1074,20 @@ export function renderCurrentSessionState(this: InteractiveMode): void {
  * Extension-registered definition, falling back to the built-in one. The renderer components take
  * whatever this returns, so they never reach into the tool registry themselves.
  */
-export function getRegisteredToolDefinition(this: InteractiveMode, toolName: string) {
+export function getRegisteredToolDefinition(this: InteractiveHost, toolName: string) {
 	return this.session.extensionRunner.resolveToolRenderers(toolName, () =>
 		withBuiltInRenderers(toolName, this.session.getToolDefinition(toolName)),
 	);
 }
 
-export function getMarkdownTransformers(this: InteractiveMode): MarkdownTransformer[] {
+export function getMarkdownTransformers(this: InteractiveHost): MarkdownTransformer[] {
 	return [this.mermaidMarkdownTransformer, ...this.session.extensionRunner.getMarkdownTransformers()];
 }
 
 /**
  * Set up keyboard shortcuts registered by extensions.
  */
-export function setupExtensionShortcuts(this: InteractiveMode, extensionRunner: ExtensionRunner): void {
+export function setupExtensionShortcuts(this: InteractiveHost, extensionRunner: ExtensionRunner): void {
 	const shortcuts = extensionRunner.getShortcuts(this.keybindings.getEffectiveConfig());
 	if (shortcuts.size === 0) return;
 
@@ -1145,7 +1144,7 @@ export function setupExtensionShortcuts(this: InteractiveMode, extensionRunner: 
 }
 
 /** Dirty the footer currently mounted (built-in or extension custom). */
-export function invalidateActiveFooter(this: InteractiveMode): void {
+export function invalidateActiveFooter(this: InteractiveHost): void {
 	if (this.customFooter) {
 		this.customFooter.invalidate();
 	} else {
@@ -1161,20 +1160,20 @@ export function invalidateActiveFooter(this: InteractiveMode): void {
 /**
  * Set extension status text in the footer.
  */
-export function setExtensionStatus(this: InteractiveMode, key: string, text: string | undefined): void {
+export function setExtensionStatus(this: InteractiveHost, key: string, text: string | undefined): void {
 	this.footerDataProvider.setExtensionStatus(key, text);
 	this.invalidateActiveFooter();
 	this.ui.requestRender();
 }
 
-export function setEditorWorkingStatusIndicator(this: InteractiveMode, indicator: StatusIndicator | undefined): boolean {
+export function setEditorWorkingStatusIndicator(this: InteractiveHost, indicator: StatusIndicator | undefined): boolean {
 	this.defaultEditor.setWorkingStatusIndicator(undefined);
 	if (!isEmbeddedStatus(this.editor)) return false;
 	this.editor.setWorkingStatusIndicator(indicator);
 	return true;
 }
 
-export function showStatusIndicator(this: InteractiveMode, indicator: StatusIndicator): void {
+export function showStatusIndicator(this: InteractiveHost, indicator: StatusIndicator): void {
 	this.activeStatusIndicator?.dispose();
 	this.activeStatusIndicator = indicator;
 	this.activeWorkingIndicatorEmbedded = false;
@@ -1187,7 +1186,7 @@ export function showStatusIndicator(this: InteractiveMode, indicator: StatusIndi
 	this.statusContainer.addChild(indicator);
 }
 
-export function clearStatusIndicator(this: InteractiveMode, kind?: StatusIndicator["kind"]): void {
+export function clearStatusIndicator(this: InteractiveHost, kind?: StatusIndicator["kind"]): void {
 	if (kind && this.activeStatusIndicator?.kind !== kind) {
 		return;
 	}
@@ -1208,7 +1207,7 @@ export function clearStatusIndicator(this: InteractiveMode, kind?: StatusIndicat
 	}
 }
 
-export function showWorkingStatusIndicator(this: InteractiveMode): void {
+export function showWorkingStatusIndicator(this: InteractiveHost): void {
 	const colorFn = isEmbeddedStatus(this.editor)
 		? (text: string) =>
 				(this.editor.borderColor ?? theme.getThinkingBorderColor(this.session.thinkingLevel || "off"))(text)
@@ -1223,7 +1222,7 @@ export function showWorkingStatusIndicator(this: InteractiveMode): void {
 	);
 }
 
-export function setWorkingVisible(this: InteractiveMode, visible: boolean): void {
+export function setWorkingVisible(this: InteractiveHost, visible: boolean): void {
 	this.workingVisible = visible;
 	if (!visible) {
 		this.clearStatusIndicator("working");
@@ -1236,7 +1235,7 @@ export function setWorkingVisible(this: InteractiveMode, visible: boolean): void
 	this.ui.requestRender();
 }
 
-export function setWorkingIndicator(this: InteractiveMode, options?: WorkingIndicatorOptions): void {
+export function setWorkingIndicator(this: InteractiveHost, options?: WorkingIndicatorOptions): void {
 	this.workingIndicatorOptions = options;
 	if (this.activeStatusIndicator?.kind === "working") {
 		this.activeStatusIndicator.setIndicator(options);
@@ -1244,7 +1243,7 @@ export function setWorkingIndicator(this: InteractiveMode, options?: WorkingIndi
 	this.ui.requestRender();
 }
 
-export function setHiddenThinkingLabel(this: InteractiveMode, label?: string): void {
+export function setHiddenThinkingLabel(this: InteractiveHost, label?: string): void {
 	this.hiddenThinkingLabel = label ?? this.defaultHiddenThinkingLabel;
 	for (const child of this.chatContainer.children) {
 		if (child instanceof AssistantMessageComponent) {
@@ -1260,7 +1259,7 @@ export function setHiddenThinkingLabel(this: InteractiveMode, label?: string): v
 /**
  * Set an extension widget (string array or custom component).
  */
-export function setExtensionWidget(this: InteractiveMode, 
+export function setExtensionWidget(this: InteractiveHost, 
 	key: string,
 	content: string[] | ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined,
 	options?: ExtensionWidgetOptions,
@@ -1302,7 +1301,7 @@ export function setExtensionWidget(this: InteractiveMode,
 	this.renderWidgets();
 }
 
-export function clearExtensionWidgets(this: InteractiveMode): void {
+export function clearExtensionWidgets(this: InteractiveHost): void {
 	for (const widget of this.extensionWidgetsAbove.values()) {
 		widget.dispose?.();
 	}
@@ -1314,7 +1313,7 @@ export function clearExtensionWidgets(this: InteractiveMode): void {
 	this.renderWidgets();
 }
 
-export function resetExtensionUI(this: InteractiveMode): void {
+export function resetExtensionUI(this: InteractiveHost): void {
 	if (this.extensionDialogs.length > 0) {
 		for (const dialog of this.extensionDialogs) {
 			dialog.dispose?.();
@@ -1352,14 +1351,14 @@ export const MAX_WIDGET_LINES = 10;
 /**
  * Render all extension widgets to the widget container.
  */
-export function renderWidgets(this: InteractiveMode): void {
+export function renderWidgets(this: InteractiveHost): void {
 	if (!this.widgetContainerAbove || !this.widgetContainerBelow) return;
 	this.renderWidgetContainer(this.widgetContainerAbove, this.extensionWidgetsAbove, true, true);
 	this.renderWidgetContainer(this.widgetContainerBelow, this.extensionWidgetsBelow, false, false);
 	this.ui.requestRender();
 }
 
-export function renderWidgetContainer(this: InteractiveMode, 
+export function renderWidgetContainer(this: InteractiveHost, 
 	container: Container,
 	widgets: Map<string, Component & { dispose?(): void }>,
 	spacerWhenEmpty: boolean,
@@ -1385,7 +1384,7 @@ export function renderWidgetContainer(this: InteractiveMode,
 /**
  * Set a custom footer component, or restore the built-in footer.
  */
-export function setExtensionFooter(this: InteractiveMode, 
+export function setExtensionFooter(this: InteractiveHost, 
 	factory:
 		| ((tui: TUI, thm: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose?(): void })
 		| undefined,
@@ -1412,7 +1411,7 @@ export function setExtensionFooter(this: InteractiveMode,
 /**
  * Set a custom header component, or restore the built-in header.
  */
-export function setExtensionHeader(this: InteractiveMode, factory: ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined): void {
+export function setExtensionHeader(this: InteractiveHost, factory: ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined): void {
 	// Header may not be initialized yet if called during early initialization
 	if (!this.builtInHeader) {
 		return;
@@ -1453,7 +1452,7 @@ export function setExtensionHeader(this: InteractiveMode, factory: ((tui: TUI, t
 	this.ui.requestRender();
 }
 
-export function addExtensionTerminalInputListener(this: InteractiveMode, 
+export function addExtensionTerminalInputListener(this: InteractiveHost, 
 	handler: (data: string) => { consume?: boolean; data?: string } | undefined,
 ): () => void {
 	const subscription = { handler, unsubscribe: this.ui.addInputListener(handler) };
@@ -1464,14 +1463,14 @@ export function addExtensionTerminalInputListener(this: InteractiveMode,
 	};
 }
 
-export function rebindExtensionTerminalInputListeners(this: InteractiveMode): void {
+export function rebindExtensionTerminalInputListeners(this: InteractiveHost): void {
 	for (const subscription of this.extensionTerminalInputSubscriptions) {
 		subscription.unsubscribe();
 		subscription.unsubscribe = this.ui.addInputListener(subscription.handler);
 	}
 }
 
-export function clearExtensionTerminalInputListeners(this: InteractiveMode): void {
+export function clearExtensionTerminalInputListeners(this: InteractiveHost): void {
 	for (const subscription of this.extensionTerminalInputSubscriptions) subscription.unsubscribe();
 	this.extensionTerminalInputSubscriptions.clear();
 }
@@ -1479,7 +1478,7 @@ export function clearExtensionTerminalInputListeners(this: InteractiveMode): voi
 /**
  * Create the ExtensionUIContext for extensions.
  */
-export function createProjectTrustContext(this: InteractiveMode, cwd: string): ProjectTrustContext {
+export function createProjectTrustContext(this: InteractiveHost, cwd: string): ProjectTrustContext {
 	const ui = this.createExtensionUIContext();
 	return {
 		cwd,
@@ -1494,7 +1493,7 @@ export function createProjectTrustContext(this: InteractiveMode, cwd: string): P
 	};
 }
 
-export function createExtensionUIContext(this: InteractiveMode): ExtensionUIContext {
+export function createExtensionUIContext(this: InteractiveHost): ExtensionUIContext {
 	return {
 		select: (title, options, opts) => this.showExtensionSelector(title, options, opts),
 		confirm: (title, message, opts) => this.showExtensionConfirm(title, message, opts),
@@ -1553,7 +1552,7 @@ export function createExtensionUIContext(this: InteractiveMode): ExtensionUICont
  * showTop restores from entry.focus; a live-only ui.setFocus leaves a stale target after overlay pop
  * (e.g. rename focuses the shell, then an extension dialog stacks and closes).
  */
-export function setEditorSlotDialogFocus(this: InteractiveMode, dialog: ExtensionDialogComponent, focus: Component): void {
+export function setEditorSlotDialogFocus(this: InteractiveHost, dialog: ExtensionDialogComponent, focus: Component): void {
 	const entry = this.extensionDialogs.find((d) => d.component === dialog);
 	if (entry) entry.focus = focus;
 	this.ui.setFocus(focus);
@@ -1565,7 +1564,7 @@ export function setEditorSlotDialogFocus(this: InteractiveMode, dialog: Extensio
  * the previous one again. Every dialog stays answerable, so no dialog promise is left pending,
  * and dialogs opened from inside another dialog (for example a confirm from a custom component) work.
  */
-export function pushExtensionDialog(this: InteractiveMode, 
+export function pushExtensionDialog(this: InteractiveHost, 
 	component: ExtensionDialogComponent,
 	blocked?: BlockedStatus,
 	focus?: Component,
@@ -1577,7 +1576,7 @@ export function pushExtensionDialog(this: InteractiveMode,
 }
 
 /** Remove an editor-slot dialog. If it was visible, show the previous dialog or the editor. */
-export function removeExtensionDialog(this: InteractiveMode, component: ExtensionDialogComponent): void {
+export function removeExtensionDialog(this: InteractiveHost, component: ExtensionDialogComponent): void {
 	const index = this.extensionDialogs.findIndex((dialog) => dialog.component === component);
 	if (index === -1) return;
 	const [removed] = this.extensionDialogs.splice(index, 1);
@@ -1585,7 +1584,7 @@ export function removeExtensionDialog(this: InteractiveMode, component: Extensio
 	if (index === this.extensionDialogs.length) this.showTopExtensionDialog();
 }
 
-export function showTopExtensionDialog(this: InteractiveMode): void {
+export function showTopExtensionDialog(this: InteractiveHost): void {
 	const top = this.extensionDialogs.at(-1);
 	const component = top?.component ?? this.editor;
 	// Prefer an explicit focus target that can receive keys; never leave the editor focused
@@ -1602,7 +1601,7 @@ export function showTopExtensionDialog(this: InteractiveMode): void {
 /**
  * Show a selector for extensions.
  */
-export function showExtensionSelector(this: InteractiveMode, 
+export function showExtensionSelector(this: InteractiveHost, 
 	title: string,
 	options: string[],
 	opts?: ExtensionUIDialogOptions,
@@ -1638,7 +1637,7 @@ export function showExtensionSelector(this: InteractiveMode,
 /**
  * Show a confirmation dialog for extensions.
  */
-export async function showExtensionConfirm(this: InteractiveMode, 
+export async function showExtensionConfirm(this: InteractiveHost, 
 	title: string,
 	message: string,
 	opts?: ExtensionUIDialogOptions,
@@ -1650,7 +1649,7 @@ export async function showExtensionConfirm(this: InteractiveMode,
 	return result === "Yes";
 }
 
-export async function promptForMissingSessionCwd(this: InteractiveMode, error: MissingSessionCwdError): Promise<string | undefined> {
+export async function promptForMissingSessionCwd(this: InteractiveHost, error: MissingSessionCwdError): Promise<string | undefined> {
 	const confirmed = await this.showExtensionConfirm(
 		"Session cwd not found",
 		formatMissingSessionCwdPrompt(error.issue),
@@ -1661,7 +1660,7 @@ export async function promptForMissingSessionCwd(this: InteractiveMode, error: M
 /**
  * Show a text input for extensions.
  */
-export function showExtensionInput(this: InteractiveMode, 
+export function showExtensionInput(this: InteractiveHost, 
 	title: string,
 	placeholder?: string,
 	opts?: ExtensionUIDialogOptions,
@@ -1695,7 +1694,7 @@ export function showExtensionInput(this: InteractiveMode,
 /**
  * Show a multi-line editor for extensions (with Ctrl+G support).
  */
-export function showExtensionEditor(this: InteractiveMode, title: string, prefill?: string): Promise<string | undefined> {
+export function showExtensionEditor(this: InteractiveHost, title: string, prefill?: string): Promise<string | undefined> {
 	return new Promise((resolve) => {
 		const finish = (value: string | undefined) => {
 			this.removeExtensionDialog(editor);
@@ -1719,7 +1718,7 @@ export function showExtensionEditor(this: InteractiveMode, title: string, prefil
  * Set a custom editor component from an extension.
  * Pass undefined to restore the default editor.
  */
-export function setCustomEditorComponent(this: InteractiveMode, factory: EditorFactory | undefined): void {
+export function setCustomEditorComponent(this: InteractiveHost, factory: EditorFactory | undefined): void {
 	this.editorComponentFactory = factory;
 
 	// Save text from current editor before switching
@@ -1799,7 +1798,7 @@ export function setCustomEditorComponent(this: InteractiveMode, factory: EditorF
 /**
  * Show a notification for extensions.
  */
-export function showExtensionNotify(this: InteractiveMode, message: string, type?: "info" | "warning" | "error"): void {
+export function showExtensionNotify(this: InteractiveHost, message: string, type?: "info" | "warning" | "error"): void {
 	if (type === "error") {
 		this.showError(message);
 	} else if (type === "warning") {
@@ -1810,7 +1809,7 @@ export function showExtensionNotify(this: InteractiveMode, message: string, type
 }
 
 /** Show a custom component with keyboard focus. Overlay mode renders on top of existing content. */
-export async function showExtensionCustom<T>(this: InteractiveMode, 
+export async function showExtensionCustom<T>(this: InteractiveHost, 
 	factory: (
 		tui: TUI,
 		theme: Theme,
@@ -1897,7 +1896,7 @@ export async function showExtensionCustom<T>(this: InteractiveMode,
 /**
  * Show an extension error in the UI.
  */
-export function showExtensionError(this: InteractiveMode, extensionPath: string, error: string, stack?: string): void {
+export function showExtensionError(this: InteractiveHost, extensionPath: string, error: string, stack?: string): void {
 	const errorMsg = `Extension "${extensionPath}" error: ${error}`;
 	const errorText = new ThemedText(() => theme.fg("error", errorMsg), 1, 0);
 	this.chatContainer.addChild(errorText);

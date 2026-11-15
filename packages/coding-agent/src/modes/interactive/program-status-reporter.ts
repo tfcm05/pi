@@ -1,6 +1,6 @@
 import type { ProgramStatus, Terminal } from "pi-tui";
-import { APP_NAME } from "../../config.ts";
-import type { AgentSessionEvent } from "../../core/agent-session.ts";
+import { APP_NAME } from "../../utils/config.ts";
+import type { AgentSessionEvent } from "../../session/agent-session.ts";
 
 export type BlockedStatus = { kind: NonNullable<ProgramStatus["kind"]>; message: string };
 

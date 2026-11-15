@@ -9,7 +9,7 @@ import {
 	Text,
 	type TUI,
 } from "pi-tui";
-import type { ModelRuntime } from "../../../core/model-runtime.ts";
+import type { ModelRuntime } from "../../../models/model-runtime.ts";
 import { refreshModelCatalogs } from "../model-catalog-refresh.ts";
 import { getModelSelectorSearchText } from "../model-search.ts";
 import { theme } from "../theme/theme.ts";
