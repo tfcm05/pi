@@ -39,6 +39,8 @@ const VIRTUAL_DIR = "__pi_virtual__";
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const MAX_MODULES = 5000;
 const STALE_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
+const TEMP_GRACE_MS = 60 * 60 * 1000;
+const MAX_CACHED_VERSIONS = 2;
 
 export interface ExtensionModuleCacheOptions {
 	aliases?: Record<string, string>;
@@ -77,7 +79,10 @@ export async function importExtensionModuleWithCache(
 		const cacheRoot = options.cacheRoot ?? path.join(getAgentDir(), "cache", "extensions");
 		const cacheDir = path.join(cacheRoot, cacheKey(root, entryRel, host, standalone));
 		const cachedEntry = path.join(cacheDir, toCachedPath(entryRel));
-		if (!fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) {
+		if (fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) {
+			// Hit: keep the directory tidy so unused versions do not linger forever.
+			pruneStaleCaches(cacheDir, readPackageIdentity(root, entryRel).slug);
+		} else {
 			buildCache({ root, entryRel, host, cacheDir, standalone });
 		}
 		return await import(pathToFileURL(cachedEntry).href);
@@ -233,25 +238,78 @@ function pruneStaleCaches(cacheDir: string, slug: string): void {
 	} catch {
 		return;
 	}
+	const own = path.basename(cacheDir);
 	const cutoff = Date.now() - STALE_CACHE_MS;
+	const survivors: { name: string; mtimeMs: number }[] = [];
 	for (const entry of entries) {
-		if (!entry.startsWith(`${slug}-`) || entry === path.basename(cacheDir)) continue;
+		// Half-built directories are handled by sweepStaleTemps; counting them here
+		// would delete the directory this process is about to publish.
+		if (!entry.startsWith(`${slug}-`) || entry === own || entry.includes(`.tmp-`)) continue;
 		const candidate = path.join(parent, entry);
 		try {
-			if (fs.lstatSync(candidate).mtimeMs < cutoff) fs.rmSync(candidate, { recursive: true, force: true });
+			const { mtimeMs } = fs.lstatSync(candidate);
+			if (mtimeMs < cutoff) {
+				fs.rmSync(candidate, { recursive: true, force: true });
+				continue;
+			}
+			survivors.push({ name: entry, mtimeMs });
+		} catch {
+			// Another process may be using it; skipping is always safe.
+		}
+	}
+	// Keep this entry plus the newest couple so rapid edits cannot pile up directories.
+	survivors.sort((a, b) => b.mtimeMs - a.mtimeMs);
+	for (const stale of survivors.slice(MAX_CACHED_VERSIONS - 1)) {
+		try {
+			fs.rmSync(path.join(parent, stale.name), { recursive: true, force: true });
+		} catch {
+			// Same reasoning as above.
+		}
+	}
+}
+
+/** Remove directories a killed process left half-built; they are never reused. */
+function sweepStaleTemps(parent: string): void {
+	let entries: string[];
+	try {
+		entries = fs.readdirSync(parent);
+	} catch {
+		return;
+	}
+	const cutoff = Date.now() - TEMP_GRACE_MS;
+	for (const entry of entries) {
+		const owner = /\.tmp-(\d+)-/.exec(entry);
+		if (!owner) continue;
+		const candidate = path.join(parent, entry);
+		try {
+			if (fs.lstatSync(candidate).mtimeMs >= cutoff) continue;
+			if (isProcessAlive(Number(owner[1]))) continue;
+			fs.rmSync(candidate, { recursive: true, force: true });
 		} catch {
 			// Another process may be using it; skipping is always safe.
 		}
 	}
 }
 
+function isProcessAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
 function buildCache(request: CacheRequest): void {
 	const { root, entryRel, host, cacheDir } = request;
-	if (fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) return;
+	// The caller only builds on a miss; a concurrent process publishing the same entry
+	// is handled by the rename below.
 	// Transpile before touching the filesystem: an unsupported package must not
 	// leave a half-built cache directory behind.
 	const bareDependencies = new Map<string, string>();
 	const modules = transpiledGraph(root, entryRel, host, bareDependencies);
+	sweepStaleTemps(path.dirname(cacheDir));
 	fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
 	const tempDir = `${cacheDir}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 	fs.rmSync(tempDir, { recursive: true, force: true });

@@ -169,3 +169,52 @@ test("a single file extension outside a package is cached by its own graph", asy
 		fs.rmSync(base, { recursive: true, force: true });
 	}
 });
+
+test("keeps only the newest versions of one extension", async () => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-cache-"));
+	const entry = path.join(base, "extension.ts");
+	const cacheRoot = path.join(base, "cache");
+	const write = (value: string): void => {
+		fs.writeFileSync(entry, `export default () => "${value}";\n`);
+	};
+	try {
+		const load = async (): Promise<string | undefined> => {
+			const namespace = (await importExtensionModuleWithCache(entry, { cacheRoot })) as
+				| { default: () => string }
+				| undefined;
+			return namespace?.default();
+		};
+		for (const value of ["one", "two", "three", "four"]) {
+			write(value);
+			// The key reads mtime in whole milliseconds; a same-size edit inside one
+			// millisecond would otherwise look unchanged.
+			const stamp = new Date(Date.now() + Math.floor(Math.random() * 1000) + 1000);
+			fs.utimesSync(entry, stamp, stamp);
+			assert.equal(await load(), value);
+			assert.ok(fs.readdirSync(cacheRoot).length <= 2, `cache grew past the retained versions: ${value}`);
+		}
+	} finally {
+		fs.rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("sweeps half-built cache directories left by a killed process", async () => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-cache-"));
+	const entry = path.join(base, "extension.ts");
+	const cacheRoot = path.join(base, "cache");
+	fs.writeFileSync(entry, `export default () => "value";\n`);
+	const abandoned = path.join(cacheRoot, "extension-0123456789abcdef.tmp-999999-deadbeef");
+	const running = path.join(cacheRoot, `extension-0123456789abcdef.tmp-${process.pid}-cafe`);
+	try {
+		for (const dir of [abandoned, running]) {
+			fs.mkdirSync(dir, { recursive: true });
+			const past = new Date(Date.now() - 2 * 60 * 60 * 1000);
+			fs.utimesSync(dir, past, past);
+		}
+		await importExtensionModuleWithCache(entry, { cacheRoot });
+		assert.equal(fs.existsSync(abandoned), false);
+		assert.equal(fs.existsSync(running), true, "a live process keeps its in-flight directory");
+	} finally {
+		fs.rmSync(base, { recursive: true, force: true });
+	}
+});
