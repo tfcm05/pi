@@ -16,7 +16,7 @@ import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../
 /** What this component needs from a tool: how to draw it, without executing it. */
 export type { ToolRenderers };
 
-import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../tools/render-utils.ts";
+import { formatToolCallWithArgs, freezeToolTimer as freezeToolTimerState, getTextOutput as getRenderedTextOutput } from "../../../tools/render-utils.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
 import { DeferredDisplay } from "../streaming-content-coalesce.ts";
 import { theme } from "../../../ui-kit/theme/theme.ts";
@@ -208,6 +208,7 @@ export class ToolExecutionComponent extends Container {
 	): void {
 		this.result = result;
 		this.isPartial = isPartial;
+		if (!isPartial) this.freezeToolTimer();
 		if (isPartial) this.deferredDisplay.defer();
 		else this.deferredDisplay.flush();
 	}
@@ -240,6 +241,11 @@ export class ToolExecutionComponent extends Container {
 	/** Drop a deferred frame. Used when the row is about to be discarded. */
 	cancelPendingPaint(): void {
 		this.deferredDisplay.drop();
+	}
+
+	/** Stop the row clock without waiting for another paint. */
+	freezeToolTimer(): void {
+		freezeToolTimerState(this.rendererState);
 	}
 
 	override invalidate(): void {

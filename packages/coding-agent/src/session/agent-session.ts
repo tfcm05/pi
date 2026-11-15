@@ -864,16 +864,17 @@ export class AgentSession {
 	 * Read path is the projection: request and compaction contexts always take messages from the
 	 * SessionManager projection (persisted source of truth), deliberately overriding agent
 	 * state. Streaming-tail messages are re-added by the boundary refresh
-	 * (`session_refreshFinalizedContext`). Do NOT simplify these to `agent.state.messages`.
+	 * (`session_refreshFinalizedContext`). Copy the messages array before handing it out; the loop pushes into it.
+	 * Do NOT simplify these to `agent.state.messages`.
 	 */
 		const projection = this.sessionManager.buildSessionProjection();
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
 		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
-			return { ...context, messages: projection.messages };
+			return { ...context, messages: projection.messages.slice() };
 		}
 		await this._runAutoCompaction("threshold", false);
-		return { ...context, messages: this.sessionManager.buildSessionProjection().messages };
+		return { ...context, messages: this.sessionManager.buildSessionProjection().messages.slice() };
 	}
 
 	private _installAgentRequestProjection(): void {
@@ -885,7 +886,7 @@ export class AgentSession {
 				const projection = this.sessionManager.buildSessionProjection();
 				const canonicalContext = {
 					...request.context,
-					messages: projection.messages,
+					messages: projection.messages.slice(),
 					// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
 					tools: this.agent.state.tools.slice(),
 				};

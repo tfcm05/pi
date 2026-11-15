@@ -107,6 +107,10 @@ export function settleStreamingOutputPaints(host: InteractiveRenderHost): void {
 	for (const component of host.pendingBashComponents) component.flushPendingPaint();
 }
 
+export function freezePendingToolTimers(host: InteractiveRenderHost): void {
+	for (const component of host.pendingTools.values()) component.freezeToolTimer();
+}
+
 export function dropStreamingOutputPaints(host: InteractiveRenderHost): void {
 	host.bashComponent?.cancelPendingPaint();
 	for (const component of host.pendingTools.values()) component.cancelPendingPaint();
@@ -122,6 +126,7 @@ export function renderCurrentSessionState(host: InteractiveRenderHost): void {
 	host.compactionQueuedMessages = [];
 	host.streamingComponent = undefined;
 	host.streamingMessage = undefined;
+	freezePendingToolTimers(host);
 	host.pendingTools.clear();
 	renderInitialMessages(host);
 }
@@ -317,6 +322,7 @@ export function renderSessionItems(host: InteractiveRenderHost,
 	items: readonly RenderSessionItem[],
 	options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 ): void {
+	freezePendingToolTimers(host);
 	host.pendingTools.clear();
 	const renderedPendingTools = new Map<string, ToolExecutionComponent>();
 	// Cache misses are not persisted, unlike successful cache-warming usage.

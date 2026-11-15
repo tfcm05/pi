@@ -7,6 +7,7 @@
 	"scripts": {
 		"clean": "shx rm -rf dist",
 		"build": "tsc -p tsconfig.build.json",
+		"check:extension-api": "node ./scripts/check-extension-api.mjs",
 		"build:native:linux": "native/linux/build.sh",
 		"test": "node --test --experimental-strip-types 'test/*.test.ts'",
 		"prepublishOnly": "pnpm run clean && pnpm run build"

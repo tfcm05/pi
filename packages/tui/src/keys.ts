@@ -584,7 +584,10 @@ export function isKeyRepeat(data: string): boolean {
 		data.includes(":2C") ||
 		data.includes(":2D") ||
 		data.includes(":2H") ||
-		data.includes(":2F")
+		data.includes(":2F") ||
+		data.includes(":2P") ||
+		data.includes(":2Q") ||
+		data.includes(":2S")
 	) {
 		return true;
 	}
@@ -1363,6 +1366,7 @@ export function parseKey(data: string): string | undefined {
 
 	return undefined;
 }
+
 
 // =============================================================================
 // Kitty CSI-u Printable Decoding

@@ -330,6 +330,17 @@ export class SessionManager {
 			return;
 		}
 
+		// Pushes into a handed-out messages array are not entries. Extending a dirty
+		// cache would keep them and force the context estimate onto the full-tree sum.
+		const projectedLength = this.projectionCache.entries.reduce(
+			(sum, projected) => sum + projected.messages.length,
+			0,
+		);
+		if (this.projectionCache.messages.length !== projectedLength) {
+			this.invalidateProjection();
+			return;
+		}
+
 		bumpSessionProbe("projectionNoteAppends");
 
 		const projectedMessages = projectContextEntry(entry, undefined);

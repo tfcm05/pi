@@ -41,6 +41,7 @@ import {
 	maybeWarnInstallChanged,
 	renderSessionEntries,
 	settleStreamingOutputPaints,
+	freezePendingToolTimers,
 	syncContextUiState,
 } from "./interactive-render.ts";
 import {
@@ -61,11 +62,11 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 		await host.init();
 	}
 
-	invalidateActiveFooter(host);
 	host.programStatus.handleEvent(event);
 
 	switch (event.type) {
 		case "agent_start":
+			freezePendingToolTimers(host);
 			host.pendingTools.clear();
 			// Restore main escape handler if retry handler is still active
 			// (retry success event fires later, but we need main handler now)
@@ -321,6 +322,7 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 				host.streamingMessage = undefined;
 			}
 			settleStreamingOutputPaints(host);
+			freezePendingToolTimers(host);
 			host.pendingTools.clear();
 
 			host.ui.requestRender();

@@ -89,7 +89,7 @@ export function session_installAgentBoundaryHooks(
 }
 
 export function session_refreshFinalizedContext(agent: Agent, sessionManager: SessionManager): void {
-	agent.state.messages = sessionManager.buildSessionProjection().messages;
+	agent.state.messages = sessionManager.buildSessionProjection().messages.slice();
 }
 
 export function session_applyBoundaryDrafts(

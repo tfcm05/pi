@@ -29,7 +29,6 @@ import { getApiProvider } from "pi-ai/compat";
 import { classifierErrorResult, imageErrorResult } from "pi-ai/utils/model-operations";
 import type { ModelConfig, ModelsJsonModel, ModelsJsonModelOverride, ModelsJsonProvider } from "./model-config.ts";
 import {
-	clearConfigValueCache,
 	getConfigValueEnvVarNames,
 	isCommandConfigValue,
 	isConfigValueConfigured,
@@ -113,13 +112,6 @@ export type AuthStatus = {
 	label?: string;
 };
 
-/**
- * Deprecated alias for {@link clearConfigValueCache} — kept only for extension-API compatibility.
- * The name was misleading: the function clears the whole config-value cache, not just API keys.
- * Remove in the next major version.
- * @deprecated Use `clearConfigValueCache()` instead.
- */
-export const clearApiKeyCache = clearConfigValueCache;
 
 function getAllProviderModels(provider: Provider | undefined): readonly AnyModel[] {
 	return provider ? (provider.getAllModels?.() ?? provider.getModels()) : [];

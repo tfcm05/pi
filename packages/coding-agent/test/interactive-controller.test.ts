@@ -194,7 +194,7 @@ test("agent_start clears pending tools and restores the escape handler", async (
 		retryEscapeHandler?: () => void;
 		defaultEditor: { onEscape?: () => void };
 	};
-	h.pendingTools.set("stale", {});
+	h.pendingTools.set("stale", { freezeToolTimer() {} });
 	const retryHandler = () => {};
 	h.retryEscapeHandler = retryHandler;
 

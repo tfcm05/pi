@@ -51,6 +51,27 @@ test("projection identity is stable across repeated reads", () => {
 	assert.equal(first, second, "unchanged state must return the memoized projection");
 });
 
+
+test("a mutated projection cache is dropped on the next append", () => {
+	const manager = inMemoryManager();
+	manager.appendMessage(user("hello"));
+	const cached = manager.buildSessionProjection();
+	cached.messages.push(user("ghost"));
+
+	manager.appendMessage(assistant("kept"));
+	const after = manager.buildSessionProjection();
+
+	assert.notEqual(after, cached);
+	assert.equal(after.messages.length, 2);
+	assert.equal(after.messages[0]?.role, "user");
+	assert.equal(after.messages[0] && "content" in after.messages[0] ? after.messages[0].content : undefined, "hello");
+	assert.equal(
+		after.messages.some((message) => "content" in message && message.content === "ghost"),
+		false,
+	);
+	assert.equal(after.messages[1]?.role, "assistant");
+});
+
 test("appendMessage invalidates the memoized projection", () => {
 	const manager = inMemoryManager();
 	manager.appendMessage(user("first"));
