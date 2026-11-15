@@ -156,7 +156,7 @@ test("a single file extension outside a package is cached by its own graph", asy
 		assert.equal(await load(), "first");
 		const entries = fs.readdirSync(cacheRoot);
 		assert.equal(entries.length, 1);
-		assert.match(entries[0] as string, /^extension-[0-9a-f]{16}$/);
+		assert.match(entries[0] as string, /^extension-[0-9a-f]{16}-[0-9a-f]{16}$/);
 
 		// The graph, not the directory, decides the key: a sibling edit rebuilds,
 		// an unrelated file next to it does not.
@@ -198,6 +198,159 @@ test("keeps only the newest versions of one extension", async () => {
 	}
 });
 
+test("a standalone extension rebuilds when a dynamically imported module changes", async () => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-dynamic-"));
+	const entry = path.join(base, "extension.ts");
+	const helper = path.join(base, "helper.ts");
+	const cacheRoot = path.join(base, "cache");
+	const writeHelper = (value: string): void => {
+		fs.writeFileSync(entry, `export default async () => (await import("./helper.ts")).value;\n`);
+		fs.writeFileSync(helper, `export const value = "${value}";\n`);
+	};
+	writeHelper("first");
+	try {
+		const load = async (): Promise<string | undefined> => {
+			const namespace = (await importExtensionModuleWithCache(entry, { cacheRoot })) as
+				| { default: () => Promise<string> }
+				| undefined;
+			return namespace ? await namespace.default() : undefined;
+		};
+		assert.equal(await load(), "first");
+		const first = fs.readdirSync(cacheRoot);
+		assert.equal(first.length, 1);
+
+		writeHelper("second");
+		const stamp = new Date(Date.now() + 2000);
+		fs.utimesSync(helper, stamp, stamp);
+		assert.equal(await load(), "second");
+		const second = fs.readdirSync(cacheRoot);
+		assert.equal(second.length, 2);
+		assert.notDeepEqual(second.sort(), first.sort());
+	} finally {
+		fs.rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("pruning one extension does not delete another extension's cache dirs", async () => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-isolate-"));
+	const cacheRoot = path.join(base, "cache");
+	const currentDirName = /^(.+)-[0-9a-f]{16}$/;
+	const writePackage = (name: string, value: string): string => {
+		const root = path.join(base, "packages", name);
+		fs.mkdirSync(path.join(root, "src"), { recursive: true });
+		fs.writeFileSync(
+			path.join(root, "package.json"),
+			JSON.stringify({ name, version: "1.0.0", type: "module" }),
+		);
+		const entry = path.join(root, "src/index.ts");
+		fs.writeFileSync(entry, `export default () => "${value}";\n`);
+		return entry;
+	};
+	const writeStandalone = (dirName: string, value: string): string => {
+		const dir = path.join(base, dirName);
+		fs.mkdirSync(dir, { recursive: true });
+		const entry = path.join(dir, "extension.ts");
+		fs.writeFileSync(entry, `export default () => "${value}";\n`);
+		return entry;
+	};
+	const originOf = (dir: string): string => {
+		const match = currentDirName.exec(dir);
+		assert.ok(match, `unexpected cache dir name: ${dir}`);
+		return match[1] as string;
+	};
+	const bumpAndLoad = async (entry: string, write: () => void): Promise<void> => {
+		write();
+		const stamp = new Date(Date.now() + Math.floor(Math.random() * 1000) + 1000);
+		fs.utimesSync(entry, stamp, stamp);
+		const namespace = (await importExtensionModuleWithCache(entry, { cacheRoot })) as
+			| { default: () => string }
+			| undefined;
+		assert.equal(typeof namespace?.default, "function");
+	};
+	try {
+		const fooEntry = writePackage("foo", "foo-1");
+		const fooBarEntry = writePackage("foo-bar", "foobar-1");
+		const extA = writeStandalone("ext-a", "a-1");
+		const extB = writeStandalone("ext-b", "b-1");
+
+		await bumpAndLoad(fooEntry, () => {});
+		await bumpAndLoad(fooBarEntry, () => {});
+		await bumpAndLoad(extA, () => {});
+		await bumpAndLoad(extB, () => {});
+		const originsAfterFirst = new Set(fs.readdirSync(cacheRoot).map(originOf));
+		assert.equal(originsAfterFirst.size, 4, `expected four isolated origins, got ${[...originsAfterFirst].join(", ")}`);
+
+		for (const [entry, write] of [
+			[fooEntry, (value: string) => fs.writeFileSync(fooEntry, `export default () => "${value}";\n`)],
+			[fooBarEntry, (value: string) => fs.writeFileSync(fooBarEntry, `export default () => "${value}";\n`)],
+			[extA, (value: string) => fs.writeFileSync(extA, `export default () => "${value}";\n`)],
+			[extB, (value: string) => fs.writeFileSync(extB, `export default () => "${value}";\n`)],
+		] as const) {
+			for (const value of ["two", "three", "four"]) {
+				await bumpAndLoad(entry, () => write(value));
+			}
+		}
+
+		const dirs = fs.readdirSync(cacheRoot);
+		const byOrigin = new Map<string, string[]>();
+		for (const dir of dirs) {
+			const origin = originOf(dir);
+			const list = byOrigin.get(origin) ?? [];
+			list.push(dir);
+			byOrigin.set(origin, list);
+		}
+		assert.equal(byOrigin.size, 4, `an origin disappeared: ${[...byOrigin.keys()].join(", ")}`);
+		for (const [origin, list] of byOrigin) {
+			assert.ok(list.length >= 1 && list.length <= 2, `${origin} retained ${list.length} dirs`);
+		}
+		assert.equal(
+			[...byOrigin.keys()].filter((origin) => origin.startsWith("foo-") && !origin.startsWith("foo-bar-")).length,
+			1,
+		);
+		assert.equal([...byOrigin.keys()].filter((origin) => origin.startsWith("foo-bar-")).length, 1);
+		assert.equal([...byOrigin.keys()].filter((origin) => origin.startsWith("extension-")).length, 2);
+	} finally {
+		fs.rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("old-format cache directories are left in place and do not count as siblings", async () => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-legacy-"));
+	const cacheRoot = path.join(base, "cache");
+	fs.mkdirSync(cacheRoot, { recursive: true });
+	const leftovers = ["foo-aaaaaaaaaaaaaaaa", "foo-bar-bbbbbbbbbbbbbbbb", "extension-cccccccccccccccc"];
+	for (const name of leftovers) fs.mkdirSync(path.join(cacheRoot, name));
+	const fooRoot = path.join(base, "packages", "foo");
+	fs.mkdirSync(path.join(fooRoot, "src"), { recursive: true });
+	fs.writeFileSync(path.join(fooRoot, "package.json"), JSON.stringify({ name: "foo", version: "1.0.0", type: "module" }));
+	const fooEntry = path.join(fooRoot, "src/index.ts");
+	const extEntry = path.join(base, "loose", "extension.ts");
+	fs.mkdirSync(path.dirname(extEntry), { recursive: true });
+	try {
+		const load = async (entry: string, value: string): Promise<void> => {
+			fs.writeFileSync(entry, `export default () => "${value}";\n`);
+			const stamp = new Date(Date.now() + Math.floor(Math.random() * 1000) + 1000);
+			fs.utimesSync(entry, stamp, stamp);
+			await importExtensionModuleWithCache(entry, { cacheRoot });
+		};
+		for (const value of ["one", "two", "three"]) await load(fooEntry, value);
+		for (const value of ["one", "two", "three"]) await load(extEntry, value);
+		const dirs = new Set(fs.readdirSync(cacheRoot));
+		for (const name of leftovers) {
+			assert.ok(dirs.has(name), `old-format directory was removed: ${name}`);
+		}
+		const current = [...dirs].filter((name) => !leftovers.includes(name));
+		assert.ok(current.some((name) => /^foo-[0-9a-f]{16}-[0-9a-f]{16}$/.test(name)));
+		assert.ok(current.some((name) => /^extension-[0-9a-f]{16}-[0-9a-f]{16}$/.test(name)));
+		assert.ok(
+			current.filter((name) => /^foo-[0-9a-f]{16}-[0-9a-f]{16}$/.test(name)).length <= 2,
+			"legacy dirs must not push a new origin past the retained-version cap",
+		);
+	} finally {
+		fs.rmSync(base, { recursive: true, force: true });
+	}
+});
+
 test("sweeps half-built cache directories left by a killed process", async () => {
 	const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-cache-"));
 	const entry = path.join(base, "extension.ts");
@@ -214,6 +367,44 @@ test("sweeps half-built cache directories left by a killed process", async () =>
 		await importExtensionModuleWithCache(entry, { cacheRoot });
 		assert.equal(fs.existsSync(abandoned), false);
 		assert.equal(fs.existsSync(running), true, "a live process keeps its in-flight directory");
+	} finally {
+		fs.rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("mirrors modules that only a computed specifier reaches", async () => {
+	const fixture = createFixture({ pi: { extensions: ["./src/index.ts"] } }, {
+		"src/index.ts": `
+import type { value } from "./compactor";
+
+export default async function extension(): Promise<string> {
+	const name = "compactor";
+	const lazy = (await import("./" + name + ".js")) as { value: string };
+	return [lazy.value, null as typeof value | null].join("");
+}
+`,
+		"src/compactor.ts": `export const value = "compacted";\n`,
+	});
+	try {
+		const namespace = (await importExtensionModuleWithCache(fixture.entry, { cacheRoot: fixture.cacheRoot })) as {
+			default: () => Promise<string>;
+		};
+		assert.equal(await namespace.default(), "compacted");
+		const [entryDir] = fs.readdirSync(fixture.cacheRoot);
+		assert.equal(fs.existsSync(path.join(fixture.cacheRoot, entryDir ?? "", "src/compactor.js")), true);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("a loose entry with a computed import is not cached", async () => {
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-loose-"));
+	const entry = path.join(base, "extension.ts");
+	const cacheRoot = path.join(base, "cache");
+	fs.writeFileSync(entry, `export default async (name: string) => import("./" + name + ".js");\n`);
+	try {
+		assert.equal(await importExtensionModuleWithCache(entry, { cacheRoot }), undefined);
+		assert.equal(fs.existsSync(cacheRoot), false);
 	} finally {
 		fs.rmSync(base, { recursive: true, force: true });
 	}

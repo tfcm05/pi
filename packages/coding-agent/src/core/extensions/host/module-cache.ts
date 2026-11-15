@@ -34,6 +34,10 @@ const MODULE_EXTENSIONS = new Set([...TRANSPILE_EXTENSIONS, ...COPY_EXTENSIONS, 
 const TRANSPILE_EXTENSION = /\.(ts|mts)$/i;
 const STATIC_SPECIFIER = /(\bfrom\s*|\bimport\s*)(["'])([^"'\n]+)\2/g;
 const DYNAMIC_SPECIFIER = /\bimport\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
+/** An import whose specifier is computed at runtime: no walk can see its target. */
+const COMPUTED_IMPORT = /\bimport\s*\(\s*(?!["'][^"'\n]*["']\s*\))/;
+const TEST_MODULE = /\.(?:test|spec)\.[cm]?[jt]s$/;
+const DECLARATION = /\.d\.[cm]?ts$/;
 const VIRTUAL_GLOBAL = "__PI_EXTENSION_VIRTUAL_MODULES__";
 const VIRTUAL_DIR = "__pi_virtual__";
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -81,7 +85,7 @@ export async function importExtensionModuleWithCache(
 		const cachedEntry = path.join(cacheDir, toCachedPath(entryRel));
 		if (fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) {
 			// Hit: keep the directory tidy so unused versions do not linger forever.
-			pruneStaleCaches(cacheDir, readPackageIdentity(root, entryRel).slug);
+			pruneStaleCaches(cacheDir, readPackageIdentity(root, entryRel).slug, originHash(root, entryRel));
 		} else {
 			buildCache({ root, entryRel, host, cacheDir, standalone });
 		}
@@ -134,9 +138,7 @@ function resolveCacheRoot(file: string): { root: string; standalone: boolean } {
 }
 
 function cacheKey(root: string, entryRel: string, host: HostModules, standalone: boolean): string {
-	// A standalone entry is keyed by its own graph: walking the parent directory
-	// would tie two unrelated loose extensions to each other's edits.
-	const files = (standalone ? graphFiles(root, entryRel) : listPackageModules(root)).map((rel) => {
+	const files = moduleClosure(root, entryRel, standalone).map((rel) => {
 		const stat = fs.statSync(path.join(root, rel));
 		return [rel, Math.floor(stat.mtimeMs), stat.size];
 	});
@@ -154,36 +156,91 @@ function cacheKey(root: string, entryRel: string, host: HostModules, standalone:
 		files,
 	});
 	const digest = crypto.createHash("sha256").update(payload).digest("hex").slice(0, 16);
-	return `${identity.slug}-${digest}`;
+	return `${identity.slug}-${originHash(root, entryRel)}-${digest}`;
 }
 
-/** Files reachable from the entry through relative imports, without transpiling them. */
-function graphFiles(root: string, entryRel: string): string[] {
-	const seen = new Set<string>();
+/**
+ * Files a package ships for its own tests, never for the host.
+ */
+function isTestModule(rel: string): boolean {
+	const base = path.basename(rel);
+	return rel
+		.split("/")
+		.slice(0, -1)
+		.some((segment) => segment === "__tests__" || segment === "test" || segment === "tests") || TEST_MODULE.test(base);
+}
+
+/**
+ * Files reachable from the entry through literal relative specifiers. Reads each
+ * file once and keeps the source, because the caller tests it for computed imports.
+ */
+function relativeClosure(root: string, entryRel: string): Map<string, string> {
+	const sources = new Map<string, string>();
 	const pending = [entryRel];
 	while (pending.length > 0) {
 		const rel = pending.pop() as string;
-		if (seen.has(rel)) continue;
-		if (seen.size > MAX_MODULES) throw new CacheUnsupported(`${root} has too many modules to cache`);
-		seen.add(rel);
-		const file = path.join(root, rel);
+		if (sources.has(rel)) continue;
+		if (sources.size > MAX_MODULES) throw new CacheUnsupported(`${root} has too many modules to cache`);
 		let source: string;
 		try {
-			source = fs.readFileSync(file, "utf8");
+			source = fs.readFileSync(path.join(root, rel), "utf8");
 		} catch {
 			continue;
 		}
-		for (const match of source.matchAll(new RegExp(STATIC_SPECIFIER.source, "g"))) {
-			const specifier = match[3];
-			if (!specifier.startsWith(".") && !specifier.startsWith("/")) continue;
-			const resolved = resolveModuleFile(path.dirname(file), specifier);
+		sources.set(rel, source);
+		for (const specifier of localSpecifiers(source)) {
+			const resolved = resolveModuleFile(path.dirname(path.join(root, rel)), specifier);
 			if (!resolved) continue;
 			const targetRel = toPosix(path.relative(root, resolved));
 			if (targetRel.startsWith("..") || path.isAbsolute(targetRel)) continue;
 			pending.push(targetRel);
 		}
 	}
-	return [...seen].sort();
+	return sources;
+}
+
+/**
+ * Every module that belongs to one extension entry.
+ *
+ * A package ships its whole module set: a specifier computed at runtime (a lazy
+ * loader taking a path argument, a directory built from a variable) is invisible
+ * to any walk, so the walk is only trusted to find what to transpile, not what
+ * to include. A loose file has no such fallback, since scanning its parent
+ * directory would tie unrelated extensions to each other's edits, so a computed
+ * import there means the entry cannot be cached at all.
+ */
+function moduleClosure(root: string, entryRel: string, standalone: boolean): string[] {
+	if (!standalone) return listPackageModules(root).filter((rel) => !isTestModule(rel) && !DECLARATION.test(rel));
+	const sources = relativeClosure(root, entryRel);
+	for (const [rel, source] of sources) {
+		if (COMPUTED_IMPORT.test(source)) {
+			throw new CacheUnsupported(`${rel} imports a specifier computed at runtime`);
+		}
+	}
+	return [...sources.keys()].sort();
+}
+
+/** Relative or absolute specifiers in static imports and dynamic import() calls. */
+function localSpecifiers(source: string): string[] {
+	const found: string[] = [];
+	for (const match of source.matchAll(new RegExp(STATIC_SPECIFIER.source, "g"))) {
+		const specifier = match[3];
+		if (specifier.startsWith(".") || specifier.startsWith("/")) found.push(specifier);
+	}
+	for (const match of source.matchAll(new RegExp(DYNAMIC_SPECIFIER.source, "g"))) {
+		const specifier = match[2];
+		if (specifier.startsWith(".") || specifier.startsWith("/")) found.push(specifier);
+	}
+	return found;
+}
+
+/** Stable origin id so two packages or loose files that share a slug do not share a cache namespace. */
+function originHash(root: string, entryRel: string): string {
+	return crypto.createHash("sha256").update(`${root}\0${entryRel}`).digest("hex").slice(0, 16);
+}
+
+function escapeRegex(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function readPackageIdentity(root: string, entryRel: string): { slug: string; name: string; version: string } {
@@ -230,7 +287,7 @@ function listPackageModules(root: string): string[] {
 }
 
 /** Drop cache entries for older versions of the same package so updates do not accumulate. */
-function pruneStaleCaches(cacheDir: string, slug: string): void {
+function pruneStaleCaches(cacheDir: string, slug: string, origin: string): void {
 	const parent = path.dirname(cacheDir);
 	let entries: string[];
 	try {
@@ -241,10 +298,14 @@ function pruneStaleCaches(cacheDir: string, slug: string): void {
 	const own = path.basename(cacheDir);
 	const cutoff = Date.now() - STALE_CACHE_MS;
 	const survivors: { name: string; mtimeMs: number }[] = [];
+	// Only current-format dirs of this origin (`${slug}-${origin}-${contentHash}`).
+	// Older `${slug}-${digest}` leftovers stay in place: that name cannot identify
+	// an origin, and a prefix match would delete other extensions.
+	const sameOrigin = new RegExp(`^${escapeRegex(slug)}-${origin}-[0-9a-f]{16}$`);
 	for (const entry of entries) {
 		// Half-built directories are handled by sweepStaleTemps; counting them here
 		// would delete the directory this process is about to publish.
-		if (!entry.startsWith(`${slug}-`) || entry === own || entry.includes(`.tmp-`)) continue;
+		if (!sameOrigin.test(entry) || entry === own || entry.includes(`.tmp-`)) continue;
 		const candidate = path.join(parent, entry);
 		try {
 			const { mtimeMs } = fs.lstatSync(candidate);
@@ -302,13 +363,13 @@ function isProcessAlive(pid: number): boolean {
 }
 
 function buildCache(request: CacheRequest): void {
-	const { root, entryRel, host, cacheDir } = request;
+	const { root, entryRel, host, cacheDir, standalone } = request;
 	// The caller only builds on a miss; a concurrent process publishing the same entry
 	// is handled by the rename below.
 	// Transpile before touching the filesystem: an unsupported package must not
 	// leave a half-built cache directory behind.
 	const bareDependencies = new Map<string, string>();
-	const modules = transpiledGraph(root, entryRel, host, bareDependencies);
+	const modules = transpiledGraph(root, entryRel, host, bareDependencies, standalone);
 	sweepStaleTemps(path.dirname(cacheDir));
 	fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
 	const tempDir = `${cacheDir}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
@@ -327,7 +388,7 @@ function buildCache(request: CacheRequest): void {
 		fs.writeFileSync(path.join(tempDir, "package.json"), `${JSON.stringify({ type: "module" }, null, "\t")}\n`);
 		linkDependencies(tempDir, bareDependencies);
 		fs.writeFileSync(path.join(tempDir, ENTRY_MARKER), `${JSON.stringify({ format: CACHE_FORMAT })}\n`);
-		pruneStaleCaches(cacheDir, readPackageIdentity(root, entryRel).slug);
+		pruneStaleCaches(cacheDir, readPackageIdentity(root, entryRel).slug, originHash(root, entryRel));
 		try {
 			fs.renameSync(tempDir, cacheDir);
 		} catch {
@@ -433,9 +494,10 @@ function transpiledGraph(
 	entryRel: string,
 	host: HostModules,
 	bareDependencies: Map<string, string>,
+	standalone: boolean,
 ): Map<string, string> {
 	const files = new Map<string, string>();
-	const pending: string[] = [entryRel];
+	const pending = moduleClosure(root, entryRel, standalone);
 	while (pending.length > 0) {
 		const rel = pending.pop() as string;
 		if (files.has(rel)) continue;

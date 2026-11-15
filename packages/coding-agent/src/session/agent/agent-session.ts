@@ -1583,11 +1583,15 @@ export class AgentSession {
 		// All system messages on the branch, including those before a compaction. Compaction snapshots
 		// are derived from these, so replaying them gives the current loadout. Cold stubs from the
 		// working-set index hold only `role`, so they are hydrated before their tool deltas are read.
-		const coldIds = this.sessionManager.getColdEntryIds();
-		const systemMessages = this.sessionManager.getBranch().flatMap((entry) => {
-			const hydrated = coldIds.has(entry.id) ? (this.sessionManager.getEntry(entry.id) ?? entry) : entry;
-			return hydrated.type === "message" && hydrated.message.role === "system" ? [hydrated.message] : [];
-		});
+		const systemMessages: SystemMessage[] = [];
+		for (const entry of this.sessionManager.getBranch()) {
+			const cold = this.sessionManager.getColdEntryIds().has(entry.id);
+			const hydrated = cold ? (this.sessionManager.getEntry(entry.id) ?? entry) : entry;
+			if (hydrated.type !== "message" || hydrated.message.role !== "system") continue;
+			// Hydrate failed: the stub has no tool deltas. Applying it would clear the toolbox.
+			if (this.sessionManager.getColdEntryIds().has(entry.id)) return;
+			systemMessages.push(hydrated.message);
+		}
 		// No recorded loadout: keep the current tools.
 		if (systemMessages.length === 0) return;
 		// Tools the branch ever added or removed. Removed tools stay inactive.
