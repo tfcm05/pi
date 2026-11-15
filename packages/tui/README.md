@@ -41,3 +41,4 @@ tui.start();
 
 - 上游 examples 与 TruncatedText 已合并或删除。
 - 流式 Markdown 按块复用词法结果（`src/components/markdown-block-cache.ts`），只对自包含段落生效。
+- 带第三方来源的文件在文件头保留各自的 MIT 声明：`src/terminal/stdin-buffer.ts`（OpenTUI）、`src/input/keys.ts`（OpenTUI）、`src/text/width.ts`（string-width）、`src/render/oklab.ts`（Björn Ottosson）。
