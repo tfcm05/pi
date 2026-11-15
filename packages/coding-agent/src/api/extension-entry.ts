@@ -4,8 +4,8 @@
  *
  * Import this only through the host loader, which aliases the extension specifiers
  * to it:
- *   pi-coding-agent, @earendil-works/pi-coding-agent        -> this file
- *   pi-coding-agent/compat, .../compat                      -> this file
+ *   pi-coding-agent and its legacy scoped spellings       -> this file
+ *   pi-coding-agent/compat and its legacy scoped spellings -> compat-surface.ts
  *
  * Keeping this separate from src/index.ts is deliberate:
  *   - src/index.ts stays minimal, so host/print/rpc graph never evaluates the

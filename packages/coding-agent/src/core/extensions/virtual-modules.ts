@@ -7,6 +7,7 @@ import * as bundledPiTui from "pi-tui";
 import * as bundledTypebox from "typebox";
 import * as bundledTypeboxCompile from "typebox/compile";
 import * as bundledTypeboxValue from "typebox/value";
+import { LEGACY_PACKAGE_SCOPES } from "../../utils/config.ts";
 
 /**
  * Host `pi-coding-agent` namespace for extensions.
@@ -17,7 +18,7 @@ import * as bundledTypeboxValue from "typebox/value";
  * virtual-modules → index → loader → virtual-modules, which under jiti
  * (`moduleCache: false`) / some bundlers can surface as
  * `Maximum call stack size exceeded` when extensions resolve
- * `@earendil-works/pi-coding-agent`.
+ * `pi-coding-agent`.
  *
  * The bound namespace is the superset entry (root contract ∪ long tail), so the
  * committed keep.json can never strand an extension at runtime.
@@ -90,24 +91,11 @@ export const VIRTUAL_MODULES: Record<string, unknown> = {
 	"pi-ai/models": bundledPiAiModels,
 	"pi-ai/oauth": bundledPiAiOauth,
 	"pi-ai/providers/all": bundledPiAiProviders,
-	// Compat for extensions still importing the pre-unscoped fork package names.
-	"@earendil-works/pi-agent-core": bundledPiAgentCore,
-	"@earendil-works/pi-tui": bundledPiTui,
-	"@earendil-works/pi-ai": bundledPiAiCompat,
-	"@earendil-works/pi-ai/compat": bundledPiAiCompat,
-	"@earendil-works/pi-ai/models": bundledPiAiModels,
-	"@earendil-works/pi-ai/oauth": bundledPiAiOauth,
-	"@earendil-works/pi-ai/providers/all": bundledPiAiProviders,
 };
 
 // Lazy own-properties so `key in VIRTUAL_MODULES` / Object.keys stay correct,
 // while the value is only read after bindCodingAgentModule.
 Object.defineProperty(VIRTUAL_MODULES, "pi-coding-agent", {
-	enumerable: true,
-	configurable: true,
-	get: codingAgentModule,
-});
-Object.defineProperty(VIRTUAL_MODULES, "@earendil-works/pi-coding-agent", {
 	enumerable: true,
 	configurable: true,
 	get: codingAgentModule,
@@ -119,8 +107,16 @@ Object.defineProperty(VIRTUAL_MODULES, "pi-coding-agent/compat", {
 	configurable: true,
 	get: codingAgentModule,
 });
-Object.defineProperty(VIRTUAL_MODULES, "@earendil-works/pi-coding-agent/compat", {
-	enumerable: true,
-	configurable: true,
-	get: codingAgentModule,
-});
+
+for (const key of Object.keys(VIRTUAL_MODULES)) {
+	if (!key.startsWith("pi-")) continue;
+	const desc = Object.getOwnPropertyDescriptor(VIRTUAL_MODULES, key);
+	if (!desc) continue;
+	for (const scope of LEGACY_PACKAGE_SCOPES) {
+		Object.defineProperty(VIRTUAL_MODULES, `${scope}${key}`, {
+			enumerable: true,
+			configurable: true,
+			get: desc.get ?? (() => desc.value),
+		});
+	}
+}

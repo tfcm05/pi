@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import type { Provider } from "pi-ai";
 import type { KeyId } from "pi-tui";
 import type { createJiti } from "jiti";
-import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../utils/config.ts";
+import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode, LEGACY_PACKAGE_SCOPES } from "../../utils/config.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import { createEventBus, type EventBus } from "../../utils/event-bus.ts";
 import type { ExecOptions } from "../../utils/exec.ts";
@@ -136,16 +136,6 @@ function buildAliases(): Record<string, string> {
 		"pi-ai/models": piAiModelsEntry,
 		"pi-ai/oauth": piAiOauthEntry,
 		"pi-ai": piAiCompatEntry,
-		// Compat for extensions still importing the pre-unscoped fork package names.
-		"@earendil-works/pi-coding-agent": piCodingAgentEntry,
-		"@earendil-works/pi-coding-agent/compat": piCodingAgentCompatEntry,
-		"@earendil-works/pi-agent-core": piAgentCoreEntry,
-		"@earendil-works/pi-tui": piTuiEntry,
-		"@earendil-works/pi-ai/providers/all": piAiProvidersEntry,
-		"@earendil-works/pi-ai/compat": piAiCompatEntry,
-		"@earendil-works/pi-ai/models": piAiModelsEntry,
-		"@earendil-works/pi-ai/oauth": piAiOauthEntry,
-		"@earendil-works/pi-ai": piAiCompatEntry,
 		typebox: typeboxEntry,
 		"typebox/compile": typeboxCompileEntry,
 		"typebox/value": typeboxValueEntry,
@@ -153,6 +143,13 @@ function buildAliases(): Record<string, string> {
 		"@sinclair/typebox/compile": typeboxCompileEntry,
 		"@sinclair/typebox/value": typeboxValueEntry,
 	};
+	// Scoped spellings share the bare target. Do not list them by hand.
+	for (const key of Object.keys(_aliases)) {
+		if (!key.startsWith("pi-")) continue;
+		const target = _aliases[key];
+		if (target === undefined) continue;
+		for (const scope of LEGACY_PACKAGE_SCOPES) _aliases[`${scope}${key}`] = target;
+	}
 
 	return _aliases;
 }

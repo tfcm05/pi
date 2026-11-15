@@ -1,6 +1,7 @@
 /**
- * Extension package aliases: bare `pi-*` and `@earendil-works/pi-*` must resolve to the same
- * bundled module, and the extension namespace must stay a strict superset of the root contract.
+ * Extension package aliases: bare `pi-*` names and each legacy scope must resolve
+ * to the same bundled module, and the extension namespace must stay a strict
+ * superset of the root contract. Scoped spellings come only from LEGACY_PACKAGE_SCOPES.
  */
 
 import assert from "node:assert/strict";
@@ -11,6 +12,8 @@ import * as rootContract from "../src/index.ts";
 import { getAliases } from "../src/core/extensions/loader.ts";
 import { VIRTUAL_MODULES, bindCodingAgentModule } from "../src/core/extensions/virtual-modules.ts";
 import { HOST_PROVIDED_EXTENSION_PACKAGES } from "../src/resources/resource-loader.ts";
+import { THEME_KEYS } from "../src/ui-kit/theme/theme-global.ts";
+import { LEGACY_PACKAGE_SCOPES } from "../src/utils/config.ts";
 
 bindCodingAgentModule(host);
 
@@ -25,7 +28,6 @@ const PACKAGE_KEYS = [
 	"pi-ai/oauth",
 	"pi-ai/providers/all",
 ];
-const SCOPED_PREFIXES = ["@earendil-works/"];
 /** Top-level packages the host warns about when listed in extension dependencies. */
 const HOST_TOP_LEVEL = ["pi-agent-core", "pi-ai", "pi-coding-agent", "pi-tui"];
 
@@ -52,7 +54,7 @@ test("bare and scoped aliases point at the same module", () => {
 	for (const key of PACKAGE_KEYS) {
 		assert.ok(key in VIRTUAL_MODULES, `VIRTUAL_MODULES missing ${key}`);
 		assert.ok(key in aliases, `getAliases missing ${key}`);
-		for (const prefix of SCOPED_PREFIXES) {
+		for (const prefix of LEGACY_PACKAGE_SCOPES) {
 			const scoped = `${prefix}${key}`;
 			assert.ok(scoped in VIRTUAL_MODULES, `VIRTUAL_MODULES missing ${scoped}`);
 			assert.ok(scoped in aliases, `getAliases missing ${scoped}`);
@@ -74,14 +76,43 @@ test("the retired @mariozechner scope is gone", () => {
 	}
 });
 
+test("legacy scopes are the only extra package spellings", () => {
+	assert.ok(LEGACY_PACKAGE_SCOPES.length > 0);
+	const extra = (keys: Iterable<string>) =>
+		[...keys].filter((key) => key.startsWith("@") && !key.startsWith("@sinclair/"));
+	for (const key of extra(Object.keys(VIRTUAL_MODULES))) {
+		assert.ok(
+			LEGACY_PACKAGE_SCOPES.some((scope) => key.startsWith(scope)),
+			`VIRTUAL_MODULES has ${key} outside LEGACY_PACKAGE_SCOPES`,
+		);
+	}
+	for (const key of extra(Object.keys(aliases))) {
+		assert.ok(
+			LEGACY_PACKAGE_SCOPES.some((scope) => key.startsWith(scope)),
+			`getAliases has ${key} outside LEGACY_PACKAGE_SCOPES`,
+		);
+	}
+	for (const name of extra(HOST_PROVIDED_EXTENSION_PACKAGES)) {
+		assert.ok(
+			LEGACY_PACKAGE_SCOPES.some((scope) => name.startsWith(scope)),
+			`HOST_PROVIDED has ${name} outside LEGACY_PACKAGE_SCOPES`,
+		);
+	}
+	assert.deepEqual(
+		THEME_KEYS.map((key) => key.description),
+		["pi-coding-agent:theme", ...LEGACY_PACKAGE_SCOPES.map((scope) => `${scope}pi-coding-agent:theme`)],
+	);
+});
+
 test("host-provided packages cover bare and scoped top-level names", () => {
 	for (const name of HOST_TOP_LEVEL) {
 		assert.ok(HOST_PROVIDED_EXTENSION_PACKAGES.has(name), `HOST_PROVIDED missing bare ${name}`);
-		assert.ok(HOST_PROVIDED_EXTENSION_PACKAGES.has(`@earendil-works/${name}`), `HOST_PROVIDED missing scoped ${name}`);
+		for (const scope of LEGACY_PACKAGE_SCOPES) {
+			assert.ok(HOST_PROVIDED_EXTENSION_PACKAGES.has(`${scope}${name}`), `HOST_PROVIDED missing ${scope}${name}`);
+		}
 		assert.ok(!HOST_PROVIDED_EXTENSION_PACKAGES.has(`@mariozechner/${name}`), `HOST_PROVIDED still has scoped ${name}`);
 	}
 });
-
 test("extensions can resolve every name in the committed root contract", () => {
 	const declaredTypes = typeOnlyNames(readFileSync(new URL("../src/api/public-surface.ts", import.meta.url), "utf8"));
 	const keep: string[] = JSON.parse(readFileSync(new URL("../src/api/keep.json", import.meta.url), "utf8"));
@@ -99,13 +130,13 @@ test("extensions can resolve every name in the committed root contract", () => {
 
 test("coding-agent aliases resolve to the superset entry, /compat to the long tail", () => {
 	assert.equal(VIRTUAL_MODULES["pi-coding-agent"], host);
-	assert.equal(VIRTUAL_MODULES["@earendil-works/pi-coding-agent"], host);
 	assert.equal(VIRTUAL_MODULES["pi-coding-agent/compat"], host);
-	assert.equal(VIRTUAL_MODULES["@earendil-works/pi-coding-agent/compat"], host);
-	for (const key of ["pi-coding-agent", "@earendil-works/pi-coding-agent"]) {
-		assert.match(aliases[key], /api[\\/]extension-entry\.js$/);
-	}
-	for (const key of ["pi-coding-agent/compat", "@earendil-works/pi-coding-agent/compat"]) {
-		assert.match(aliases[key], /api[\\/]compat-surface\.js$/);
+	assert.match(aliases["pi-coding-agent"], /api[\\/]extension-entry\.js$/);
+	assert.match(aliases["pi-coding-agent/compat"], /api[\\/]compat-surface\.js$/);
+	for (const scope of LEGACY_PACKAGE_SCOPES) {
+		assert.equal(VIRTUAL_MODULES[`${scope}pi-coding-agent`], host);
+		assert.equal(VIRTUAL_MODULES[`${scope}pi-coding-agent/compat`], host);
+		assert.match(aliases[`${scope}pi-coding-agent`], /api[\\/]extension-entry\.js$/);
+		assert.match(aliases[`${scope}pi-coding-agent/compat`], /api[\\/]compat-surface\.js$/);
 	}
 });

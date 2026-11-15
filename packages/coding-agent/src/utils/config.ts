@@ -205,6 +205,12 @@ try {
 
 const piConfigName: string | undefined = pkg.piConfig?.name;
 export const PACKAGE_NAME: string = pkg.name || "pi-coding-agent";
+/**
+ * Scopes published extensions may still put in front of bare `pi-*` names.
+ * Bare names stay canonical. This is the only spelling list: alias resolution,
+ * virtual modules, host-package warnings, and theme global keys all read it.
+ */
+export const LEGACY_PACKAGE_SCOPES = ["@earendil-works/"] as const;
 export const APP_NAME: string = piConfigName || "pi";
 export const APP_TITLE: string = piConfigName ? APP_NAME : "π";
 export const CONFIG_DIR_NAME: string = pkg.piConfig?.configDir || ".pi";

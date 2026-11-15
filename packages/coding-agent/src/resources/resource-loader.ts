@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "pi-tui";
 import chalk from "chalk";
-import { CONFIG_DIR_NAME } from "../utils/config.ts";
+import { CONFIG_DIR_NAME, LEGACY_PACKAGE_SCOPES } from "../utils/config.ts";
 import type { Theme } from "../ui-kit/theme/theme.ts";
 import { themeRuntime } from "../ui-kit/theme/theme-runtime.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
@@ -51,15 +51,11 @@ export interface ResourceLoaderReloadOptions {
 	resolveProjectTrust?: (input: { extensionsResult: LoadExtensionsResult }) => Promise<boolean>;
 }
 
-export const HOST_PROVIDED_EXTENSION_PACKAGES = new Set([
-	"pi-agent-core",
-	"pi-ai",
-	"pi-coding-agent",
-	"pi-tui",
-	"@earendil-works/pi-agent-core",
-	"@earendil-works/pi-ai",
-	"@earendil-works/pi-coding-agent",
-	"@earendil-works/pi-tui",
+const HOST_PROVIDED_BARE_PACKAGES = ["pi-agent-core", "pi-ai", "pi-coding-agent", "pi-tui"] as const;
+
+export const HOST_PROVIDED_EXTENSION_PACKAGES = new Set<string>([
+	...HOST_PROVIDED_BARE_PACKAGES,
+	...HOST_PROVIDED_BARE_PACKAGES.flatMap((name) => LEGACY_PACKAGE_SCOPES.map((scope) => `${scope}${name}`)),
 	"@sinclair/typebox",
 	"typebox",
 ]);

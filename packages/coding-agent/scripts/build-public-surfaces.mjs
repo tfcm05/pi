@@ -13,7 +13,6 @@ const PKG = path.join(here, "..");
 const INDEX = path.join(PKG, "src/index.ts");
 const OUT_DIR = path.join(PKG, "src/api");
 
-const PKG_NAMES = ["pi-coding-agent", "@earendil-works/pi-coding-agent"];
 
 /**
  * Package-root contract. Curation is manual: a name belongs here only if
