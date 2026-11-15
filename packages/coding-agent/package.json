@@ -32,7 +32,7 @@
 		"clean": "node ../../scripts/package-files.mjs clean dist",
 		"build": "pnpm run build:unbundled && node ../../scripts/build-coding-agent-bundle.mjs",
 		"build:unbundled": "tsc -p tsconfig.build.json && node ../../scripts/package-files.mjs executable dist/cli.js dist/rpc-entry.js && pnpm run copy-assets",
-		"build:binary": "pnpm --filter pi-tui run build && pnpm --filter pi-telemetry run build && pnpm --filter pi-ai run build && pnpm --filter pi-agent-core run build && pnpm run build && bun build --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv ./dist/bun/cli.js ./src/utils/image/image-resize-worker.ts ./src/extensions/codemode/worker.ts --outfile dist/pi && pnpm run copy-binary-assets",
+		"build:binary": "pnpm --filter pi-tui run build && pnpm --filter pi-ai run build && pnpm --filter pi-agent-core run build && pnpm run build && bun build --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv ./dist/bun/cli.js ./src/utils/image/image-resize-worker.ts ./src/extensions/codemode/worker.ts --outfile dist/pi && pnpm run copy-binary-assets",
 		"copy-assets": "node ../../scripts/package-files.mjs copy \"src/ui-kit/theme/*.json\" dist/ui-kit/theme && node ../../scripts/package-files.mjs copy \"src/modes/interactive/assets/*.png\" dist/modes/interactive/assets",
 		"copy-binary-assets": "node ../../scripts/package-files.mjs copy package.json README.md ../../node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm dist && node ../../scripts/package-files.mjs copy \"src/ui-kit/theme/*.json\" dist/theme && node ../../scripts/package-files.mjs copy \"src/modes/interactive/assets/*.png\" dist/assets",
 		"prepublishOnly": "pnpm run clean && pnpm run build",
