@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { buildGraphs, collectSources } from "./lib/import-graph.mjs";
 
 const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
-const ENTRIES = ["modes/print-mode.ts", "modes/rpc/rpc-mode.ts", "rpc-entry.ts"];
+const ENTRIES = ["modes/print-mode.ts", "modes/rpc/rpc-mode.ts", "rpc-entry.ts", "cli.ts"];
 
 /** Modules that must never appear on a cold path, with why. */
 const FORBIDDEN = [
@@ -63,6 +63,7 @@ const BUDGETS = new Map([
 	// the extract stayed one module.
 	// AgentSession is already on this path, so the extract costs one module.
 	["rpc-entry.ts", 177],
+	["cli.ts", 2],
 ]);
 
 const files = collectSources(srcRoot);
@@ -85,7 +86,16 @@ function reachable(entryFile) {
 let failed = false;
 for (const entry of ENTRIES) {
 	const reached = reachable(path.join(srcRoot, entry));
-	const found = FORBIDDEN.map((rule) => ({ what: rule.what, files: reached.filter(rule.test) })).filter(
+	const rules = [...FORBIDDEN];
+	if (entry === "cli.ts") {
+		rules.push(
+			{ what: "CLI main", test: (f) => f === "main.ts" },
+			{ what: "CLI setup", test: (f) => f === "cli/commands/setup.ts" || f.startsWith("cli/commands/") },
+			{ what: "extension host", test: (f) => f.startsWith("core/") || f.startsWith("api/") },
+			{ what: "modes", test: (f) => f === "modes" || f.startsWith("modes/") },
+		);
+	}
+	const found = rules.map((rule) => ({ what: rule.what, files: reached.filter(rule.test) })).filter(
 		(r) => r.files.length,
 	);
 	if (found.length) {

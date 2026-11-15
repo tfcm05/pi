@@ -23,6 +23,7 @@ import {
 } from "./interactive-extension-ui.ts";
 import {
 	dropStreamingOutputPaints,
+	releaseUserInput,
 } from "./interactive-render.ts";
 import * as uiHelpers from "./interactive-ui-helpers.ts";
 import type { InteractiveLifecycleHost } from "./interactive-host.ts";
@@ -50,7 +51,16 @@ export function stop(host: InteractiveLifecycleHost, fullscreenExitOutput = host
 	unregisterSignalHandlers(host);
 }
 
+/** Marks the session as shutting down and unblocks the interactive input loop. */
+export function beginShutdown(host: InteractiveLifecycleHost): boolean {
+	if (host.isShuttingDown) return false;
+	host.isShuttingDown = true;
+	releaseUserInput(host);
+	return true;
+}
+
 export async function handleFatalRuntimeError(host: InteractiveLifecycleHost, prefix: string, error: unknown): Promise<never> {
+	beginShutdown(host);
 	const message = error instanceof Error ? error.message : String(error);
 	uiHelpers.showError(host, `${prefix}: ${message}`);
 	const extensionHint = getCrashExtensionHint(host, error);
@@ -60,6 +70,7 @@ export async function handleFatalRuntimeError(host: InteractiveLifecycleHost, pr
 	recordCrash(host, "fatal_error", error);
 	stopThemeWatcher();
 	stop(host, "transcript");
+	host.markTerminalRestored?.();
 	process.exit(1);
 }
 
@@ -117,8 +128,7 @@ export function handleCtrlD(host: InteractiveLifecycleHost): void {
  * repaint the final frame while the process is exiting.
  */
 export async function shutdown(host: InteractiveLifecycleHost, options?: { fromSignal?: boolean }): Promise<void> {
-	if (host.isShuttingDown) return;
-	host.isShuttingDown = true;
+	if (!beginShutdown(host)) return;
 	// Keep signal handlers registered until terminal cleanup has completed.
 	// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 	// dispatch and re-sends the signal if only its own listeners remain.
@@ -135,6 +145,7 @@ export async function shutdown(host: InteractiveLifecycleHost, options?: { fromS
 		host.themeController.disableAutoSync();
 		await host.ui.terminal.drainInput(1000);
 		stop(host);
+		host.markTerminalRestored?.();
 		process.exit(0);
 	}
 
@@ -147,6 +158,9 @@ export async function shutdown(host: InteractiveLifecycleHost, options?: { fromS
 	await host.ui.terminal.drainInput(1000);
 
 	stop(host);
+	// Key handlers start this function without awaiting it; the interactive loop waits
+	// on this mark so a daemon worker cannot swap stdio before the restore write lands.
+	host.markTerminalRestored?.();
 	await host.runtimeHost.dispose();
 
 	const resumeCommand = formatResumeCommand(host.sessionManager);
@@ -158,7 +172,8 @@ export async function shutdown(host: InteractiveLifecycleHost, options?: { fromS
 }
 
 export function emergencyTerminalExit(host: InteractiveLifecycleHost): never {
-	host.isShuttingDown = true;
+	beginShutdown(host);
+	host.markTerminalRestored?.();
 	unregisterSignalHandlers(host);
 	killTrackedDetachedChildren();
 	// The terminal is gone. Do not run normal shutdown because TUI and
@@ -185,7 +200,7 @@ export function uncaughtCrash(host: InteractiveLifecycleHost, error: Error): nev
 	if (host.isShuttingDown) {
 		process.exit(1);
 	}
-	host.isShuttingDown = true;
+	beginShutdown(host);
 	try {
 		unregisterSignalHandlers(host);
 	} catch {}
@@ -194,6 +209,7 @@ export function uncaughtCrash(host: InteractiveLifecycleHost, error: Error): nev
 	} catch {}
 	try {
 		host.ui.stop();
+		host.markTerminalRestored?.();
 	} catch {}
 	console.error(`${APP_NAME} exiting due to uncaughtException:`);
 	console.error(error);

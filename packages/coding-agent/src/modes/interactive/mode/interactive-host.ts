@@ -173,6 +173,13 @@ readonly agent: Agent;
 
 	managedToolStatusStarted: boolean;
 
+	/**
+* Called once the terminal restore sequences have been written. shutdown() runs
+* detached from the key handlers that start it, so the interactive loop waits on
+* this to keep a daemon worker from swapping stdio before the write lands.
+*/
+	markTerminalRestored(): void;
+
 	readonly mermaidMarkdownTransformer: MarkdownTransformer;
 
 	mountInteractiveTui(tui: TuiMainScreen | TuiAltScreen, components: readonly Component[]): void;
@@ -256,6 +263,9 @@ readonly settingsManager: SettingsManager;
 	updateTerminalTitle(): void;
 
 	version: string;
+
+	/** Resolves once the terminal is restored, or after a grace period so a broken shutdown cannot wedge the worker. */
+	waitForTerminalRestore(): Promise<void>;
 
 	welcomeComponents: Component[] | undefined;
 
@@ -491,6 +501,7 @@ export type InteractiveLifecycleHost = Pick<
 	| "lastStatusText"
 	| "loadedResourcesContainer"
 	| "managedToolStatusStarted"
+	| "markTerminalRestored"
 	| "mermaidMarkdownTransformer"
 	| "onInputCallback"
 	| "options"
@@ -577,6 +588,7 @@ export type InteractiveSelectorsHost = Pick<
 	| "lastStatusText"
 	| "loadedResourcesContainer"
 	| "managedToolStatusStarted"
+	| "markTerminalRestored"
 	| "mermaidMarkdownTransformer"
 	| "onInputCallback"
 	| "options"
@@ -665,6 +677,7 @@ export type InteractiveEventHost = Pick<
 	| "lastStatusText"
 	| "loadedResourcesContainer"
 	| "managedToolStatusStarted"
+	| "markTerminalRestored"
 	| "mermaidMarkdownTransformer"
 	| "onInputCallback"
 	| "options"
@@ -756,6 +769,7 @@ export type InteractiveCommandsHost = Pick<
 	| "lastStatusText"
 	| "loadedResourcesContainer"
 	| "managedToolStatusStarted"
+	| "markTerminalRestored"
 	| "mermaidMarkdownTransformer"
 	| "onInputCallback"
 	| "options"
@@ -849,6 +863,7 @@ export type InteractiveEditorHost = Pick<
 	| "lastStatusText"
 	| "loadedResourcesContainer"
 	| "managedToolStatusStarted"
+	| "markTerminalRestored"
 	| "mermaidMarkdownTransformer"
 	| "onInputCallback"
 	| "options"

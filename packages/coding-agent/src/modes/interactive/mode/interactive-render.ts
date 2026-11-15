@@ -764,7 +764,7 @@ export function renderProjectTrustWarningIfNeeded(host: InteractiveRenderHost): 
 	);
 }
 
-export async function getUserInput(host: InteractiveRenderHost): Promise<string> {
+export async function getUserInput(host: Pick<InteractiveRenderHost, "pendingUserInputs" | "onInputCallback">): Promise<string> {
 	const queuedInput = host.pendingUserInputs.shift();
 	if (queuedInput !== undefined) {
 		return queuedInput;
@@ -776,6 +776,14 @@ export async function getUserInput(host: InteractiveRenderHost): Promise<string>
 			resolve(text);
 		};
 	});
+}
+
+/** Resolves a waiting getUserInput() so the interactive loop can end. */
+export function releaseUserInput(host: Pick<InteractiveRenderHost, "onInputCallback">): void {
+	const pending = host.onInputCallback;
+	if (!pending) return;
+	host.onInputCallback = undefined;
+	pending("");
 }
 
 export function rebuildChatFromMessages(host: InteractiveRenderHost): void {

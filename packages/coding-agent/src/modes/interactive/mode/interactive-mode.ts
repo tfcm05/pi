@@ -147,6 +147,24 @@ export type { InteractiveModeOptions } from "./interactive-shared.ts";
 
 export { formatCrashExtensionHint } from "./interactive-shared.ts";
 
+/** Upper bound on how long the interactive loop waits for the terminal restore write. */
+const TERMINAL_RESTORE_GRACE_MS = 2000;
+type TerminalRestoreState = { restored: boolean; waiters: Array<() => void> };
+/**
+ * Terminal restore bookkeeping lives outside the class: instance state would leak
+ * into the generated host surface (scripts/gen-interactive-host.mjs).
+ */
+const terminalRestoreStates = new WeakMap<object, TerminalRestoreState>();
+
+function terminalRestoreState(owner: object): TerminalRestoreState {
+	let state = terminalRestoreStates.get(owner);
+	if (!state) {
+		state = { restored: false, waiters: [] };
+		terminalRestoreStates.set(owner, state);
+	}
+	return state;
+}
+
 export class InteractiveMode {
 	isShuttingDown = false;
 	runtimeHost: AgentSessionRuntime;
@@ -569,6 +587,33 @@ export class InteractiveMode {
 		}
 		this.ui.stop({ preserveScreen: this.renderer.mode === "fullscreen" });
 	}
+	/**
+	 * Called once the terminal restore sequences have been written. shutdown() runs
+	 * detached from the key handlers that start it, so the interactive loop waits on
+	 * this to keep a daemon worker from swapping stdio before the write lands.
+	 */
+	markTerminalRestored(): void {
+		const state = terminalRestoreState(this);
+		if (state.restored) return;
+		state.restored = true;
+		const waiters = state.waiters;
+		state.waiters = [];
+		for (const resolve of waiters) resolve();
+	}
+
+	/** Resolves once the terminal is restored, or after a grace period so a broken shutdown cannot wedge the worker. */
+	async waitForTerminalRestore(): Promise<void> {
+		const state = terminalRestoreState(this);
+		if (state.restored) return;
+		await new Promise<void>((resolve) => {
+			const timer = setTimeout(resolve, TERMINAL_RESTORE_GRACE_MS);
+			timer.unref();
+			state.waiters.push(() => {
+				clearTimeout(timer);
+				resolve();
+			});
+		});
+	}
 
 	switchTuiMode(mode: TuiMode, restoreProgress = true, startRenderer = true): boolean {
 		const previousUi = this.renderer;
@@ -932,8 +977,9 @@ export class InteractiveMode {
 		}
 
 		// Main interactive loop
-		while (true) {
+		while (!this.isShuttingDown) {
 			const userInput = await hostOps.getUserInput(this);
+			if (this.isShuttingDown) break;
 			try {
 				await this.session.prompt(userInput);
 			} catch (error: unknown) {
@@ -941,6 +987,11 @@ export class InteractiveMode {
 				uiHelpers.showError(this, errorMessage);
 			}
 		}
+
+		// Key handlers start shutdown() without awaiting it. Hold the loop open until the
+		// terminal restore write lands: a daemon worker swaps stdio (and drops the pushed
+		// alt-screen exit sequence) as soon as run() returns.
+		await this.waitForTerminalRestore();
 	}
 
 	async checkForPackageUpdates(): Promise<string[]> {

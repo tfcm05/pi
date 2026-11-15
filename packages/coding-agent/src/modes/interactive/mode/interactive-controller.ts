@@ -135,10 +135,12 @@ export {
 	renderProjectTrustWarningIfNeeded,
 	getUserInput,
 	rebuildChatFromMessages,
+	releaseUserInput,
 } from "./interactive-render.ts";
 
 export {
 	stop,
+	beginShutdown,
 	handleFatalRuntimeError,
 	getCrashExtensionHint,
 	recordCrash,

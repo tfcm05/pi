@@ -141,7 +141,7 @@ for (const entry of [
 	join(codingAgentDistDir, "cli.js"),
 	join(codingAgentDistDir, "index.js"),
 	join(codingAgentDistDir, "rpc-entry.js"),
-	join(codingAgentDistDir, "utils", "image-resize-worker.js"),
+	join(codingAgentDistDir, "utils", "image", "image-resize-worker.js"),
 	join(codingAgentDistDir, "extensions", "codemode", "worker.js"),
 	join(aiDistDir, "auth", "oauth", "anthropic.js"),
 ]) {
@@ -179,7 +179,7 @@ const lazyOutDir = dirname(oauthLoaderOutput);
 // file per implementation beside the code that resolves it.
 const lazyEntryPoints = {
 	anthropic: join(aiDistDir, "auth", "oauth", "anthropic.js"),
-	"image-resize-worker": join(codingAgentDistDir, "utils", "image-resize-worker.js"),
+	"image-resize-worker": join(codingAgentDistDir, "utils", "image", "image-resize-worker.js"),
 	"openai-chatgpt": join(aiDistDir, "auth", "oauth", "openai-chatgpt.js"),
 	// theme.ts: reached through theme-runtime.ts, which resolves "./theme.js" at
 	// runtime so print/rpc never evaluate chalk / cli-highlight. A variable
@@ -256,7 +256,8 @@ const cliLauncher = `#!/usr/bin/env node
 import { createRequire, enableCompileCache } from "node:module";
 
 enableCompileCache();
-createRequire(import.meta.url)("./cli-runtime.js");
+const require = createRequire(import.meta.url);
+require("./cli-runtime.js");
 `;
 writeFileSync(join(bundleDir, "cli.js"), cliLauncher);
 chmodSync(join(bundleDir, "cli.js"), 0o755);
