@@ -22,6 +22,7 @@ import {
 	getWordSegmenter,
 	isWhitespaceChar,
 	sliceByColumn,
+	truncateToWidth,
 	visibleWidth,
 } from "../utils.ts";
 import { findWordBackward, findWordForward } from "../word-navigation.ts";
@@ -245,6 +246,10 @@ export interface EditorTheme {
 export interface EditorOptions {
 	paddingX?: number;
 	autocompleteMaxVisible?: number;
+	/** Placeholder text rendered (via placeholderStyle) while the document is empty. */
+	placeholder?: string;
+	/** Style applied to placeholder text; defaults to identity. */
+	placeholderStyle?: (text: string) => string;
 }
 
 const SLASH_COMMAND_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
@@ -321,6 +326,11 @@ export class Editor implements Component, Focusable, EditorComponent {
 	// Border color (can be changed dynamically)
 	public borderColor: (str: string) => string;
 
+	/** Placeholder text rendered (via placeholderStyle) while the document is empty. */
+	public placeholder: string | undefined;
+	/** Style applied to placeholder text; defaults to identity. */
+	public placeholderStyle: (text: string) => string;
+
 	// Autocomplete support
 	private autocompleteProvider?: AutocompleteProvider;
 	private autocompleteTriggerCharacters = [...DEFAULT_AUTOCOMPLETE_TRIGGER_CHARACTERS];
@@ -381,6 +391,8 @@ export class Editor implements Component, Focusable, EditorComponent {
 		this.paddingX = Number.isFinite(paddingX) ? Math.max(0, Math.floor(paddingX)) : 0;
 		const maxVisible = options.autocompleteMaxVisible ?? 5;
 		this.autocompleteMaxVisible = Number.isFinite(maxVisible) ? Math.max(3, Math.min(20, Math.floor(maxVisible))) : 5;
+		this.placeholder = options.placeholder;
+		this.placeholderStyle = options.placeholderStyle ?? ((text) => text);
 	}
 
 	/** Set of currently valid paste IDs, for marker-aware segmentation. */
@@ -574,13 +586,28 @@ export class Editor implements Component, Focusable, EditorComponent {
 		// autocomplete (e.g. slash-command menu) is visible.
 		const emitCursorMarker = this.focused;
 
+		// Empty document — show the placeholder, fake cursor on its first grapheme.
+		const placeholderLine =
+			this.placeholder && this.state.lines.length === 1 && this.state.lines[0] === ""
+				? this.placeholder
+				: undefined;
+
 		for (const layoutLine of visibleLines) {
 			let displayText = layoutLine.text;
 			let lineVisibleWidth = visibleWidth(layoutLine.text);
 			let cursorInPadding = false;
 
 			// Add cursor if this line has it
-			if (layoutLine.hasCursor && layoutLine.cursorPos !== undefined) {
+			if (placeholderLine !== undefined && layoutLine.hasCursor) {
+				const visible = truncateToWidth(placeholderLine, layoutWidth, "");
+				const firstGrapheme = [...this.segment(visible, "grapheme")][0]?.segment ?? "";
+				const marker = emitCursorMarker ? CURSOR_MARKER : "";
+				displayText =
+					marker +
+					renderFakeCursor(this.placeholderStyle(firstGrapheme || " ")) +
+					this.placeholderStyle(visible.slice(firstGrapheme.length));
+				lineVisibleWidth = Math.max(1, visibleWidth(visible));
+			} else if (layoutLine.hasCursor && layoutLine.cursorPos !== undefined) {
 				const before = displayText.slice(0, layoutLine.cursorPos);
 				const after = displayText.slice(layoutLine.cursorPos);
 

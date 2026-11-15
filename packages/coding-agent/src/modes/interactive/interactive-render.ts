@@ -36,6 +36,7 @@ import type {
 	CacheMiss,
 	MarkdownTransformer,
 	Message,
+	Component,
 	SessionEntry,
 	ToolStatus,
 	TruncationResult,
@@ -430,6 +431,7 @@ export function renderSessionEntries(host: InteractiveRenderHost,
 ): void {
 	// Selection coordinates point into the transcript being replaced (#9311).
 	if (host.renderer instanceof TuiAltScreen) host.renderer.resetTextSelection();
+	if (entries.length > 0) clearWelcomeBlock(host);
 	renderSessionItems(host, entriesToRenderItems(host, entries), options);
 }
 
@@ -621,6 +623,24 @@ export function addCacheMissNotice(host: InteractiveRenderHost, miss: CacheMiss)
 	host.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `${label}: ${reBilled}`), 1, 0));
 }
 
+/** Empty-session welcome — one positioning line + core keys; removed on first message. */
+function mountWelcomeBlock(host: InteractiveRenderHost): void {
+	const welcome: Component[] = [
+		new Spacer(1),
+		new ThemedText(() => theme.fg("dim", `${APP_NAME} — coding agent`), 1, 0),
+		new ThemedText(() => theme.fg("dim", "/ commands · ! bash · ctrl+t thinking"), 1, 0),
+	];
+	host.welcomeComponents = welcome;
+	for (const component of welcome) host.chatContainer.addChild(component);
+}
+
+function clearWelcomeBlock(host: InteractiveRenderHost): void {
+	const welcome = host.welcomeComponents;
+	if (!welcome) return;
+	host.welcomeComponents = undefined;
+	const dropped = new Set<Component>(welcome);
+	host.chatContainer.children = host.chatContainer.children.filter((child) => !dropped.has(child));
+}
 export function renderInitialMessages(host: InteractiveRenderHost): void {
 	host.contextUiEntries = host.sessionManager.buildContextEntries();
 	host.contextUiStart = Math.max(
@@ -631,6 +651,9 @@ export function renderInitialMessages(host: InteractiveRenderHost): void {
 		updateFooter: true,
 		populateHistory: true,
 	});
+	if (host.contextUiEntries.length === 0) {
+		mountWelcomeBlock(host);
+	}
 	renderProjectTrustWarningIfNeeded(host);
 
 	// Show compaction info if session was compacted (type check works on cold stubs).

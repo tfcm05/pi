@@ -247,6 +247,8 @@ readonly settingsManager: SettingsManager;
 
 	version: string;
 
+	welcomeComponents: Component[] | undefined;
+
 	widgetContainerAbove: Container;
 
 	widgetContainerBelow: Container;
@@ -423,6 +425,7 @@ export type InteractiveRenderHost = Pick<
 	| "toolOutputExpanded"
 	| "transcriptScrollView"
 	| "ui"
+	| "welcomeComponents"
 	| "workingIndicatorOptions"
 	| "workingMessage"
 	| "workingVisible"
@@ -501,6 +504,7 @@ export type InteractiveLifecycleHost = Pick<
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
+	| "welcomeComponents"
 	| "widgetContainerAbove"
 	| "widgetContainerBelow"
 	| "workingIndicatorOptions"
@@ -584,6 +588,7 @@ export type InteractiveSelectorsHost = Pick<
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
+	| "welcomeComponents"
 	| "widgetContainerAbove"
 	| "widgetContainerBelow"
 	| "workingIndicatorOptions"
@@ -668,6 +673,7 @@ export type InteractiveEventHost = Pick<
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
+	| "welcomeComponents"
 	| "widgetContainerAbove"
 	| "widgetContainerBelow"
 	| "workingIndicatorOptions"
@@ -756,6 +762,7 @@ export type InteractiveCommandsHost = Pick<
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
+	| "welcomeComponents"
 	| "widgetContainerAbove"
 	| "widgetContainerBelow"
 	| "workingIndicatorOptions"
@@ -845,6 +852,7 @@ export type InteractiveEditorHost = Pick<
 	| "ui"
 	| "unsubscribe"
 	| "updateTerminalTitle"
+	| "welcomeComponents"
 	| "widgetContainerAbove"
 	| "widgetContainerBelow"
 	| "workingIndicatorOptions"

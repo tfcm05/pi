@@ -256,6 +256,7 @@ export class InteractiveMode {
 	defaultEditor: CustomEditor;
 	editor: ActiveEditor;
 	editorComponentFactory: EditorFactory | undefined;
+	welcomeComponents: Component[] | undefined;
 	autocompleteProvider: AutocompleteProvider | undefined;
 	autocompleteProviderWrappers: AutocompleteProviderFactory[] = [];
 	fdPath: string | undefined;
@@ -436,6 +437,7 @@ export class InteractiveMode {
 			paddingX: editorPaddingX,
 			autocompleteMaxVisible,
 			embedWorkingStatus: true,
+			placeholderStyle: (text) => theme.fg("dim", text),
 		});
 		this.editor = this.defaultEditor;
 		this.editorContainer = new Container();

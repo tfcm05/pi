@@ -66,6 +66,12 @@ export interface EditorComponent extends Component {
 	/** Border color function */
 	borderColor?: (str: string) => string;
 
+	/** Placeholder shown (via placeholderStyle) while the document is empty */
+	placeholder?: string;
+
+	/** Style applied to placeholder text (default: identity) */
+	placeholderStyle?: (text: string) => string;
+
 	/** Set horizontal padding */
 	setPaddingX?(padding: number): void;
 
