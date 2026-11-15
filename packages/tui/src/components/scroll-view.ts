@@ -31,11 +31,12 @@ export class ScrollView extends Container {
 	private currentScrollbar: ScrollViewScrollbar;
 	private readonly scrollbarHideDelayMs: number;
 	private currentScrollTop = 0;
-	private contentHeight = 0;
+	private contentHeightField = 0;
 	private currentViewportHeight = 0;
 	private followingEnd: boolean;
 	private followSuppressedAtEnd = false;
 	private requestRenderCallback: (() => void) | undefined;
+	private scrollListeners: Array<(scrollTop: number) => void> = [];
 	private transientScrollbarVisible = false;
 	private scrollbarActive = false;
 	private scrollbarHideTimer: NodeJS.Timeout | undefined;
@@ -69,6 +70,19 @@ export class ScrollView extends Container {
 		return this.currentViewportHeight;
 	}
 
+	get contentHeight(): number {
+		return this.contentHeightField;
+	}
+
+	/** Subscribe to scroll position changes (scrollTo/scrollBy/layout clamp). Returns unsubscribe. */
+	onScroll(listener: (scrollTop: number) => void): () => void {
+		this.scrollListeners.push(listener);
+		return () => {
+			const index = this.scrollListeners.indexOf(listener);
+			if (index >= 0) this.scrollListeners.splice(index, 1);
+		};
+	}
+
 	get scrollbar(): ScrollViewScrollbar {
 		return this.currentScrollbar;
 	}
@@ -76,7 +90,7 @@ export class ScrollView extends Container {
 	get isScrollbarVisible(): boolean {
 		if (this.scrollbar === "always") return this.currentViewportHeight > 0;
 		return (
-			this.scrollbar === "auto" && this.contentHeight > this.currentViewportHeight && this.transientScrollbarVisible
+			this.scrollbar === "auto" && this.contentHeightField > this.currentViewportHeight && this.transientScrollbarVisible
 		);
 	}
 
@@ -97,7 +111,7 @@ export class ScrollView extends Container {
 	}
 
 	private markScrollbarActivity(): void {
-		if (this.scrollbar !== "auto" || this.contentHeight <= this.currentViewportHeight) return;
+		if (this.scrollbar !== "auto" || this.contentHeightField <= this.currentViewportHeight) return;
 		this.transientScrollbarVisible = true;
 		if (this.scrollbarHideTimer) {
 			clearTimeout(this.scrollbarHideTimer);
@@ -126,9 +140,14 @@ export class ScrollView extends Container {
 		this.requestRenderCallback?.();
 	}
 
+
+	private emitScroll(): void {
+		const top = this.currentScrollTop;
+		for (const listener of this.scrollListeners) listener(top);
+	}
 	scrollTo(scrollTop: number, options: ScrollViewScrollToOptions = {}): void {
 		const requested = Number.isFinite(scrollTop) ? Math.trunc(scrollTop) : this.currentScrollTop;
-		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
+		const maxScrollTop = Math.max(0, this.contentHeightField - this.currentViewportHeight);
 		const next = Math.max(0, Math.min(maxScrollTop, requested));
 		const nextFollowSuppressedAtEnd = options.disableFollow === true && next === maxScrollTop;
 		const nextFollowingEnd = !nextFollowSuppressedAtEnd && this.followEnd && next === maxScrollTop;
@@ -147,12 +166,13 @@ export class ScrollView extends Container {
 		// scrollTop changes the painted window: drop this entry (and ancestors); descendants stay.
 		markComponentDirty(this);
 		this.requestRenderCallback?.();
+		if (moved) this.emitScroll();
 	}
 
 	scrollBy(lines: number): number {
 		const requested = Number.isFinite(lines) ? Math.trunc(lines) : 0;
 		if (requested === 0) return 0;
-		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
+		const maxScrollTop = Math.max(0, this.contentHeightField - this.currentViewportHeight);
 		const start = this.followingEnd ? maxScrollTop : this.currentScrollTop;
 		const next = Math.max(0, Math.min(maxScrollTop, start + requested));
 		const moved = next - start;
@@ -165,25 +185,27 @@ export class ScrollView extends Container {
 			markComponentDirty(this); // see scrollTo
 			this.requestRenderCallback?.();
 		}
+		if (moved !== 0) this.emitScroll();
 		return requested - moved;
 	}
 
 	scrollToStart(): void {
 		const changed =
 			this.currentScrollTop !== 0 ||
-			this.followingEnd !== (this.followEnd && this.contentHeight <= this.currentViewportHeight);
+			this.followingEnd !== (this.followEnd && this.contentHeightField <= this.currentViewportHeight);
 		this.currentScrollTop = 0;
-		this.followingEnd = this.followEnd && this.contentHeight <= this.currentViewportHeight;
+		this.followingEnd = this.followEnd && this.contentHeightField <= this.currentViewportHeight;
 		this.followSuppressedAtEnd = false;
 		if (changed) {
 			this.markScrollbarActivity();
 			markComponentDirty(this); // see scrollTo
 			this.requestRenderCallback?.();
+			this.emitScroll();
 		}
 	}
 
 	scrollToEnd(): void {
-		const next = Math.max(0, this.contentHeight - this.currentViewportHeight);
+		const next = Math.max(0, this.contentHeightField - this.currentViewportHeight);
 		const changed = this.currentScrollTop !== next || this.followingEnd !== this.followEnd;
 		this.currentScrollTop = next;
 		this.followingEnd = this.followEnd;
@@ -192,20 +214,21 @@ export class ScrollView extends Container {
 			this.markScrollbarActivity();
 			markComponentDirty(this); // see scrollTo
 			this.requestRenderCallback?.();
+			this.emitScroll();
 		}
 	}
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {
-		this.contentHeight = Math.max(0, Math.floor(contentHeight));
+		this.contentHeightField = Math.max(0, Math.floor(contentHeight));
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));
 		this.requestRenderCallback = requestRender;
-		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
+		const maxScrollTop = Math.max(0, this.contentHeightField - this.currentViewportHeight);
 		if (this.followingEnd) this.currentScrollTop = maxScrollTop;
 		else this.currentScrollTop = Math.max(0, Math.min(this.currentScrollTop, maxScrollTop));
 		if (this.currentScrollTop < maxScrollTop) this.followSuppressedAtEnd = false;
 		if (this.followEnd && this.currentScrollTop === maxScrollTop && !this.followSuppressedAtEnd) {
 			this.followingEnd = true;
 		}
-		if (this.contentHeight <= this.currentViewportHeight) this.hideTransientScrollbar();
+		if (this.contentHeightField <= this.currentViewportHeight) this.hideTransientScrollbar();
 	}
 
 	override addChild(_component: Component): void {

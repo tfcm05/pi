@@ -18,6 +18,8 @@ export function serializeSessionBranch(
 		timestamp,
 		cwd: sessionManager.getCwd(),
 	};
+	// getBranch() keeps cold stubs resident-light; export needs full payloads.
+	sessionManager.hydrateAll("export");
 	const entries: object[] = [header];
 	let parentId: string | null = null;
 	for (const entry of sessionManager.getBranch()) {

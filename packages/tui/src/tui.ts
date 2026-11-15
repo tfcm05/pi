@@ -1274,6 +1274,12 @@ export abstract class TuiBase extends Container implements TUI {
 				return;
 			}
 			this.focusedComponent.handleInput(data);
+			// Input implies the focused node may have changed. Extension ui.custom
+			// often returns a plain {render,invalidate,handleInput} whose invalidate
+			// only dirties an unlinked inner Container/SelectList — mark the focused
+			// component itself so retained cache cannot keep the pre-input frame
+			// (e.g. /workflows-models tier SelectList appears frozen).
+			markComponentDirty(this.focusedComponent);
 			this.focusedComponent.invalidate();
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.

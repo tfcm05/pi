@@ -627,6 +627,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_entries": {
 				const sessionManager = session.sessionManager;
+				sessionManager.hydrateAll("rpc.get_entries");
 				let entries = sessionManager.getEntries();
 				if (command.since !== undefined) {
 					const sinceIndex = entries.findIndex((e) => e.id === command.since);

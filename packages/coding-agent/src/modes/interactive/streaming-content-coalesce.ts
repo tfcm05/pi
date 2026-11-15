@@ -51,22 +51,29 @@ function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
 
 /**
  * Holds the latest streaming snapshot and rebuilds it on one frame.
- * `defer` keeps the newest state and asks for a render at most once per interval.
- * `flush` and `applyIfDirty` rebuild immediately. `drop` forgets a pending frame.
+ * `defer` keeps the newest state, marks the owner dirty, and asks for a render at most
+ * once per interval. Under retained cache, markDirty is required so the next frame
+ * actually calls `render` → `applyIfDirty`. `flush` / `applyIfDirty` rebuild immediately.
+ * `drop` forgets a pending frame.
  */
 export class DeferredDisplay {
 	private dirty = false;
 	private painting = false;
 	private readonly paint: StreamingContentCoalescer;
 	private readonly apply: () => void;
+	private readonly markDirty: () => void;
 
-	constructor(requestRender: () => void, apply: () => void) {
+	constructor(requestRender: () => void, apply: () => void, markDirty: () => void) {
 		this.apply = apply;
+		this.markDirty = markDirty;
 		this.paint = new StreamingContentCoalescer(requestRender);
 	}
 
 	defer(): void {
 		this.dirty = true;
+		// Retained cache skips render() unless this component is dirty; without markDirty,
+		// a bare requestRender leaves applyIfDirty unreachable and streaming rows freeze.
+		this.markDirty();
 		this.paint.schedule();
 	}
 

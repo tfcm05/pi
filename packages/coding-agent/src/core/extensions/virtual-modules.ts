@@ -7,9 +7,36 @@ import * as bundledPiTui from "pi-tui";
 import * as bundledTypebox from "typebox";
 import * as bundledTypeboxCompile from "typebox/compile";
 import * as bundledTypeboxValue from "typebox/value";
-// This import is safe because loader.ts exports are not re-exported from index.ts.
-// Extensions can therefore import from pi-coding-agent.
-import * as bundledPiCodingAgent from "../../index.ts";
+
+/**
+ * Host `pi-coding-agent` namespace for extensions.
+ *
+ * Do **not** statically import `../../index.ts` here: index re-exports loader
+ * (`discoverAndLoadExtensions`, …), and loader lazily imports this file for
+ * `VIRTUAL_MODULES`. A static index import recreates
+ * virtual-modules → index → loader → virtual-modules, which under jiti
+ * (`moduleCache: false`) / some bundlers can surface as
+ * `Maximum call stack size exceeded` when extensions resolve
+ * `@earendil-works/pi-coding-agent`.
+ *
+ * `bindCodingAgentModule` is called from `getVirtualModules()` after both sides
+ * have finished evaluating, using the already-loaded host index.
+ */
+let bundledPiCodingAgent: object | undefined;
+
+/** Bind the host coding-agent namespace once the host graph is ready. */
+export function bindCodingAgentModule(moduleNamespace: object): void {
+	bundledPiCodingAgent = moduleNamespace;
+}
+
+function codingAgentModule(): object {
+	if (!bundledPiCodingAgent) {
+		throw new Error(
+			"pi-coding-agent virtual module is not bound yet; load extensions through the host loader",
+		);
+	}
+	return bundledPiCodingAgent;
+}
 
 /** Modules available to extensions in source and compiled binary runtimes. */
 export const VIRTUAL_MODULES: Record<string, unknown> = {
@@ -29,13 +56,25 @@ export const VIRTUAL_MODULES: Record<string, unknown> = {
 	"pi-ai/models": bundledPiAiModels,
 	"pi-ai/oauth": bundledPiAiOauth,
 	"pi-ai/providers/all": bundledPiAiProviders,
-	"pi-coding-agent": bundledPiCodingAgent,
-	"@mariozechner/pi-agent-core": bundledPiAgentCore,
-	"@mariozechner/pi-tui": bundledPiTui,
-	"@mariozechner/pi-ai": bundledPiAiCompat,
-	"@mariozechner/pi-ai/compat": bundledPiAiCompat,
-	"@mariozechner/pi-ai/models": bundledPiAiModels,
-	"@mariozechner/pi-ai/oauth": bundledPiAiOauth,
-	"@mariozechner/pi-ai/providers/all": bundledPiAiProviders,
-	"@mariozechner/pi-coding-agent": bundledPiCodingAgent,
+	// Compat for extensions still importing the pre-unscoped fork package names.
+	"@earendil-works/pi-agent-core": bundledPiAgentCore,
+	"@earendil-works/pi-tui": bundledPiTui,
+	"@earendil-works/pi-ai": bundledPiAiCompat,
+	"@earendil-works/pi-ai/compat": bundledPiAiCompat,
+	"@earendil-works/pi-ai/models": bundledPiAiModels,
+	"@earendil-works/pi-ai/oauth": bundledPiAiOauth,
+	"@earendil-works/pi-ai/providers/all": bundledPiAiProviders,
 };
+
+// Lazy own-properties so `key in VIRTUAL_MODULES` / Object.keys stay correct,
+// while the value is only read after bindCodingAgentModule.
+Object.defineProperty(VIRTUAL_MODULES, "pi-coding-agent", {
+	enumerable: true,
+	configurable: true,
+	get: codingAgentModule,
+});
+Object.defineProperty(VIRTUAL_MODULES, "@earendil-works/pi-coding-agent", {
+	enumerable: true,
+	configurable: true,
+	get: codingAgentModule,
+});

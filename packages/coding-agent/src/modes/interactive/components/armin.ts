@@ -2,7 +2,7 @@
  * Armin says hi! A fun easter egg with animated XBM art.
  */
 
-import type { Component, TUI } from "pi-tui";
+import { type Component, markComponentDirty, type TUI } from "pi-tui";
 import { theme } from "../theme/theme.ts";
 
 // XBM image: 31x36 pixels, LSB first, 1=background, 0=foreground
@@ -83,6 +83,7 @@ export class ArminComponent implements Component {
 
 	invalidate(): void {
 		this.cachedWidth = 0;
+		markComponentDirty(this);
 	}
 
 	render(width: number): string[] {
@@ -376,6 +377,8 @@ export class ArminComponent implements Component {
 
 	private updateDisplay(): void {
 		this.gridVersion++;
+		// Animation ticks must dirty the retained cache; requestRender alone keeps a stale frame.
+		markComponentDirty(this);
 	}
 
 	dispose(): void {

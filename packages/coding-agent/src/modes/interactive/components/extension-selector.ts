@@ -3,7 +3,7 @@
  * Displays a list of string options with keyboard navigation.
  */
 
-import { Container, getKeybindings, Spacer, Text, type TUI } from "pi-tui";
+import { Container, type Focusable, getKeybindings, Spacer, Text, type TUI } from "pi-tui";
 import { theme } from "../theme/theme.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -16,7 +16,7 @@ export interface ExtensionSelectorOptions {
 	description?: string;
 }
 
-export class ExtensionSelectorComponent extends Container {
+export class ExtensionSelectorComponent extends Container implements Focusable {
 	private options: string[];
 	private selectedIndex = 0;
 	private listContainer: Container;
@@ -26,6 +26,13 @@ export class ExtensionSelectorComponent extends Container {
 	private baseTitle: string;
 	private countdown: CountdownTimer | undefined;
 	private onToggleToolsExpanded: (() => void) | undefined;
+	private _focused = false;
+	get focused(): boolean {
+		return this._focused;
+	}
+	set focused(value: boolean) {
+		this._focused = value;
+	}
 
 	constructor(
 		title: string,
@@ -91,6 +98,9 @@ export class ExtensionSelectorComponent extends Container {
 				: `  ${theme.fg("text", this.options[i])}`;
 			this.listContainer.addChild(new Text(text, 1, 0));
 		}
+		// Structural child churn dirties listContainer; also mark this shell so retained
+		// cache never depends solely on the post-handleInput focused invalidate.
+		this.invalidate();
 	}
 
 	handleInput(keyData: string): void {

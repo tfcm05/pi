@@ -4,6 +4,7 @@ import {
 	Container,
 	getCapabilities,
 	Image,
+	markComponentDirty,
 	MouseRegion,
 	Spacer,
 	Text,
@@ -89,6 +90,7 @@ export class ToolExecutionComponent extends Container {
 			() => {
 				this.updateDisplay();
 			},
+			() => markComponentDirty(this),
 		);
 		this.cwd = cwd;
 

@@ -2,7 +2,7 @@
  * Component for displaying bash command execution with streaming output.
  */
 
-import { Container, Loader, Spacer, Text, type TUI } from "pi-tui";
+import { Container, Loader, markComponentDirty, Spacer, Text, type TUI } from "pi-tui";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -46,6 +46,7 @@ export class BashExecutionComponent extends Container {
 			() => {
 				this.updateDisplay();
 			},
+			() => markComponentDirty(this),
 		);
 		const borderColor = (str: string) => theme.fg(this.colorKey, str);
 

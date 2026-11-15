@@ -40,22 +40,24 @@ export class Text implements Component {
 
 	setText(text: string): void {
 		this.text = text;
-		this.invalidate();
+		// Mark dirty directly — do not call polymorphic invalidate().
+		// Loader.invalidate → updateDisplay → setText would otherwise recurse.
+		markComponentDirty(this);
 	}
 
 	setCustomBgFn(customBgFn?: (text: string) => string): void {
 		this.customBgFn = customBgFn;
-		this.invalidate();
+		markComponentDirty(this);
 	}
 
 	setOverflow(overflow: TextOverflow): void {
 		this.overflow = overflow;
-		this.invalidate();
+		markComponentDirty(this);
 	}
 
 	setPaddingX(paddingX: number): void {
 		this.paddingX = paddingX;
-		this.invalidate();
+		markComponentDirty(this);
 	}
 
 	invalidate(): void {

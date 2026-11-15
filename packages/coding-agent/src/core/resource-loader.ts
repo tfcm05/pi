@@ -50,15 +50,15 @@ export interface ResourceLoaderReloadOptions {
 	resolveProjectTrust?: (input: { extensionsResult: LoadExtensionsResult }) => Promise<boolean>;
 }
 
-const HOST_PROVIDED_EXTENSION_PACKAGES = new Set([
+export const HOST_PROVIDED_EXTENSION_PACKAGES = new Set([
 	"pi-agent-core",
 	"pi-ai",
 	"pi-coding-agent",
 	"pi-tui",
-	"@mariozechner/pi-agent-core",
-	"@mariozechner/pi-ai",
-	"@mariozechner/pi-coding-agent",
-	"@mariozechner/pi-tui",
+	"@earendil-works/pi-agent-core",
+	"@earendil-works/pi-ai",
+	"@earendil-works/pi-coding-agent",
+	"@earendil-works/pi-tui",
 	"@sinclair/typebox",
 	"typebox",
 ]);

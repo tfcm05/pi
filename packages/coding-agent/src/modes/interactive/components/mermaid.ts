@@ -1,14 +1,36 @@
 import { Marked, type Token } from "pi-tui";
-import { type MermaidArt, render, type Span } from "grok-mermaid";
+import type { MermaidArt, Span } from "grok-mermaid";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import type { MermaidRenderingMode } from "../../../core/settings-manager.ts";
 import type { Theme } from "../theme/theme.ts";
 
 const markdownParser = new Marked();
 
+type GrokMermaid = typeof import("grok-mermaid");
+let grokMermaid: GrokMermaid | undefined;
+let grokMermaidLoading: Promise<GrokMermaid> | undefined;
+
+function ensureGrokMermaid(): GrokMermaid | undefined {
+	if (grokMermaid) return grokMermaid;
+	void ensureGrokMermaidLoaded();
+	return undefined;
+}
+
+/** Awaitable warm-up for tests / first paint. */
+export async function ensureGrokMermaidLoaded(): Promise<GrokMermaid> {
+	if (grokMermaid) return grokMermaid;
+	grokMermaidLoading ??= import("grok-mermaid").then((mod) => {
+		grokMermaid = mod;
+		return mod;
+	});
+	return grokMermaidLoading;
+}
+
 interface MermaidTransformerOptions {
 	getMode: () => MermaidRenderingMode;
 	theme?: Theme;
+	/** Called when the mermaid chunk finishes loading so callers can re-render. */
+	onReady?: () => void;
 }
 
 function isMermaid(token: Token): token is Token & { type: "code"; text: string; lang?: string } {
@@ -68,11 +90,17 @@ export function createMermaidMarkdownTransformer(options: MermaidTransformerOpti
 			return markdown;
 		}
 
+		const mermaid = ensureGrokMermaid();
+		if (!mermaid) {
+			void grokMermaidLoading?.then(() => options.onReady?.());
+			return markdown;
+		}
+
 		return markdownParser
 			.lexer(markdown)
 			.map((token) => {
 				if (!isMermaid(token)) return token.raw;
-				const art = render(token.text);
+				const art = mermaid.render(token.text);
 				if (!art || art.width > context.availableWidth) return token.raw;
 				if (!context.isStreaming && art.warnings.length > 0) {
 					const suffix = art.warnings.length > 1 ? ` (+${art.warnings.length - 1} more)` : "";

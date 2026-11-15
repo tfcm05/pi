@@ -1,5 +1,5 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { type Component, markComponentDirty, truncateToWidth, visibleWidth } from "pi-tui";
+import { type Component, markAlwaysDirty, markComponentDirty, truncateToWidth, visibleWidth } from "pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import type { ContextUsage } from "../../../core/extensions/types.ts";
@@ -68,6 +68,9 @@ export class FooterComponent implements Component {
 	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider) {
 		this.session = session;
 		this.footerData = footerData;
+		// Live status bar: model / context % / git / extension statuses. Retained cache
+		// without alwaysDirty left switches frozen until an unrelated full paint.
+		markAlwaysDirty(this);
 	}
 
 	setSession(session: AgentSession): void {
@@ -79,8 +82,9 @@ export class FooterComponent implements Component {
 		this.invalidate();
 	}
 
-	/** Mark footer dirty so the next paint picks up provider/session changes. */
+	/** Drop retained lines + sessionStats so the next paint re-reads live state. */
 	invalidate(): void {
+		this.sessionStats = undefined;
 		markComponentDirty(this);
 	}
 

@@ -10,6 +10,7 @@ import {
 	type Focusable,
 	getKeybindings,
 	Input,
+	markComponentDirty,
 	matchesKey,
 	Spacer,
 	truncateToWidth,
@@ -201,9 +202,12 @@ class ConfigSelectorHeader implements Component {
 
 	setWriteScope(writeScope: ConfigWriteScope): void {
 		this.writeScope = writeScope;
+		this.invalidate();
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		markComponentDirty(this);
+	}
 
 	render(width: number): string[] {
 		const title = theme.bold(this.writeScope === "project" ? "Project Local Resources" : "Global Resources");
@@ -278,6 +282,7 @@ class ResourceList implements Component, Focusable {
 		this.writeScope = writeScope;
 		this.buildFlatList();
 		this.filterItems(this.searchInput.getValue());
+		this.invalidate();
 	}
 
 	private get groups(): ResourceGroup[] {
@@ -387,13 +392,17 @@ class ResourceList implements Component, Focusable {
 				const found = subgroup.items.find((i) => i.path === item.path && i.resourceType === item.resourceType);
 				if (found) {
 					found.enabled = enabled;
+					this.invalidate();
 					return;
 				}
 			}
 		}
+		this.invalidate();
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		markComponentDirty(this);
+	}
 
 	render(width: number): string[] {
 		const lines: string[] = [];
@@ -462,10 +471,12 @@ class ResourceList implements Component, Focusable {
 
 		if (kb.matches(data, "tui.select.up")) {
 			this.selectedIndex = this.findNextItem(this.selectedIndex, -1);
+			this.invalidate();
 			return;
 		}
 		if (kb.matches(data, "tui.select.down")) {
 			this.selectedIndex = this.findNextItem(this.selectedIndex, 1);
+			this.invalidate();
 			return;
 		}
 		if (kb.matches(data, "tui.select.pageUp")) {
@@ -477,6 +488,7 @@ class ResourceList implements Component, Focusable {
 			if (target < this.filteredItems.length) {
 				this.selectedIndex = target;
 			}
+			this.invalidate();
 			return;
 		}
 		if (kb.matches(data, "tui.select.pageDown")) {
@@ -488,6 +500,7 @@ class ResourceList implements Component, Focusable {
 			if (target >= 0) {
 				this.selectedIndex = target;
 			}
+			this.invalidate();
 			return;
 		}
 		if (kb.matches(data, "tui.select.cancel")) {
@@ -517,6 +530,7 @@ class ResourceList implements Component, Focusable {
 		// Pass to search input
 		this.searchInput.handleInput(data);
 		this.filterItems(this.searchInput.getValue());
+		this.invalidate();
 	}
 
 	private toggleResource(item: ResourceItem): boolean | undefined {

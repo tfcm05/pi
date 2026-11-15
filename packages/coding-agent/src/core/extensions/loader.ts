@@ -56,7 +56,14 @@ function getCreateJiti(): Promise<typeof createJiti> {
 let virtualModulesPromise: Promise<Record<string, unknown>> | undefined;
 
 function getVirtualModules(): Promise<Record<string, unknown>> {
-	virtualModulesPromise ??= import("./virtual-modules.ts").then((module) => module.VIRTUAL_MODULES);
+	virtualModulesPromise ??= (async () => {
+		const virtual = await import("./virtual-modules.ts");
+		// Bind after virtual-modules finished evaluating — never statically
+		// import index from virtual-modules (index re-exports this loader).
+		const host = await import("../../index.ts");
+		virtual.bindCodingAgentModule(host);
+		return virtual.VIRTUAL_MODULES;
+	})();
 	return virtualModulesPromise;
 }
 
@@ -65,10 +72,22 @@ function getVirtualModules(): Promise<Record<string, unknown>> {
  * In compiled binary mode, virtualModules is used instead.
  */
 let _aliases: Record<string, string> | null = null;
+let _aliasesBuilding = false;
 
-function getAliases(): Record<string, string> {
+export function getAliases(): Record<string, string> {
 	if (_aliases) return _aliases;
+	if (_aliasesBuilding) {
+		throw new Error("getAliases re-entered while building extension aliases");
+	}
+	_aliasesBuilding = true;
+	try {
+		return buildAliases();
+	} finally {
+		_aliasesBuilding = false;
+	}
+}
 
+function buildAliases(): Record<string, string> {
 	const __dirname = path.dirname(fileURLToPath(import.meta.url));
 	const packageIndex = path.resolve(__dirname, "../..", "index.js");
 
@@ -108,14 +127,15 @@ function getAliases(): Record<string, string> {
 		"pi-ai/models": piAiModelsEntry,
 		"pi-ai/oauth": piAiOauthEntry,
 		"pi-ai": piAiCompatEntry,
-		"@mariozechner/pi-coding-agent": piCodingAgentEntry,
-		"@mariozechner/pi-agent-core": piAgentCoreEntry,
-		"@mariozechner/pi-tui": piTuiEntry,
-		"@mariozechner/pi-ai/providers/all": piAiProvidersEntry,
-		"@mariozechner/pi-ai/compat": piAiCompatEntry,
-		"@mariozechner/pi-ai/models": piAiModelsEntry,
-		"@mariozechner/pi-ai/oauth": piAiOauthEntry,
-		"@mariozechner/pi-ai": piAiCompatEntry,
+		// Compat for extensions still importing the pre-unscoped fork package names.
+		"@earendil-works/pi-coding-agent": piCodingAgentEntry,
+		"@earendil-works/pi-agent-core": piAgentCoreEntry,
+		"@earendil-works/pi-tui": piTuiEntry,
+		"@earendil-works/pi-ai/providers/all": piAiProvidersEntry,
+		"@earendil-works/pi-ai/compat": piAiCompatEntry,
+		"@earendil-works/pi-ai/models": piAiModelsEntry,
+		"@earendil-works/pi-ai/oauth": piAiOauthEntry,
+		"@earendil-works/pi-ai": piAiCompatEntry,
 		typebox: typeboxEntry,
 		"typebox/compile": typeboxCompileEntry,
 		"typebox/value": typeboxValueEntry,

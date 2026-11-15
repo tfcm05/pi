@@ -644,23 +644,41 @@ export function getTerminalTheme(): TerminalTheme {
 // Global Theme Instance
 // ============================================================================
 
-// Use globalThis to share theme across module loaders (node + jiti in dev mode)
-const THEME_KEY = Symbol.for("pi-coding-agent:theme");
-const THEME_KEY_OLD = Symbol.for("@mariozechner/pi-coding-agent:theme");
+// Use globalThis to share theme across module loaders (node + jiti in dev mode).
+// Keep every historical Symbol.for key in sync: native ESM from published
+// extensions (e.g. pi-dynamic-workflows/dist/workflow.js) may resolve a peer
+// copy that still reads the scoped key, while this fork's host writes the
+// unscoped one after the package rename.
+const THEME_KEYS = [
+	Symbol.for("pi-coding-agent:theme"),
+	Symbol.for("@earendil-works/pi-coding-agent:theme"),
+	Symbol.for("@mariozechner/pi-coding-agent:theme"),
+] as const;
+
+function readGlobalTheme(): Theme | undefined {
+	const g = globalThis as Record<symbol, Theme | undefined>;
+	for (const key of THEME_KEYS) {
+		const t = g[key];
+		if (t) return t;
+	}
+	return undefined;
+}
 
 // Export theme as a getter that reads from globalThis
 // This ensures all module instances (node, jiti) see the same theme
 export const theme: Theme = new Proxy({} as Theme, {
 	get(_target, prop) {
-		const t = (globalThis as Record<symbol, Theme>)[THEME_KEY];
+		const t = readGlobalTheme();
 		if (!t) throw new Error("Theme not initialized. Call initTheme() first.");
 		return (t as unknown as Record<string | symbol, unknown>)[prop];
 	},
 });
 
 function setGlobalTheme(t: Theme): void {
-	(globalThis as Record<symbol, Theme>)[THEME_KEY] = t;
-	(globalThis as Record<symbol, Theme>)[THEME_KEY_OLD] = t;
+	const g = globalThis as Record<symbol, Theme>;
+	for (const key of THEME_KEYS) {
+		g[key] = t;
+	}
 }
 
 let currentThemeName: string | undefined;

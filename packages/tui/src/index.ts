@@ -117,7 +117,8 @@ export { getNativeClipboard, type NativeClipboard } from "./native-platform.ts";
 export { oklabToOkhslLightness } from "./oklab.ts";
 // Program status reporting (OSC 7501)
 export { formatProgramStatus, type ProgramStatus } from "./program-status.ts";
-export { markComponentDirty } from "./render-context.ts";
+export { componentParent, linkComponentParent } from "./component-tree.ts";
+export { markAlwaysDirty, markComponentDirty } from "./render-context.ts";
 // Input buffering for batch splitting
 export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "./stdin-buffer.ts";
 // Terminal interface and implementations

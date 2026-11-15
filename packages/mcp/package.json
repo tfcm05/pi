@@ -38,11 +38,11 @@
 		"model-context-protocol",
 		"client"
 	],
-	"author": "Earendil Works",
+	"author": "xizheTang",
 	"license": "MIT",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/earendil-works/pi.git",
+		"url": "git+https://github.com/tfcm05/pi.git",
 		"directory": "packages/mcp"
 	},
 	"engines": {

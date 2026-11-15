@@ -238,9 +238,11 @@ export class SettingsList implements Component {
 		if (kb.matches(data, "tui.select.up")) {
 			if (displayItems.length === 0) return;
 			this.selectedIndex = wrapStep(this.selectedIndex, displayItems.length, -1);
+			this.invalidate();
 		} else if (kb.matches(data, "tui.select.down")) {
 			if (displayItems.length === 0) return;
 			this.selectedIndex = wrapStep(this.selectedIndex, displayItems.length, 1);
+			this.invalidate();
 		} else if (
 			kb.matches(data, "tui.select.confirm") ||
 			(data === " " && (!this.searchEnabled || this.searchInput?.getValue().length === 0))

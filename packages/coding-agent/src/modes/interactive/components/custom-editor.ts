@@ -1,4 +1,12 @@
-import { Editor, type EditorOptions, type EditorTheme, type TUI, visibleWidth } from "pi-tui";
+import {
+	componentParent,
+	Editor,
+	type EditorOptions,
+	type EditorTheme,
+	linkComponentParent,
+	type TUI,
+	visibleWidth,
+} from "pi-tui";
 import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
 import type { StatusIndicator } from "./status-indicator.ts";
 
@@ -30,7 +38,17 @@ export class CustomEditor extends Editor {
 	}
 
 	setWorkingStatusIndicator(indicator: StatusIndicator | undefined): void {
+		const previous = this.workingStatusIndicator;
+		if (previous && componentParent(previous) === this) {
+			linkComponentParent(previous, undefined);
+		}
 		this.workingStatusIndicator = indicator;
+		// Embedded status is painted inside this editor, not mounted as a tree child.
+		// Link it for retained dirty bubbling so spinner ticks redraw the border.
+		if (indicator) {
+			linkComponentParent(indicator, this);
+		}
+		this.invalidate();
 	}
 
 	protected override renderTopBorder(width: number, hiddenLineCount: number): string {

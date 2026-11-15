@@ -32,7 +32,6 @@ import { combineUsage } from "../../core/usage-totals.ts";
 import { writeOutputFile } from "../../utils/output-files.ts";
 import { Bm25Ranker, createToolSearchDocument, DEFAULT_TOOL_SEARCH_LIMIT } from "../tool-search/tool.ts";
 import {
-	CODEMODE_DOCS_PATH,
 	CODEMODE_STORE_ENTRY_TYPE,
 	type CodemodeModelRuntime,
 	type CodemodeNestedCall,
@@ -176,7 +175,7 @@ const CLASSIFIER_CONTEXT_SHAPE =
 function checkClassifierContext(context: unknown): ClassifierContext {
 	const fail = (problem: string) =>
 		new Error(
-			`models.classify() ${problem}. Expected context: ${CLASSIFIER_CONTEXT_SHAPE}. See "Classify" in ${CODEMODE_DOCS_PATH}.`,
+			`models.classify() ${problem}. Expected context: ${CLASSIFIER_CONTEXT_SHAPE}.`,
 		);
 	if (typeof context !== "object" || context === null || Array.isArray(context)) {
 		throw fail(`expects a context object as its second argument, got ${describeValue(context)}`);
@@ -238,7 +237,7 @@ function checkClassifierContext(context: unknown): ClassifierContext {
 function checkImagesContext(context: unknown): ImagesContext {
 	const fail = (problem: string) =>
 		new Error(
-			`models.generateImages() ${problem}. Expected context: { input: [{ type: "text", text: <prompt> }, ...optional { type: "image", data: <base64>, mimeType } references] }. See "Generate images" in ${CODEMODE_DOCS_PATH}.`,
+			`models.generateImages() ${problem}. Expected context: { input: [{ type: "text", text: <prompt> }, ...optional { type: "image", data: <base64>, mimeType } references] }.`,
 		);
 	if (typeof context !== "object" || context === null || Array.isArray(context)) {
 		throw fail(`expects a context object as its second argument, got ${describeValue(context)}`);
@@ -735,7 +734,7 @@ function createDiscoveryGlobals(
 }
 
 /**
- * `models.*` for scripts: the model registry methods documented in docs/codemode.md.
+ * `models.*` for scripts: classifiers and image generation on the model registry.
  * Classifier and image calls appear as nested call rows so the renderer shows them, and their usage
  * goes to `addUsage`. Rows show only the model, never prompts or image data.
  */

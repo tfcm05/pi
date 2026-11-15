@@ -32,11 +32,11 @@
 		"transport",
 		"state-management"
 	],
-	"author": "Mario Zechner",
+	"author": "xizheTang",
 	"license": "MIT",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/earendil-works/pi.git",
+		"url": "git+https://github.com/tfcm05/pi.git",
 		"directory": "packages/agent"
 	},
 	"engines": {

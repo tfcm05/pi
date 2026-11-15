@@ -46,6 +46,8 @@ import {
 	type TUI,
 	TuiAltScreen,
 	TuiMainScreen,
+	markAlwaysDirty,
+	markComponentDirty,
 	visibleWidth,
 } from "pi-tui";
 import chalk from "chalk";
@@ -241,6 +243,14 @@ class BuiltInHeader extends ExpandableText {}
 
 type ExtensionDialogComponent = Component & { dispose?(): void };
 
+type EditorSlotDialog = {
+	component: ExtensionDialogComponent;
+	/** Keyboard focus target; defaults to component (built-in selectors may focus an inner list). */
+	focus?: Component;
+	blocked: BlockedStatus | undefined;
+	dispose?: () => void;
+};
+
 type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
@@ -426,6 +436,14 @@ export class InteractiveMode {
 	private chatContainer: Container;
 	private documentContainer: Container;
 	private transcriptScrollView: TuiLayouts.ScrollView | undefined;
+	private unsubscribeTranscriptScroll: (() => void) | undefined;
+	/** Full compaction-aware context; UI mounts a tail window and prepends on scroll-up. */
+	private contextUiEntries: SessionEntry[] = [];
+	private contextUiStart = 0;
+	private contextUiLoadingOlder = false;
+	private static readonly CONTEXT_UI_INITIAL_ENTRIES = 48;
+	private static readonly CONTEXT_UI_PAGE_ENTRIES = 24;
+	private static readonly CONTEXT_UI_SCROLL_LOAD_LINES = 8;
 	private fullscreenLayoutRoot: Component | undefined;
 	private pendingMessagesContainer: Container;
 	private statusContainer: Container;
@@ -436,8 +454,6 @@ export class InteractiveMode {
 	private autocompleteProviderWrappers: AutocompleteProviderFactory[] = [];
 	private fdPath: string | undefined;
 	private editorContainer: Container;
-	private activeSelectorToken?: object;
-	private activeSelectorDispose?: () => void;
 	private footer: FooterComponent;
 	private footerContainer: Container;
 	private footerDataProvider: FooterDataProvider;
@@ -487,6 +503,7 @@ export class InteractiveMode {
 	private readonly mermaidMarkdownTransformer: MarkdownTransformer = createMermaidMarkdownTransformer({
 		getMode: () => this.settingsManager.getMermaidRenderingMode(),
 		theme,
+		onReady: () => this.ui?.requestRender(),
 	});
 
 	// Skill commands: command name -> skill file path
@@ -528,7 +545,7 @@ export class InteractiveMode {
 	// Extension UI state
 	// Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
 	// The last entry is visible; see pushExtensionDialog().
-	private extensionDialogs: Array<{ component: ExtensionDialogComponent; blocked: BlockedStatus | undefined }> = [];
+	private extensionDialogs: EditorSlotDialog[] = [];
 	private extensionTerminalInputSubscriptions = new Set<{
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined;
 		unsubscribe: () => void;
@@ -805,11 +822,15 @@ export class InteractiveMode {
 	}
 
 	private mountInteractiveTui(tui: TuiMainScreen | TuiAltScreen, components: readonly Component[]): void {
-		for (const component of components) tui.addChild(component);
 		if (TuiLayouts.isViewportTUI(tui)) {
 			if (!this.fullscreenLayoutRoot) throw new Error("Fullscreen layout is not initialized");
+			// Fullscreen paints through layoutRoot. Do not addChild the same nodes onto the TUI:
+			// that reparents them off the VStack and breaks retained dirty bubbling (typed text
+			// never redraws). setLayoutRoot relinks the layout tree onto the TUI root.
 			tui.setLayoutRoot(this.fullscreenLayoutRoot);
+			return;
 		}
+		for (const component of components) tui.addChild(component);
 	}
 
 	private stopInteractiveTui(fullscreenExitOutput: FullscreenExitOutput): void {
@@ -826,7 +847,19 @@ export class InteractiveMode {
 		if (mode === previousUi.mode) return true;
 		if (previousUi.hasOverlayEntries) return false;
 
-		const components = [...previousUi.children];
+		// Fullscreen keeps nodes under layoutRoot, so previousUi.children may be empty.
+		const components =
+			previousUi.children.length > 0
+				? [...previousUi.children]
+				: [
+						this.documentContainer,
+						this.pendingMessagesContainer,
+						this.statusContainer,
+						this.widgetContainerAbove,
+						this.editorContainer,
+						this.widgetContainerBelow,
+						this.footerContainer,
+					];
 		const focus = previousUi.getFocusedComponent();
 		const terminal = previousUi.terminal;
 		const showHardwareCursor = previousUi.getShowHardwareCursor();
@@ -909,6 +942,10 @@ export class InteractiveMode {
 		});
 		this.transcriptScrollView = viewport.transcript;
 		this.fullscreenLayoutRoot = viewport.root;
+		this.unsubscribeTranscriptScroll?.();
+		this.unsubscribeTranscriptScroll = viewport.transcript.onScroll((scrollTop: number) => {
+			this.onTranscriptScroll(scrollTop);
+		});
 		this.mountInteractiveTui(this.renderer, [
 			this.documentContainer,
 			this.pendingMessagesContainer,
@@ -1025,11 +1062,9 @@ export class InteractiveMode {
 		this.setupEditorSubmitHandler();
 		this.ui.requestRender();
 
-		// Initialize extensions first so resources are shown before messages
-		await this.rebindCurrentSession();
-
-		// Render initial messages AFTER showing loaded resources
-		this.renderInitialMessages();
+		// Paint history before extension bind / session_start so interactive ready is earlier (H1).
+		// Same renderBeforeBind path as hot rebind; resources and dialogs land after the first paint.
+		await this.rebindCurrentSession({ renderBeforeBind: true });
 
 		// Set up theme file watcher
 		onThemeChange(() => {
@@ -1960,6 +1995,8 @@ export class InteractiveMode {
 		if (options.renderBeforeBind) {
 			this.renderCurrentSessionState();
 			this.subscribeToAgent();
+			// Flush so history is on screen while bind / session_start still run.
+			this.ui?.renderNow();
 		}
 
 		await this.bindCurrentSessionExtensions();
@@ -2167,6 +2204,11 @@ export class InteractiveMode {
 		} else {
 			this.footer.invalidate();
 		}
+		// Always dirty the dock slot itself: leaf invalidate is a silent no-op when the
+		// parent chain is broken, and retained cache on footerContainer would keep stale
+		// model / context lines even after setModel.
+		markComponentDirty(this.footerContainer);
+		this.ui.requestRender();
 	}
 
 	/**
@@ -2328,6 +2370,7 @@ export class InteractiveMode {
 	private resetExtensionUI(): void {
 		if (this.extensionDialogs.length > 0) {
 			for (const dialog of this.extensionDialogs) {
+				dialog.dispose?.();
 				dialog.component.dispose?.();
 			}
 			this.extensionDialogs = [];
@@ -2559,31 +2602,52 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * Move keyboard focus for an editor-slot dialog and keep the stack entry in sync.
+	 * showTop restores from entry.focus; a live-only ui.setFocus leaves a stale target after overlay pop
+	 * (e.g. rename focuses the shell, then an extension dialog stacks and closes).
+	 */
+	private setEditorSlotDialogFocus(dialog: ExtensionDialogComponent, focus: Component): void {
+		const entry = this.extensionDialogs.find((d) => d.component === dialog);
+		if (entry) entry.focus = focus;
+		this.ui.setFocus(focus);
+	}
+
+	/**
 	 * Show an extension dialog in the editor slot.
 	 * Dialogs form a stack: a new dialog hides the visible one, and closing the visible dialog shows
 	 * the previous one again. Every dialog stays answerable, so no dialog promise is left pending,
 	 * and dialogs opened from inside another dialog (for example a confirm from a custom component) work.
 	 */
-	private pushExtensionDialog(component: ExtensionDialogComponent, blocked?: BlockedStatus): void {
-		this.disposeActiveSelector();
-		this.extensionDialogs.push({ component, blocked });
+	private pushExtensionDialog(
+		component: ExtensionDialogComponent,
+		blocked?: BlockedStatus,
+		focus?: Component,
+		dispose?: () => void,
+	): void {
+		// Built-in selectors and extension dialogs share one editor-slot stack (no parallel path).
+		this.extensionDialogs.push({ component, blocked, focus, dispose });
 		this.showTopExtensionDialog();
 	}
 
-	/** Remove an extension dialog. If it was visible, show the previous dialog or the editor. */
+	/** Remove an editor-slot dialog. If it was visible, show the previous dialog or the editor. */
 	private removeExtensionDialog(component: ExtensionDialogComponent): void {
 		const index = this.extensionDialogs.findIndex((dialog) => dialog.component === component);
 		if (index === -1) return;
-		this.extensionDialogs.splice(index, 1);
+		const [removed] = this.extensionDialogs.splice(index, 1);
+		removed?.dispose?.();
 		if (index === this.extensionDialogs.length) this.showTopExtensionDialog();
 	}
 
 	private showTopExtensionDialog(): void {
 		const top = this.extensionDialogs.at(-1);
 		const component = top?.component ?? this.editor;
+		// Prefer an explicit focus target that can receive keys; never leave the editor focused
+		// while a dialog is mounted in the slot (that reads as "no cursor move / select").
+		const requested = top?.focus ?? component;
+		const focus = requested.handleInput ? requested : component.handleInput ? component : requested;
 		this.editorContainer.clear();
 		this.editorContainer.addChild(component);
-		this.ui.setFocus(component);
+		this.ui.setFocus(focus);
 		this.programStatus.setBlocked("extension-dialog", top?.blocked);
 		this.ui.requestRender();
 	}
@@ -2619,7 +2683,8 @@ export class InteractiveMode {
 				() => finish(undefined),
 				{ tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() },
 			);
-			this.pushExtensionDialog(selector, blocked);
+			// Explicit focus = the component that owns handleInput (ExtensionSelector is the list).
+			this.pushExtensionDialog(selector, blocked, selector);
 		});
 	}
 
@@ -2713,7 +2778,7 @@ export class InteractiveMode {
 		// Save text from current editor before switching
 		const currentText = this.editor.getText();
 
-		this.disposeActiveSelector();
+		this.clearEditorSlotDialogs();
 		this.editorContainer.clear();
 
 		if (factory) {
@@ -2843,6 +2908,15 @@ export class InteractiveMode {
 			Promise.resolve(factory(this.ui, theme, this.keybindings, close))
 				.then((c) => {
 					if (closed) return;
+					// Plain {render,invalidate,handleInput} shells (legacy extension pattern) do not
+					// adopt their inner SelectList/Container into the host parent map. Retained cache
+					// then freezes them after keys unless every paint skips cache. Tree-shaped returns
+					// (Container with children, same as ThemeSelector) stay on the normal dirty path.
+					const treeShaped =
+						typeof (c as Container).addChild === "function" && Array.isArray((c as Container).children);
+					if (!treeShaped) {
+						markAlwaysDirty(c);
+					}
 					component = c;
 					if (isOverlay) {
 						// Resolve overlay options - can be static or dynamic function
@@ -3187,7 +3261,7 @@ export class InteractiveMode {
 			await this.init();
 		}
 
-		this.footer.invalidate();
+		this.invalidateActiveFooter();
 		this.programStatus.handleEvent(event);
 
 		switch (event.type) {
@@ -3260,19 +3334,20 @@ export class InteractiveMode {
 					}
 					this.renderSessionEntries(retainedEntries.filter((entry) => entriesAfterCompaction.has(entry.id)));
 					for (const entryId of entriesAfterCompaction) this.entriesRenderedByBoundaryCompaction.add(entryId);
-					this.footer.invalidate();
+					this.syncContextUiState(entries, true);
+					this.invalidateActiveFooter();
 					this.ui.requestRender();
 				}
 				break;
 
 			case "session_info_changed":
 				this.updateTerminalTitle();
-				this.footer.invalidate();
+				this.invalidateActiveFooter();
 				this.ui.requestRender();
 				break;
 
 			case "thinking_level_changed":
-				this.footer.invalidate();
+				this.invalidateActiveFooter();
 				this.updateEditorBorderColor();
 				break;
 
@@ -3379,7 +3454,7 @@ export class InteractiveMode {
 					}
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
-					this.footer.invalidate();
+					this.invalidateActiveFooter();
 				}
 				this.ui.requestRender();
 				break;
@@ -3512,7 +3587,8 @@ export class InteractiveMode {
 							usage: event.result.usage,
 						});
 					}
-					this.footer.invalidate();
+					this.syncContextUiState(entries, true);
+					this.invalidateActiveFooter();
 				} else if (event.errorMessage) {
 					if (event.reason === "manual") {
 						this.showError(event.errorMessage);
@@ -3799,7 +3875,7 @@ export class InteractiveMode {
 			: new Map<AssistantMessage, CacheMiss>();
 
 		if (options.updateFooter) {
-			this.footer.invalidate();
+			this.invalidateActiveFooter();
 			this.updateEditorBorderColor();
 		}
 
@@ -3886,13 +3962,8 @@ export class InteractiveMode {
 	 * @param options.updateFooter Update footer state
 	 * @param options.populateHistory Add user messages to editor history
 	 */
-	private renderSessionEntries(
-		entries: SessionEntry[],
-		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
-	): void {
-		// Selection coordinates point into the transcript being replaced (#9311).
-		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
-		const items = entries.flatMap((entry): RenderSessionItem[] => {
+	private entriesToRenderItems(entries: readonly SessionEntry[]): RenderSessionItem[] {
+		return entries.flatMap((entry): RenderSessionItem[] => {
 			if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
 				return [entry];
 			}
@@ -3902,7 +3973,105 @@ export class InteractiveMode {
 			}
 			return messages;
 		});
-		this.renderSessionItems(items, options);
+	}
+
+	private renderSessionEntries(
+		entries: SessionEntry[],
+		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+	): void {
+		// Selection coordinates point into the transcript being replaced (#9311).
+		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
+		this.renderSessionItems(this.entriesToRenderItems(entries), options);
+	}
+
+	/** Keep scroll-up window state aligned after a full or partial chat remount. */
+	private syncContextUiState(entries: SessionEntry[], mountedFromStart: boolean): void {
+		this.contextUiEntries = entries;
+		this.contextUiStart = mountedFromStart
+			? 0
+			: Math.max(0, entries.length - InteractiveMode.CONTEXT_UI_INITIAL_ENTRIES);
+	}
+
+	/** First paint / rebuild: mount only the recent context window. */
+	private mountContextUiWindow(options: { updateFooter?: boolean; populateHistory?: boolean } = {}): void {
+		const slice = this.contextUiEntries.slice(this.contextUiStart);
+		this.renderSessionEntries(slice, options);
+		if (this.contextUiStart > 0 && this.chatContainer.children.length > 0) {
+			this.chatContainer.insertChild(
+				0,
+				new ThemedText(() => theme.fg("dim", "↑ scroll for earlier messages"), 1, 0),
+			);
+			this.chatContainer.insertChild(1, new Spacer(1));
+		}
+	}
+
+	private onTranscriptScroll(scrollTop: number): void {
+		if (scrollTop > InteractiveMode.CONTEXT_UI_SCROLL_LOAD_LINES) return;
+		void this.loadOlderContextUi();
+	}
+
+	/**
+	 * Prepend an older page of compaction-aware context when the user scrolls near the top.
+	 * Does not change model context (buildContextEntries / SessionManager working set).
+	 */
+	private loadOlderContextUi(): void {
+		if (this.contextUiLoadingOlder || this.contextUiStart <= 0) return;
+		this.contextUiLoadingOlder = true;
+		try {
+			const sv = this.transcriptScrollView;
+			const prevScrollTop = sv?.scrollTop ?? 0;
+			const prevStart = this.contextUiStart;
+			const hadHint = prevStart > 0;
+			this.contextUiStart = Math.max(0, this.contextUiStart - InteractiveMode.CONTEXT_UI_PAGE_ENTRIES);
+			const prefixEntries = this.contextUiEntries.slice(this.contextUiStart, prevStart);
+			if (prefixEntries.length === 0) return;
+
+			let existing = [...this.chatContainer.children];
+			if (hadHint && existing.length >= 2) {
+				existing = existing.slice(2); // drop prior "scroll for earlier" hint + spacer
+			}
+			this.chatContainer.clear();
+
+			const prefixItems = this.entriesToRenderItems(prefixEntries);
+			this.renderSessionItems(prefixItems, {});
+			const prefixCount = this.chatContainer.children.length;
+			for (const child of existing) {
+				this.chatContainer.addChild(child);
+			}
+
+			let hintCount = 0;
+			if (this.contextUiStart > 0) {
+				this.chatContainer.insertChild(
+					0,
+					new ThemedText(() => theme.fg("dim", "↑ scroll for earlier messages"), 1, 0),
+				);
+				this.chatContainer.insertChild(1, new Spacer(1));
+				hintCount = 2;
+			}
+
+			const terminalWidth = Math.max(1, this.ui.terminal.columns);
+			const contentWidth = sv?.getContentWidth(terminalWidth) ?? terminalWidth;
+			let prefixHeight = 0;
+			for (let i = 0; i < prefixCount + hintCount; i++) {
+				const child = this.chatContainer.children[i];
+				if (!child) break;
+				prefixHeight += child.render(contentWidth).length;
+			}
+
+			// contentHeightField only updates in updateLayout; bump it before scrollTo
+			// so the anchor is not clamped to the pre-prepend maxScrollTop.
+			if (sv) {
+				sv.updateLayout(
+					sv.contentHeight + prefixHeight,
+					sv.viewportHeight,
+					() => this.ui.requestRender(),
+				);
+				sv.scrollTo(prevScrollTop + prefixHeight, { disableFollow: true });
+			}
+			this.ui.requestRender();
+		} finally {
+			this.contextUiLoadingOlder = false;
+		}
 	}
 
 	private addCacheWarmingUsage(entry: UsageEntry): void {
@@ -4004,16 +4173,22 @@ export class InteractiveMode {
 	}
 
 	renderInitialMessages(): void {
-		const entries = this.sessionManager.buildContextEntries();
-		this.renderSessionEntries(entries, {
+		this.contextUiEntries = this.sessionManager.buildContextEntries();
+		this.contextUiStart = Math.max(
+			0,
+			this.contextUiEntries.length - InteractiveMode.CONTEXT_UI_INITIAL_ENTRIES,
+		);
+		this.mountContextUiWindow({
 			updateFooter: true,
 			populateHistory: true,
 		});
 		this.renderProjectTrustWarningIfNeeded();
 
-		// Show compaction info if session was compacted
-		const allEntries = this.sessionManager.getEntries();
-		const compactionCount = allEntries.filter((e) => e.type === "compaction").length;
+		// Show compaction info if session was compacted (type check works on cold stubs).
+		let compactionCount = 0;
+		for (const entry of this.sessionManager.getEntries()) {
+			if (entry.type === "compaction") compactionCount++;
+		}
 		if (compactionCount > 0) {
 			const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
 			this.showStatus(`Session compacted ${times}`);
@@ -4057,7 +4232,12 @@ export class InteractiveMode {
 
 	private rebuildChatFromMessages(): void {
 		this.chatContainer.clear();
-		this.renderSessionEntries(this.sessionManager.buildContextEntries());
+		this.contextUiEntries = this.sessionManager.buildContextEntries();
+		this.contextUiStart = Math.max(
+			0,
+			this.contextUiEntries.length - InteractiveMode.CONTEXT_UI_INITIAL_ENTRIES,
+		);
+		this.mountContextUiWindow();
 	}
 
 	// =========================================================================
@@ -4317,7 +4497,7 @@ export class InteractiveMode {
 		if (newLevel === undefined) {
 			this.showStatus("Current model does not support thinking");
 		} else {
-			this.footer.invalidate();
+			this.invalidateActiveFooter();
 			this.updateEditorBorderColor();
 			this.showStatus(`Thinking level: ${newLevel}`);
 		}
@@ -4330,7 +4510,7 @@ export class InteractiveMode {
 				const msg = this.session.scopedModels.length > 0 ? "Only one model in scope" : "Only one model available";
 				this.showStatus(msg);
 			} else {
-				this.footer.invalidate();
+				this.invalidateActiveFooter();
 				this.updateEditorBorderColor();
 				const thinkingStr =
 					result.model.reasoning && result.thinkingLevel !== "off" ? ` (thinking: ${result.thinkingLevel})` : "";
@@ -4626,40 +4806,34 @@ export class InteractiveMode {
 	// Selectors
 	// =========================================================================
 
-	private disposeActiveSelector(): void {
-		const dispose = this.activeSelectorDispose;
-		this.activeSelectorToken = undefined;
-		this.activeSelectorDispose = undefined;
-		dispose?.();
+	/** Drop every editor-slot dialog (built-in or extension) without restoring the stack. */
+	private clearEditorSlotDialogs(): void {
+		if (this.extensionDialogs.length === 0) return;
+		for (const dialog of this.extensionDialogs) {
+			dialog.dispose?.();
+			dialog.component.dispose?.();
+		}
+		this.extensionDialogs = [];
+		this.programStatus.setBlocked("extension-dialog", undefined);
 	}
 
 	/**
-	 * Shows a selector component in place of the editor.
-	 * @param create Factory that receives a `done` callback and returns the component and focus target
+	 * Shows a selector in the same editor-slot stack as extension dialogs.
+	 * Built-in resume/config/settings and extension UI share one mount/focus/dirty path.
 	 */
 	private showSelector(
 		create: (done: () => void) => { component: Component; focus: Component; dispose?: () => void },
 	): void {
-		const token = {};
-		let dispose: (() => void) | undefined;
+		let component: ExtensionDialogComponent | undefined;
 		const done = () => {
-			dispose?.();
-			if (this.activeSelectorToken !== token) return;
-			this.activeSelectorToken = undefined;
-			this.activeSelectorDispose = undefined;
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
+			if (!component) return;
+			const closing = component;
+			component = undefined;
+			this.removeExtensionDialog(closing);
 		};
 		const created = create(done);
-		dispose = created.dispose;
-		this.disposeActiveSelector();
-		this.activeSelectorToken = token;
-		this.activeSelectorDispose = dispose;
-		this.editorContainer.clear();
-		this.editorContainer.addChild(created.component);
-		this.ui.setFocus(created.focus);
-		this.ui.requestRender();
+		component = created.component;
+		this.pushExtensionDialog(created.component, undefined, created.focus, created.dispose);
 	}
 
 	private showSettingsSelector(): void {
@@ -4766,7 +4940,7 @@ export class InteractiveMode {
 						const current = this.session.model;
 						if (current && current.provider === provider && current.id === modelId) {
 							this.session.setThinkingLevel(level);
-							this.footer.invalidate();
+							this.invalidateActiveFooter();
 							this.updateEditorBorderColor();
 						}
 					},
@@ -4777,7 +4951,7 @@ export class InteractiveMode {
 						if (current && current.provider === provider && current.id === modelId) {
 							const globalDefault = this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
 							this.session.setThinkingLevel(globalDefault);
-							this.footer.invalidate();
+							this.invalidateActiveFooter();
 							this.updateEditorBorderColor();
 						}
 					},
@@ -4909,7 +5083,7 @@ export class InteractiveMode {
 	private selectThinkingLevel(level: ThinkingLevel, persist: boolean): void {
 		try {
 			this.session.setThinkingLevel(level, { persist });
-			this.footer.invalidate();
+			this.invalidateActiveFooter();
 			this.updateEditorBorderColor();
 			this.showStatus(persist ? `Default thinking level: ${level}` : `Thinking level: ${level}`);
 		} catch (error) {
@@ -4948,7 +5122,7 @@ export class InteractiveMode {
 		if (model) {
 			try {
 				await this.session.setModel(model, { persist: false });
-				this.footer.invalidate();
+				this.invalidateActiveFooter();
 				this.updateEditorBorderColor();
 				this.showStatus(`Model: ${model.id}`);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(model);
@@ -5093,7 +5267,7 @@ export class InteractiveMode {
 				try {
 					await this.session.setModel(model, { persist });
 					this.updateAvailableProviderCount();
-					this.footer.invalidate();
+					this.invalidateActiveFooter();
 					this.updateEditorBorderColor();
 					done();
 					this.showStatus(persist ? `Default model: ${model.provider}/${model.id}` : `Model: ${model.id}`);
@@ -5488,11 +5662,15 @@ export class InteractiveMode {
 					},
 					showRenameHint: true,
 					keybindings: this.keybindings,
+					// Same contract as settings/messages: focus the interactive list so handleInput
+					// lands on SessionList (not the outer shell). Rename temporarily re-focuses the shell
+					// and must update the stack entry so showTop restores the rename path.
+					setFocus: (component) => this.setEditorSlotDialogFocus(selector, component),
 				},
 
 				this.sessionManager.getSessionFile(),
 			);
-			return { component: selector, focus: selector };
+			return { component: selector, focus: selector.getSessionList() };
 		});
 	}
 
@@ -5834,7 +6012,7 @@ export class InteractiveMode {
 			}
 
 			await this.updateAvailableProviderCount();
-			this.footer.invalidate();
+			this.invalidateActiveFooter();
 			this.updateEditorBorderColor();
 			if (selectedModel) {
 				this.showStatus(`${actionLabel}. Selected ${selectedModel.id}. Credentials saved to ${getAuthPath()}`);
@@ -5869,7 +6047,7 @@ export class InteractiveMode {
 					await finishAuthentication();
 				}
 				this.updateAvailableProviderCount();
-				this.footer.invalidate();
+				this.invalidateActiveFooter();
 				this.ui.requestRender();
 			})
 			.catch((error: unknown) => {
@@ -6694,7 +6872,7 @@ export class InteractiveMode {
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
 		this.streamingContentCoalescer.cancel();
 		this.dropStreamingOutputPaints();
-		this.disposeActiveSelector();
+		this.clearEditorSlotDialogs();
 		if (this.settingsManager.getShowTerminalProgress()) {
 			this.ui.terminal.setProgress(false);
 		}

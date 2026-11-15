@@ -76,36 +76,44 @@ class SessionSelectorHeader implements Component {
 
 	setScope(scope: SessionScope): void {
 		this.scope = scope;
+		this.invalidate();
 	}
 
 	setSortMode(sortMode: SortMode): void {
 		this.sortMode = sortMode;
+		this.invalidate();
 	}
 
 	setNameFilter(nameFilter: NameFilter): void {
 		this.nameFilter = nameFilter;
+		this.invalidate();
 	}
 
 	setLoading(loading: boolean): void {
 		this.loading = loading;
 		// Progress is scoped to the current load; clear whenever the loading state is set
 		this.loadProgress = null;
+		this.invalidate();
 	}
 
 	setProgress(loaded: number, total: number): void {
 		this.loadProgress = { loaded, total };
+		this.invalidate();
 	}
 
 	setShowPath(showPath: boolean): void {
 		this.showPath = showPath;
+		this.invalidate();
 	}
 
 	setShowRenameHint(show: boolean): void {
 		this.showRenameHint = show;
+		this.invalidate();
 	}
 
 	setConfirmingDeletePath(path: string | null): void {
 		this.confirmingDeletePath = path;
+		this.invalidate();
 	}
 
 	private clearStatusTimeout(): void {
@@ -117,16 +125,20 @@ class SessionSelectorHeader implements Component {
 	setStatusMessage(msg: { type: "info" | "error"; message: string } | null, autoHideMs?: number): void {
 		this.clearStatusTimeout();
 		this.statusMessage = msg;
+		this.invalidate();
 		if (!msg || !autoHideMs) return;
 
 		this.statusTimeout = setTimeout(() => {
 			this.statusMessage = null;
 			this.statusTimeout = null;
+			this.invalidate();
 			this.requestRender();
 		}, autoHideMs);
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		markComponentDirty(this);
+	}
 
 	render(width: number): string[] {
 		const title = this.scope === "current" ? "Resume Session (Current Folder)" : "Resume Session (All)";
@@ -353,11 +365,13 @@ class SessionList implements Component, Focusable {
 	setSortMode(sortMode: SortMode): void {
 		this.sortMode = sortMode;
 		this.filterSessions(this.searchInput.getValue());
+		this.invalidate();
 	}
 
 	setNameFilter(nameFilter: NameFilter): void {
 		this.nameFilter = nameFilter;
 		this.filterSessions(this.searchInput.getValue());
+		this.invalidate();
 	}
 
 	setSessions(sessions: SessionInfo[], showCwd: boolean): void {
@@ -616,18 +630,22 @@ class SessionList implements Component, Focusable {
 		// Up arrow
 		if (kb.matches(keyData, "tui.select.up")) {
 			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
+			this.invalidate();
 		}
 		// Down arrow
 		else if (kb.matches(keyData, "tui.select.down")) {
 			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + 1);
+			this.invalidate();
 		}
 		// Page up - jump up by maxVisible items
 		else if (kb.matches(keyData, "tui.select.pageUp")) {
 			this.selectedIndex = Math.max(0, this.selectedIndex - this.maxVisible);
+			this.invalidate();
 		}
 		// Page down - jump down by maxVisible items
 		else if (kb.matches(keyData, "tui.select.pageDown")) {
 			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + this.maxVisible);
+			this.invalidate();
 		}
 		// Enter
 		else if (kb.matches(keyData, "tui.select.confirm")) {
@@ -646,6 +664,7 @@ class SessionList implements Component, Focusable {
 		else {
 			this.searchInput.handleInput(keyData);
 			this.filterSessions(this.searchInput.getValue());
+			this.invalidate();
 		}
 	}
 }
@@ -722,6 +741,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	private currentSessionsLoader: SessionsLoader;
 	private allSessionsLoader: SessionsLoader;
 	private requestRender: () => void;
+	private setFocus?: (component: Component) => void;
 	private renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
 	private currentLoad: AbortController | null = null;
 	private allLoad: AbortController | null = null;
@@ -737,10 +757,12 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	}
 	set focused(value: boolean) {
 		this._focused = value;
-		this.sessionList.focused = value;
-		this.renameInput.focused = value;
-		if (value && this.mode === "rename") {
-			this.renameInput.focused = true;
+		if (this.mode === "rename") {
+			this.sessionList.focused = false;
+			this.renameInput.focused = value;
+		} else {
+			this.sessionList.focused = value;
+			this.renameInput.focused = false;
 		}
 	}
 
@@ -769,6 +791,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
 			showRenameHint?: boolean;
 			keybindings?: KeybindingsManager;
+			/** Move TUI focus (list ↔ rename). Same pattern as settings focusing the inner list. */
+			setFocus?: (component: Component) => void;
 		},
 		currentSessionFilePath?: string,
 	) {
@@ -777,6 +801,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.currentSessionsLoader = currentSessionsLoader;
 		this.allSessionsLoader = allSessionsLoader;
 		this.requestRender = requestRender;
+		this.setFocus = options?.setFocus;
 		this.header = new SessionSelectorHeader(this.scope, this.sortMode, this.nameFilter, this.requestRender);
 		const renameSession = options?.renameSession;
 		this.renameSession = renameSession;
@@ -890,7 +915,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.mode = "rename";
 		this.renameTargetPath = sessionPath;
 		this.renameInput.setValue(currentName ?? "");
-		this.renameInput.focused = true;
+		// Route keys through SessionSelector.handleInput (rename cancel / submit).
+		this.setFocus?.(this);
 
 		const panel = new Container();
 		panel.addChild(new Text(theme.bold("Rename Session"), 1, 0));
@@ -914,6 +940,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.renameTargetPath = null;
 
 		this.buildBaseLayout(this.sessionList);
+		// Back to the interactive list (settings-style inner focus).
+		this.setFocus?.(this.sessionList);
 
 		this.requestRender();
 	}

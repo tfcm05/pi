@@ -51,3 +51,7 @@ pnpm build:offline
 ```
 
 `~/.local/bin/pi` 直指本仓 `packages/coding-agent/dist/bundle/cli.js`。改源码后再 `pnpm build:offline` 即可，不必重装。
+
+## License
+
+MIT。上游版权归 Mario Zechner；本 fork 由 xizheTang 维护。详见仓库根目录 `LICENSE`。

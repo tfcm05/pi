@@ -19,10 +19,13 @@ import {
 	existsSync,
 	mkdirSync,
 	openSync,
+	readFileSync,
 	readdirSync,
 	readSync,
+	renameSync,
 	type Stats,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "fs";
 import { readdir, stat } from "fs/promises";
@@ -406,8 +409,12 @@ function buildSessionPath(
 	}
 
 	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
 	let current: SessionEntry | undefined = leaf;
 	while (current) {
+		// Corrupt idx / bad parentId can introduce cycles; never hang the open path.
+		if (seen.has(current.id)) break;
+		seen.add(current.id);
 		path.push(current);
 		current = current.parentId ? index.get(current.parentId) : undefined;
 	}
@@ -623,50 +630,577 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
-/** Exported for testing */
-export function loadEntriesFromFile(filePath: string): FileEntry[] {
+/** Byte range of one JSONL line in a session file (excludes trailing newline). */
+export interface EntryFileLocation {
+	offset: number;
+	length: number;
+}
+
+/** One parsed file entry plus its on-disk location (for on-demand hydrate). */
+export interface IndexedFileEntry {
+	entry: FileEntry;
+	offset: number;
+	length: number;
+}
+
+/**
+ * Scan a session JSONL file, recording byte offsets for each parsed line.
+ * Same parse/repair rules as loadEntriesFromFile().
+ */
+export function loadIndexedEntriesFromFile(filePath: string): IndexedFileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) return [];
 
-	const entries: FileEntry[] = [];
-	let pending = "";
+	const indexed: IndexedFileEntry[] = [];
+	let pending = Buffer.alloc(0);
+	let pendingFileOffset = 0;
+	let pendingNeedsNewline = false;
 	const fd = openSync(resolvedFilePath, "r");
 	try {
-		const decoder = new StringDecoder("utf8");
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
 
 		while (true) {
 			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
 			if (bytesRead === 0) break;
 
-			pending += decoder.write(buffer.subarray(0, bytesRead));
+			pending = Buffer.concat([pending, buffer.subarray(0, bytesRead)]);
 			let lineStart = 0;
-			let newlineIndex = pending.indexOf("\n", lineStart);
-			while (newlineIndex !== -1) {
-				const entry = parseSessionEntryLine(pending.slice(lineStart, newlineIndex));
-				if (entry) entries.push(entry);
-				lineStart = newlineIndex + 1;
-				newlineIndex = pending.indexOf("\n", lineStart);
+			for (let i = 0; i < pending.length; i++) {
+				if (pending[i] !== 0x0a) continue;
+				const lineBuf = pending.subarray(lineStart, i);
+				const entry = parseSessionEntryLine(lineBuf.toString("utf8"));
+				if (entry) {
+					indexed.push({
+						entry,
+						offset: pendingFileOffset + lineStart,
+						length: lineBuf.length,
+					});
+				}
+				lineStart = i + 1;
 			}
-			pending = pending.slice(lineStart);
+			if (lineStart > 0) {
+				pendingFileOffset += lineStart;
+				pending = Buffer.from(pending.subarray(lineStart));
+			}
 		}
 
-		pending += decoder.end();
-		const finalEntry = parseSessionEntryLine(pending);
-		if (finalEntry) entries.push(finalEntry);
+		if (pending.length > 0) {
+			const entry = parseSessionEntryLine(pending.toString("utf8"));
+			if (entry) {
+				indexed.push({
+					entry,
+					offset: pendingFileOffset,
+					length: pending.length,
+				});
+			}
+			pendingNeedsNewline = true;
+		}
 	} finally {
 		closeSync(fd);
 	}
 
-	// Validate session header before repairing the file.
-	if (entries.length === 0) return entries;
-	const header = entries[0];
+	if (indexed.length === 0) return indexed;
+	const header = indexed[0]!.entry;
 	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
 		return [];
 	}
+	// Only repair trailing newline on real session files (never mutate non-session JSONL).
+	if (pendingNeedsNewline) {
+		appendFileSync(resolvedFilePath, "\n");
+	}
+	return indexed;
+}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
-	return entries;
+/** Exported for testing */
+export function loadEntriesFromFile(filePath: string): FileEntry[] {
+	return loadIndexedEntriesFromFile(filePath).map((row) => row.entry);
+}
+
+/** Read and parse one JSONL entry at a known byte range. */
+export function readEntryAtLocation(filePath: string, location: EntryFileLocation): FileEntry | null {
+	const resolvedFilePath = normalizePath(filePath);
+	if (!existsSync(resolvedFilePath) || location.length <= 0) return null;
+	const fd = openSync(resolvedFilePath, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(location.length);
+		const bytesRead = readSync(fd, buffer, 0, location.length, location.offset);
+		if (bytesRead !== location.length) return null;
+		return parseSessionEntryLine(buffer.toString("utf8"));
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** Sidecar index path next to a session JSONL file. */
+export function sessionIndexPath(jsonlPath: string): string {
+	return `${normalizePath(jsonlPath)}.idx`;
+}
+
+const SESSION_INDEX_MAGIC = "pi-session-idx";
+const SESSION_INDEX_VERSION = 1;
+
+/** One row in the session sidecar index (metadata + byte range; body stays in JSONL). */
+export interface SessionIndexEntry {
+	offset: number;
+	length: number;
+	type: string;
+	id?: string;
+	parentId?: string | null;
+	timestamp?: string;
+	/** Present for message entries — needed to build the working set without parsing bodies. */
+	role?: string;
+	/** Present for compaction entries. */
+	firstKeptEntryId?: string;
+	/** Kept on cold stubs so the footer can sum usage without hydrate. */
+	tokensBefore?: number;
+	usage?: Usage;
+}
+
+interface SessionIndexFile {
+	magic: string;
+	version: number;
+	jsonlSize: number;
+	jsonlMtimeMs: number;
+	entries: SessionIndexEntry[];
+}
+
+/** Types that stay fully resident outside the compaction working set (single allowlist for open + strip). */
+function isNeverStripType(type: string): boolean {
+	return (
+		type === "label" ||
+		type === "session_info" ||
+		type === "model_change" ||
+		type === "thinking_level_change" ||
+		type === "usage" ||
+		type === "context_edit" ||
+		type === "custom"
+	);
+}
+
+function indexEntryFromFileEntry(entry: FileEntry, offset: number, length: number): SessionIndexEntry {
+	if (entry.type === "session") {
+		return {
+			offset,
+			length,
+			type: "session",
+			id: entry.id,
+			timestamp: entry.timestamp,
+		};
+	}
+	const rec: SessionIndexEntry = {
+		offset,
+		length,
+		type: entry.type,
+		id: entry.id,
+		parentId: entry.parentId,
+		timestamp: entry.timestamp,
+	};
+	if (entry.type === "message") {
+		rec.role = entry.message.role;
+		if (entry.message.role === "assistant" || entry.message.role === "toolResult") {
+			const usage = entry.message.usage;
+			if (usage) rec.usage = usage;
+		}
+	} else if (entry.type === "compaction") {
+		rec.firstKeptEntryId = entry.firstKeptEntryId;
+		rec.tokensBefore = entry.tokensBefore;
+		if (entry.usage) rec.usage = entry.usage;
+	} else if (entry.type === "branch_summary") {
+		if (entry.usage) rec.usage = entry.usage;
+	}
+	return rec;
+}
+
+function writeSessionIndex(jsonlPath: string, records: SessionIndexEntry[]): void {
+	const resolved = normalizePath(jsonlPath);
+	const st = statSync(resolved);
+	const payload: SessionIndexFile = {
+		magic: SESSION_INDEX_MAGIC,
+		version: SESSION_INDEX_VERSION,
+		jsonlSize: st.size,
+		jsonlMtimeMs: st.mtimeMs,
+		entries: records,
+	};
+	// N3: temp + rename so a crash cannot leave a truncated idx that still passes a partial parse.
+	// N4: each append rewrites this whole file. The idx is metadata-only (tens of KB even for large
+	// transcripts) and the size+mtime seal must update atomically with `entries`; an append-only /
+	// NDJSON layout would still need a header rewrite plus a format version bump for little gain.
+	const idxPath = sessionIndexPath(resolved);
+	const tmpPath = `${idxPath}.${process.pid}.tmp`;
+	try {
+		writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`);
+		renameSync(tmpPath, idxPath);
+	} catch (err) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// ignore cleanup failure
+		}
+		throw err;
+	}
+}
+
+function readSessionIndex(jsonlPath: string): SessionIndexFile | null {
+	const resolved = normalizePath(jsonlPath);
+	const idxPath = sessionIndexPath(resolved);
+	if (!existsSync(resolved) || !existsSync(idxPath)) return null;
+	try {
+		const data = JSON.parse(readFileSync(idxPath, "utf8")) as SessionIndexFile;
+		if (data.magic !== SESSION_INDEX_MAGIC || data.version !== SESSION_INDEX_VERSION) return null;
+		if (!Array.isArray(data.entries) || data.entries.length === 0) return null;
+		const st = statSync(resolved);
+		if (st.size !== data.jsonlSize || st.mtimeMs !== data.jsonlMtimeMs) return null;
+		return data;
+	} catch {
+		return null;
+	}
+}
+
+/** Build a light stub sufficient for tree walk / working-set selection (not for model context).
+ * Missing tree-authority fields fail closed (return null) — never invent role / firstKept / parentId.
+ */
+function stubFromIndexEntry(rec: SessionIndexEntry): SessionEntry | null {
+	if (rec.type === "session" || typeof rec.id !== "string") return null;
+	if (!("parentId" in rec)) return null;
+	const id = rec.id;
+	const parentId = rec.parentId ?? null;
+	const timestamp = rec.timestamp ?? "";
+	switch (rec.type) {
+		case "message": {
+			// Required: role. Defaulting to "user" would shrink/skew the working set (MF1).
+			if (typeof rec.role !== "string" || rec.role.length === 0) return null;
+			const role = rec.role;
+			// Intentionally incomplete: tree walk / working-set only — cast via unknown.
+			// Shape stubs by role so bashExecution etc. are not given a fake `content`.
+			let message: AgentMessage;
+			if (role === "assistant" || role === "toolResult") {
+				message = {
+					role,
+					content: [],
+					...(rec.usage ? { usage: rec.usage } : {}),
+				} as unknown as AgentMessage;
+			} else if (role === "bashExecution") {
+				message = {
+					role,
+					command: "",
+					output: "",
+					exitCode: undefined,
+					cancelled: false,
+					truncated: false,
+					timestamp: 0,
+				} as unknown as AgentMessage;
+			} else if (role === "branchSummary") {
+				message = { role, summary: "", fromId: null, timestamp: 0 } as unknown as AgentMessage;
+			} else if (role === "compactionSummary") {
+				message = { role, summary: "", tokensBefore: 0, timestamp: 0 } as unknown as AgentMessage;
+			} else {
+				message = { role, content: [] } as unknown as AgentMessage;
+			}
+			return {
+				type: "message",
+				id,
+				parentId,
+				timestamp,
+				message,
+			};
+		}
+		case "compaction":
+			// Required: firstKeptEntryId. Defaulting to self under-hydrates kept messages (MF1).
+			if (typeof rec.firstKeptEntryId !== "string" || rec.firstKeptEntryId.length === 0) return null;
+			return {
+				type: "compaction",
+				id,
+				parentId,
+				timestamp,
+				summary: "",
+				firstKeptEntryId: rec.firstKeptEntryId,
+				tokensBefore: rec.tokensBefore ?? 0,
+				...(rec.usage ? { usage: rec.usage } : {}),
+			};
+		case "custom_message":
+			return {
+				type: "custom_message",
+				id,
+				parentId,
+				timestamp,
+				customType: "",
+				content: "",
+				display: false,
+			};
+		case "branch_summary":
+			return {
+				type: "branch_summary",
+				id,
+				parentId,
+				timestamp,
+				fromId: "",
+				summary: "",
+				...(rec.usage ? { usage: rec.usage } : {}),
+			};
+		case "custom":
+			return { type: "custom", id, parentId, timestamp, customType: "" };
+		case "label":
+			return { type: "label", id, parentId, timestamp, targetId: "", label: undefined };
+		case "session_info":
+			return { type: "session_info", id, parentId, timestamp };
+		case "model_change":
+			return { type: "model_change", id, parentId, timestamp, provider: "", modelId: "" };
+		case "thinking_level_change":
+			return { type: "thinking_level_change", id, parentId, timestamp, thinkingLevel: "off" };
+		case "usage":
+			return {
+				type: "usage",
+				id,
+				parentId,
+				timestamp,
+				kind: "",
+				provider: "",
+				model: "",
+				usage: {} as Usage,
+			};
+		case "context_edit":
+			return { type: "context_edit", id, parentId, timestamp, targetId: "", replacement: null };
+		default:
+			return null;
+	}
+}
+
+/**
+ * Open via sidecar index: parse only the working set + never-strip types.
+ * Returns null when the index is missing, corrupt, or out of date (caller falls back).
+ */
+export interface WorkingSetLoadResult {
+	entries: FileEntry[];
+	/** On-disk locations keyed by entry id (includes session header). */
+	locations: Map<string, EntryFileLocation>;
+}
+
+function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | null {
+	const resolved = normalizePath(filePath);
+	const index = readSessionIndex(resolved);
+	if (!index) return null;
+
+	const locations = new Map<string, EntryFileLocation>();
+	const stubById = new Map<string, SessionEntry>();
+	const order: string[] = [];
+	let sessionHeader: FileEntry | null = null;
+
+	for (const rec of index.entries) {
+		if (typeof rec.offset !== "number" || typeof rec.length !== "number" || rec.length <= 0) return null;
+		if (rec.offset < 0 || rec.offset + rec.length > index.jsonlSize) return null;
+		if (rec.type === "session") {
+			const header = readEntryAtLocation(resolved, { offset: rec.offset, length: rec.length });
+			if (!header || header.type !== "session" || typeof header.id !== "string") return null;
+			sessionHeader = header;
+			locations.set(header.id, { offset: rec.offset, length: rec.length });
+			continue;
+		}
+		if (typeof rec.id !== "string") return null;
+		const stub = stubFromIndexEntry(rec);
+		if (!stub) return null;
+		stubById.set(stub.id, stub);
+		locations.set(stub.id, { offset: rec.offset, length: rec.length });
+		order.push(stub.id);
+	}
+
+	if (!sessionHeader || order.length === 0) return null;
+
+	const fullyParsed = new Map<string, SessionEntry>();
+	const parseFull = (id: string): SessionEntry | null => {
+		const cached = fullyParsed.get(id);
+		if (cached) return cached;
+		const loc = locations.get(id);
+		if (!loc) return null;
+		const full = readEntryAtLocation(resolved, loc);
+		// Offset/length must yield this id — dirty idx ranges fail closed (MF2 at open).
+		if (!full || full.type === "session" || full.id !== id) return null;
+		const entry = full as SessionEntry;
+		const stub = stubById.get(id);
+		if (!stub) return null;
+		// Idx tree metadata must match JSONL; otherwise fail closed (MF1).
+		if ((stub.parentId ?? null) !== (entry.parentId ?? null)) return null;
+		if (stub.type === "message" && entry.type === "message" && stub.message.role !== entry.message.role) {
+			return null;
+		}
+		if (
+			stub.type === "compaction" &&
+			entry.type === "compaction" &&
+			stub.firstKeptEntryId !== entry.firstKeptEntryId
+		) {
+			return null;
+		}
+		fullyParsed.set(id, entry);
+		return entry;
+	};
+
+	const byId = new Map<string, SessionEntry>();
+	for (const id of order) {
+		byId.set(id, stubById.get(id)!);
+	}
+	const sessionEntriesFrom = (): SessionEntry[] => order.map((id) => byId.get(id)!);
+	const leafId = order[order.length - 1]!;
+
+	// JSONL is authority for compaction firstKept / never-strip / selected working set (MF1).
+	for (const id of order) {
+		const stub = stubById.get(id)!;
+		if (stub.type === "compaction" || isNeverStripType(stub.type)) {
+			const full = parseFull(id);
+			if (!full) return null;
+			byId.set(id, full);
+		}
+	}
+
+	const hydrateWorkingSet = (ids: Set<string>): boolean => {
+		for (const id of ids) {
+			const full = parseFull(id);
+			if (!full) return false;
+			byId.set(id, full);
+		}
+		return true;
+	};
+
+	let workingIds = new Set(buildContextEntries(sessionEntriesFrom(), leafId, byId).map((e) => e.id));
+	if (!hydrateWorkingSet(workingIds)) return null;
+
+	// Recompute after disk repair of firstKept/parentId on hydrated rows, then fill gaps.
+	workingIds = new Set(buildContextEntries(sessionEntriesFrom(), leafId, byId).map((e) => e.id));
+	if (!hydrateWorkingSet(workingIds)) return null;
+
+	workingIds = new Set(buildContextEntries(sessionEntriesFrom(), leafId, byId).map((e) => e.id));
+	for (const id of workingIds) {
+		if (!fullyParsed.has(id)) return null;
+	}
+
+	const entries: FileEntry[] = [sessionHeader];
+	for (const id of order) {
+		entries.push(fullyParsed.get(id) ?? stubById.get(id)!);
+	}
+	return { entries, locations };
+}
+
+/**
+ * Drop heavy payloads from an entry that sits outside the compaction working set.
+ * Keeps tree metadata (id/parentId/type/timestamp) and usage fields used by the footer.
+ * Note: never-strip types (incl. `custom`) are owned by {@link isNeverStripType} /
+ * `applyWorkingSetHydrate` — do not fork a second allowlist.
+ */
+export function stripColdEntry(entry: SessionEntry): SessionEntry {
+	switch (entry.type) {
+		case "message": {
+			const message = entry.message;
+			if (message.role === "assistant") {
+				return {
+					...entry,
+					message: { ...message, content: [] },
+				};
+			}
+			if (message.role === "toolResult") {
+				return {
+					...entry,
+					message: { ...message, content: [] },
+				};
+			}
+			if (message.role === "user" || message.role === "system" || message.role === "custom") {
+				return {
+					...entry,
+					message: { ...message, content: [] as never },
+				};
+			}
+			if (message.role === "bashExecution") {
+				return {
+					...entry,
+					message: { ...message, output: "" },
+				};
+			}
+			if (message.role === "branchSummary" || message.role === "compactionSummary") {
+				return {
+					...entry,
+					message: { ...message, summary: "" },
+				};
+			}
+			return entry;
+		}
+		case "custom":
+			return { ...entry, data: undefined };
+		case "custom_message":
+			return {
+				...entry,
+				content: typeof entry.content === "string" ? "" : [],
+				details: undefined,
+			};
+		case "branch_summary":
+			return { ...entry, summary: "", details: undefined };
+		case "compaction":
+			return {
+				...entry,
+				summary: "",
+				details: undefined,
+				systemMessage: undefined,
+			};
+		default:
+			return entry;
+	}
+}
+
+/**
+ * Load a session file with per-entry byte offsets.
+ * Caller runs migration, then {@link applyWorkingSetHydrate} to strip cold payloads.
+ */
+export function loadWorkingSetFromFile(filePath: string): WorkingSetLoadResult {
+	const fromIndex = tryLoadWorkingSetFromIndex(filePath);
+	if (fromIndex) return fromIndex;
+
+	const indexed = loadIndexedEntriesFromFile(filePath);
+	const locations = new Map<string, EntryFileLocation>();
+	const entries: FileEntry[] = [];
+	const indexRecords: SessionIndexEntry[] = [];
+	for (const row of indexed) {
+		entries.push(row.entry);
+		locations.set(row.entry.id, { offset: row.offset, length: row.length });
+		indexRecords.push(indexEntryFromFileEntry(row.entry, row.offset, row.length));
+	}
+	if (indexRecords.length > 0) {
+		try {
+			writeSessionIndex(filePath, indexRecords);
+		} catch {
+			// Index is best-effort; JSONL remains authoritative.
+		}
+	}
+	return { entries, locations };
+}
+
+/**
+ * After open + migration + index build: keep compaction working set heavy,
+ * strip older entries to light stubs (offsets remain for on-demand hydrate).
+ * Returns the set of cold (stripped) entry ids.
+ */
+export function applyWorkingSetHydrate(
+	fileEntries: FileEntry[],
+	byId: Map<string, SessionEntry>,
+	leafId: string | null,
+	options?: { shouldStrip?: (id: string) => boolean },
+): Set<string> {
+	const sessionEntries: SessionEntry[] = [];
+	for (const entry of fileEntries) {
+		if (entry.type !== "session") sessionEntries.push(entry);
+	}
+	const workingSet = buildContextEntries(sessionEntries, leafId, byId);
+	const workingIds = new Set(workingSet.map((e) => e.id));
+	const coldIds = new Set<string>();
+
+	for (let i = 0; i < fileEntries.length; i++) {
+		const entry = fileEntries[i]!;
+		if (entry.type === "session") continue;
+		if (workingIds.has(entry.id)) continue;
+		if (options?.shouldStrip && !options.shouldStrip(entry.id)) continue;
+		// Single source with isNeverStripType (incl. custom MF4 — extension store / codemode).
+		if (isNeverStripType(entry.type)) continue;
+		const stripped = stripColdEntry(entry);
+		fileEntries[i] = stripped;
+		byId.set(stripped.id, stripped);
+		coldIds.add(stripped.id);
+	}
+	return coldIds;
 }
 
 /**
@@ -996,6 +1530,12 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
+	/** On-disk locations for on-demand hydrate (includes header; null when fully resident / in-memory). */
+	private entryLocations: Map<string, EntryFileLocation> | null = null;
+	/** Entry ids currently held as cold stubs (heavy payloads stripped). */
+	private coldIds: Set<string> = new Set();
+	/** N7: after a cold hydrate miss we rebuild locations from JSONL at most once per open. */
+	private entryLocationsRepaired = false;
 
 	private constructor(
 		cwd: string,
@@ -1029,7 +1569,16 @@ export class SessionManager {
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
-			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
+			let entries: FileEntry[];
+			let locations: Map<string, EntryFileLocation> | null = null;
+
+			if (preloadedFileEntries) {
+				entries = preloadedFileEntries;
+			} else {
+				const loaded = loadWorkingSetFromFile(this.sessionFile);
+				entries = loaded.entries;
+				locations = loaded.locations;
+			}
 
 			// If file was empty, initialize it with a valid session header. If it was
 			// non-empty but did not parse as a pi session, fail without modifying it.
@@ -1045,7 +1594,7 @@ export class SessionManager {
 				return;
 			}
 
-			this._loadEntries(entries);
+			this._loadEntries(entries, undefined, locations);
 			this.flushed = true;
 		} else {
 			const explicitPath = this.sessionFile;
@@ -1073,6 +1622,9 @@ export class SessionManager {
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
+		this.entryLocations = null;
+		this.coldIds.clear();
+		this.entryLocationsRepaired = false;
 		this.flushed = false;
 
 		if (this.persist) {
@@ -1082,22 +1634,48 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
-	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
+	private _loadEntries(
+		entries: FileEntry[],
+		options?: NewSessionOptions,
+		locations?: Map<string, EntryFileLocation> | null,
+	): void {
+		this.entryLocationsRepaired = false;
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 
 		if (header) {
 			this.fileEntries = entries;
 			this.sessionId = header.id;
 
-			if (migrateToCurrentVersion(this.fileEntries)) {
+			const migrated = migrateToCurrentVersion(this.fileEntries);
+			if (migrated) {
+				// Offsets are stale after rewrite; keep a fully hydrated tree.
+				this.entryLocations = null;
+				this.coldIds.clear();
 				this._rewriteFile();
+				this._buildIndex();
+				return;
 			}
 		} else {
 			this.newSession(options);
 			this.fileEntries = this.fileEntries.concat(entries);
+			this.entryLocations = null;
+			this.coldIds.clear();
+			this._buildIndex();
+			return;
 		}
 
 		this._buildIndex();
+
+		// Working Set Hydrate: strip pre-compaction payloads when we have on-disk offsets.
+		if (locations && locations.size > 0 && this.persist && this.sessionFile) {
+			this.entryLocations = locations;
+			this.coldIds = applyWorkingSetHydrate(this.fileEntries, this.byId, this.leafId, {
+				shouldStrip: (id) => locations.has(id),
+			});
+		} else {
+			this.entryLocations = null;
+			this.coldIds.clear();
+		}
 	}
 
 	private _buildIndex(): void {
@@ -1123,13 +1701,57 @@ export class SessionManager {
 
 	private _rewriteFile(): void {
 		if (!this.persist || !this.sessionFile) return;
+		// Never persist cold stubs back to disk.
+		if (this.coldIds.size > 0) this.hydrateAll("rewrite");
+		const locations = new Map<string, EntryFileLocation>();
+		let offset = 0;
 		const fd = openSync(this.sessionFile, "w");
 		try {
 			for (const entry of this.fileEntries) {
-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+				const json = JSON.stringify(entry);
+				const length = Buffer.byteLength(json, "utf8");
+				writeFileSync(fd, `${json}\n`);
+				locations.set(entry.id, { offset, length });
+				offset += length + 1;
 			}
 		} finally {
 			closeSync(fd);
+		}
+		this.entryLocations = locations;
+		this._persistSessionIndex();
+	}
+
+	/** Best-effort sidecar index next to the JSONL (JSONL remains authoritative). */
+	private _persistSessionIndex(): void {
+		if (!this.persist || !this.sessionFile || !this.entryLocations) return;
+		if (!existsSync(this.sessionFile)) return;
+		const records: SessionIndexEntry[] = [];
+		for (const entry of this.fileEntries) {
+			const loc = this.entryLocations.get(entry.id);
+			if (!loc) {
+				try {
+					const indexed = loadIndexedEntriesFromFile(this.sessionFile);
+					if (indexed.length === 0) return;
+					writeSessionIndex(
+						this.sessionFile,
+						indexed.map((row) => indexEntryFromFileEntry(row.entry, row.offset, row.length)),
+					);
+					const locations = new Map<string, EntryFileLocation>();
+					for (const row of indexed) {
+						locations.set(row.entry.id, { offset: row.offset, length: row.length });
+					}
+					this.entryLocations = locations;
+				} catch {
+					// ignore
+				}
+				return;
+			}
+			records.push(indexEntryFromFileEntry(entry, loc.offset, loc.length));
+		}
+		try {
+			writeSessionIndex(this.sessionFile, records);
+		} catch {
+			// ignore
 		}
 	}
 
@@ -1174,17 +1796,32 @@ export class SessionManager {
 
 		if (!this.flushed) {
 			if (!this._hasConversation()) return;
+			const locations = new Map<string, EntryFileLocation>();
+			let offset = 0;
 			const fd = openSync(this.sessionFile, "wx");
 			try {
 				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
+					const json = JSON.stringify(e);
+					const length = Buffer.byteLength(json, "utf8");
+					writeFileSync(fd, `${json}\n`);
+					locations.set(e.id, { offset, length });
+					offset += length + 1;
 				}
 			} finally {
 				closeSync(fd);
 			}
 			this.flushed = true;
+			this.entryLocations = locations;
+			this._persistSessionIndex();
 		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			const json = JSON.stringify(entry);
+			const length = Buffer.byteLength(json, "utf8");
+			const offset = existsSync(this.sessionFile) ? statSync(this.sessionFile).size : 0;
+			appendFileSync(this.sessionFile, `${json}\n`);
+			if (this.entryLocations) {
+				this.entryLocations.set(entry.id, { offset, length });
+				this._persistSessionIndex();
+			}
 		}
 	}
 
@@ -1283,6 +1920,7 @@ export class SessionManager {
 			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
 		};
 		this._appendEntry(entry);
+		this._releaseOutsideWorkingSet();
 		return entry.id;
 	}
 
@@ -1398,6 +2036,118 @@ export class SessionManager {
 	}
 
 	// =========================================================================
+	// Working Set Hydrate
+	// =========================================================================
+
+	/** True when every entry is fully resident in memory (no cold stubs). */
+	isFullyHydrated(): boolean {
+		return this.coldIds.size === 0;
+	}
+
+	/** Ids currently held as cold stubs (testing / diagnostics). */
+	getColdEntryIds(): ReadonlySet<string> {
+		return this.coldIds;
+	}
+
+	/**
+	 * Re-read one cold stub from disk into a full entry.
+	 * No-op when already hydrated or no session file.
+	 */
+	hydrateEntry(id: string): SessionEntry | undefined {
+		if (!this.coldIds.has(id)) return this.byId.get(id);
+		if (!this.sessionFile || !this.entryLocations) return this.byId.get(id);
+		const tryInstall = (location: EntryFileLocation): SessionEntry | undefined => {
+			const parsed = readEntryAtLocation(this.sessionFile!, location);
+			// MF2: dirty offset must not transplant another row's payload under this id.
+			if (!parsed || parsed.type === "session" || parsed.id !== id) return undefined;
+			const full = parsed as SessionEntry;
+			const index = this.fileEntries.findIndex((e) => e.type !== "session" && e.id === id);
+			if (index >= 0) this.fileEntries[index] = full;
+			this.byId.set(id, full);
+			this.coldIds.delete(id);
+			this.entryLocations!.set(id, location);
+			return full;
+		};
+
+		const location = this.entryLocations.get(id);
+		if (location) {
+			const installed = tryInstall(location);
+			if (installed) return installed;
+		}
+
+		// N7: seal-intact idx with wrong cold offsets — recover content once via JSONL rescan,
+		// rewrite honest idx, then retry. Prefer recover over leaving empty stubs after hydrateAll.
+		if (!this.entryLocationsRepaired) {
+			this.entryLocationsRepaired = true;
+			if (this._repairEntryLocationsFromJsonl()) {
+				const repaired = this.entryLocations.get(id);
+				if (repaired) {
+					const installed = tryInstall(repaired);
+					if (installed) return installed;
+				}
+			}
+		}
+
+		// Still missing: drop the bad location so callers do not keep retrying a poisoned range.
+		this.entryLocations.delete(id);
+		return this.byId.get(id);
+	}
+
+	/**
+	 * N7: treat cold hydrate failure as idx poison — rescan JSONL for locations and rewrite idx.
+	 * One full scan; subsequent hydrates use the repaired map.
+	 */
+	private _repairEntryLocationsFromJsonl(): boolean {
+		if (!this.sessionFile || !this.persist) return false;
+		try {
+			const indexed = loadIndexedEntriesFromFile(this.sessionFile);
+			if (indexed.length === 0) return false;
+			const locations = new Map<string, EntryFileLocation>();
+			const records: SessionIndexEntry[] = [];
+			for (const row of indexed) {
+				locations.set(row.entry.id, { offset: row.offset, length: row.length });
+				records.push(indexEntryFromFileEntry(row.entry, row.offset, row.length));
+			}
+			this.entryLocations = locations;
+			try {
+				writeSessionIndex(this.sessionFile, records);
+			} catch {
+				// Index rewrite is best-effort; in-memory locations still recover hydrate.
+			}
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Ensure the full transcript is resident (fork, tree, export, rewrite).
+	 * Model context does not need this — buildContextEntries already uses the working set.
+	 */
+	hydrateAll(_reason?: string): void {
+		if (this.coldIds.size === 0) return;
+		if (!this.sessionFile || !this.entryLocations) {
+			this.coldIds.clear();
+			return;
+		}
+		for (const id of [...this.coldIds]) {
+			this.hydrateEntry(id);
+		}
+	}
+
+	/**
+	 * After compaction: drop heavy payloads that fell outside the new working set,
+	 * but only when an on-disk location exists so scroll/fork can rehydrate.
+	 */
+	private _releaseOutsideWorkingSet(): void {
+		if (!this.entryLocations || this.entryLocations.size === 0) return;
+		const locations = this.entryLocations;
+		this.coldIds = applyWorkingSetHydrate(this.fileEntries, this.byId, this.leafId, {
+			shouldStrip: (id) => locations.has(id),
+		});
+	}
+
+	// =========================================================================
 	// Tree Traversal
 	// =========================================================================
 
@@ -1410,6 +2160,7 @@ export class SessionManager {
 	}
 
 	getEntry(id: string): SessionEntry | undefined {
+		if (this.coldIds.has(id)) return this.hydrateEntry(id);
 		return this.byId.get(id);
 	}
 
@@ -1469,6 +2220,7 @@ export class SessionManager {
 	getBranch(fromId?: string): SessionEntry[] {
 		const path: SessionEntry[] = [];
 		const startId = fromId ?? this.leafId;
+		// Use byId (not getEntry) so structural walks do not hydrate the entire cold zone.
 		let current = startId ? this.byId.get(startId) : undefined;
 		while (current) {
 			path.push(current);
@@ -1483,7 +2235,8 @@ export class SessionManager {
 	 * Uses tree traversal from current leaf.
 	 */
 	buildContextEntries(): SessionEntry[] {
-		return buildContextEntries(this.getEntries(), this.leafId, this.byId);
+		// byId is enough for path walk; avoid copying cold stubs via getEntries().
+		return buildContextEntries([], this.leafId, this.byId);
 	}
 
 	/**
@@ -1491,7 +2244,7 @@ export class SessionManager {
 	 * Uses tree traversal from current leaf.
 	 */
 	buildSessionProjection(): SessionProjection {
-		return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+		return buildSessionProjection([], this.leafId, this.byId);
 	}
 
 	buildSessionContext(): SessionContext {
@@ -1527,6 +2280,7 @@ export class SessionManager {
 	 * Orphaned entries (broken parent chain) are also returned as roots.
 	 */
 	getTree(): SessionTreeNode[] {
+		this.hydrateAll("getTree");
 		const entries = this.getEntries();
 		const nodeMap = new Map<string, SessionTreeNode>();
 		const roots: SessionTreeNode[] = [];
@@ -1630,6 +2384,7 @@ export class SessionManager {
 	 * Returns the new session file path, or undefined if not persisting.
 	 */
 	createBranchedSession(leafId: string): string | undefined {
+		this.hydrateAll("createBranchedSession");
 		const previousSessionFile = this.sessionFile;
 		const path = this.getBranch(leafId);
 		if (path.length === 0) {
@@ -1712,6 +2467,8 @@ export class SessionManager {
 			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
+			this.entryLocations = null;
+			this.coldIds.clear();
 			this._buildIndex();
 
 			// Use the same rule as _persist(): write now if the branched path already
@@ -1743,6 +2500,8 @@ export class SessionManager {
 		}
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 		this.sessionId = newSessionId;
+		this.entryLocations = null;
+		this.coldIds.clear();
 		this._buildIndex();
 		return undefined;
 	}

@@ -4215,6 +4215,8 @@ export class AgentSession {
 	 * Get all user messages from session for fork selector.
 	 */
 	getUserMessagesForForking(): Array<{ entryId: string; text: string }> {
+		// Cold stubs have empty content; materialize so pre-compaction users stay forkable.
+		this.sessionManager.hydrateAll("forkUserList");
 		const entries = this.sessionManager.getEntries();
 		const result: Array<{ entryId: string; text: string }> = [];
 

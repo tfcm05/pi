@@ -257,6 +257,9 @@ export class SelectList implements Component {
 	}
 
 	private notifySelectionChange(): void {
+		// Selection is owned state: mark dirty here so retained cache does not depend on
+		// the focused component's post-handleInput invalidate (extension customs may focus a parent).
+		this.invalidate();
 		const selectedItem = this.filteredItems[this.selectedIndex];
 		if (selectedItem && this.onSelectionChange) {
 			this.onSelectionChange(selectedItem);

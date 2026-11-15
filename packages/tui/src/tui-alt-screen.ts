@@ -4,7 +4,7 @@ import {
 	type AltScreenSearchMatch,
 	getAltScreenSearchMatchKey,
 } from "./alt-screen-search.ts";
-import { linkComponentParent } from "./component-tree.ts";
+import { componentParent, linkComponentParent } from "./component-tree.ts";
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import { ScrollView } from "./components/scroll-view.ts";
 import { getKeybindings } from "./keybindings.ts";
@@ -325,10 +325,33 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	setLayoutRoot(component: Component | undefined): void {
-		if (this.layoutRoot === component) return;
+		if (this.layoutRoot === component) {
+			// Same root may have been reparented by TUI.addChild; restore layout parent links.
+			if (component) {
+				this.relinkLayoutSubtree(component);
+				linkComponentParent(component, this);
+			}
+			return;
+		}
+		if (this.layoutRoot && componentParent(this.layoutRoot) === this) {
+			linkComponentParent(this.layoutRoot, undefined);
+		}
 		this.layoutRoot = component;
+		if (component) {
+			this.relinkLayoutSubtree(component);
+			linkComponentParent(component, this);
+		}
 		this.currentLayout = undefined;
 		this.requestRender();
+	}
+
+	/** Make dirty bubbling follow the layout render tree (VStack / ScrollView), not TUI.children. */
+	private relinkLayoutSubtree(parent: Component): void {
+		if (!(parent instanceof Container)) return;
+		for (const child of parent.children) {
+			linkComponentParent(child, parent);
+			this.relinkLayoutSubtree(child);
+		}
 	}
 
 	override render(width: number): string[] {

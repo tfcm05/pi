@@ -13,6 +13,8 @@ interface Placement {
 	height: number;
 }
 const seenGeneration = new WeakMap<Component, number>();
+/** Status-bar style components that must re-read live state every paint. */
+const alwaysDirty = new WeakSet<Component>();
 
 let rendering: RenderContext | undefined;
 
@@ -52,6 +54,16 @@ export function markComponentDirty(component: Component): void {
 }
 
 /**
+ * Opt a component out of retained-line caching. Use for status bars that re-read live
+ * session/provider state every paint (model, context %, git branch, extension statuses).
+ * Manual invalidate on every mutation path is too easy to miss; bare requestRender then
+ * keeps painting stale cached lines.
+ */
+export function markAlwaysDirty(component: Component): void {
+	alwaysDirty.add(component);
+}
+
+/**
  * Frame-persistent render cache. Line storage is bounded to the components touched
  * in the latest frame, or to an explicit viewport window.
  */
@@ -66,6 +78,8 @@ export class RenderContext {
 	private cache = new Map<Component, CacheEntry[]>();
 	private touched = new Set<Component>();
 	private dirty = new WeakSet<Component>();
+	/** alwaysDirty components touched this frame; endFrame re-dirties them for the next paint. */
+	private volatile = new Set<Component>();
 	private placements: Placement[] = [];
 	private placeY = 0;
 	private origin = 0;
@@ -76,6 +90,7 @@ export class RenderContext {
 
 	beginFrame(): void {
 		this.touched.clear();
+		this.volatile.clear();
 		this.placements = [];
 		this.placeY = 0;
 		this.origin = 0;
@@ -152,6 +167,10 @@ export class RenderContext {
 	}
 
 	lookup(component: Component, width: number): string[] | undefined {
+		if (alwaysDirty.has(component)) {
+			this.volatile.add(component);
+			return undefined;
+		}
 		const found = this.cache
 			.get(component)
 			?.find((entry) => entry.width === width && entry.generation === this.generation);
@@ -162,6 +181,10 @@ export class RenderContext {
 	}
 
 	store(component: Component, width: number, lines: string[]): void {
+		if (alwaysDirty.has(component)) {
+			this.volatile.add(component);
+			return;
+		}
 		this.touched.add(component);
 		this.dirty.delete(component);
 		this.misses++;
@@ -203,6 +226,9 @@ export class RenderContext {
 		}
 		this.ended = true;
 		this.freshFrame = false;
+		// Drop ancestor composites that embedded alwaysDirty leaves this frame.
+		for (const component of this.volatile) this.markDirty(component);
+		this.volatile.clear();
 	}
 }
 
@@ -219,6 +245,12 @@ function verifyCachedLines(component: Component, width: number, cached: string[]
 export function cachedComponentLines(ctx: RenderContext | undefined, component: Component, width: number): string[] {
 	const safeWidth = Math.max(1, Math.floor(width));
 	if (!ctx) return component.render(safeWidth);
+	// Orphan subtrees (no path to a bound TUI root) cannot markDirty into the retained
+	// context. Extension ui.custom factories often wrap an unlinked Container+SelectList;
+	// caching those leaves freezes selection after handleInput. Always re-render orphans.
+	if (!contextFor(component)) {
+		return component.render(safeWidth);
+	}
 	const hit = ctx.freshFrame ? undefined : ctx.lookup(component, safeWidth);
 	if (hit) {
 		verifyCachedLines(component, safeWidth, hit);

@@ -70,7 +70,7 @@ function frame(theme: Theme, title: string, body: Component[], footer?: string):
 
 const MAX_VISIBLE_ITEMS = 12;
 
-export class McpManagerView implements McpUi, Component, Focusable {
+export class McpManagerView extends Container implements McpUi, Focusable {
 	private readonly tui: TUI;
 	private readonly theme: Theme;
 	private readonly keybindings: KeybindingsManager;
@@ -80,10 +80,13 @@ export class McpManagerView implements McpUi, Component, Focusable {
 	private _focused = false;
 
 	constructor(tui: TUI, theme: Theme, keybindings: KeybindingsManager) {
+		super();
 		this.tui = tui;
 		this.theme = theme;
 		this.keybindings = keybindings;
 		this.content = frame(theme, "MCP servers", [new Text(theme.fg("muted", "Loading…"), 1, 1)]);
+		// Mount content in the Container tree so retained dirty bubbles like built-in selectors.
+		this.addChild(this.content);
 	}
 
 	get focused(): boolean {
@@ -101,6 +104,9 @@ export class McpManagerView implements McpUi, Component, Focusable {
 		this.inputHandler = inputHandler;
 		this.inputTarget = inputTarget;
 		if (this.inputTarget) this.inputTarget.focused = this._focused;
+		// Same contract as built-in selectors: structural change via Container + schedule a frame.
+		this.clear();
+		this.addChild(content);
 		this.tui.requestRender();
 	}
 
@@ -225,18 +231,15 @@ export class McpManagerView implements McpUi, Component, Focusable {
 	}
 
 	handleInput(data: string): void {
+		// Mutations go through SelectList/Input (markDirty) or rebuild setContent (Container dirty).
+		// TUI already invalidates the focused component and schedules an immediate frame.
 		this.inputHandler?.(data);
-		this.tui.requestRender();
 	}
 
-	render(width: number): string[] {
-		return this.content
+	override render(width: number): string[] {
+		return super
 			.render(width)
 			.map((line) => (visibleWidth(line) > width ? truncateToWidth(line, width, "") : line));
-	}
-
-	invalidate(): void {
-		this.content.invalidate();
 	}
 }
 
