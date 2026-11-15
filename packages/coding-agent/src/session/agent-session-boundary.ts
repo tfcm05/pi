@@ -3,27 +3,46 @@
  * Single AgentSession authority; no second session.
  */
 
-import type { AgentMessage } from "pi-agent-core";
+import type { Agent, AgentMessage } from "pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "pi-ai";
-import type { BoundaryContextPreview, SessionBoundaryDraft } from "../core/extensions/index.ts";
+import type { BoundaryContextPreview, ExtensionRunner, SessionBoundaryDraft } from "../core/extensions/index.ts";
 import { estimateProjectedContextTokens } from "./compaction/index.ts";
 import { convertToLlm } from "../shared/messages.ts";
 import { type SessionEntry, SessionManager } from "../persistence/session-manager.ts";
+import type { AgentSessionEvent } from "./agent-session-types.ts";
+import type { AgentSessionQueueState, AgentSessionRunState } from "./agent-session-state.ts";
 
-import type { AgentSessionBoundaryHost } from "./agent-session-host.ts";
-
+export type SessionBoundaryAccess = {
+	_run: AgentSessionRunState;
+	_queue: AgentSessionQueueState;
+	agent: Agent;
+	sessionManager: SessionManager;
+	_cwd: string;
+	_extensionRunner: ExtensionRunner;
+	emit: (event: AgentSessionEvent) => void;
+	applyBoundaryDrafts: (manager: SessionManager, drafts: SessionBoundaryDraft[]) => SessionEntry[];
+	buildBoundaryContext: (
+		drafts: SessionBoundaryDraft[],
+		boundary: "turn_end" | "agent_before_settle",
+	) => BoundaryContextPreview;
+	commitBoundaryDrafts: (drafts: SessionBoundaryDraft[]) => void;
+	createBoundaryPreviewManager: (drafts: SessionBoundaryDraft[]) => SessionManager;
+	getPendingBoundaryMessages: () => AgentMessage[];
+	flushPendingCustomMessages: () => void;
+	reportInvalidBoundaryContinuation: (event: "turn_end" | "agent_before_settle") => void;
+};
 
 export async function session_dispatchTurnEndBoundary(
-	session: AgentSessionBoundaryHost,
+	access: SessionBoundaryAccess,
 	message: AssistantMessage,
 	toolResults: ToolResultMessage[],
 ): Promise<boolean> {
-	session._run.lastActivityOutcome =
+	access._run.lastActivityOutcome =
 		message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" ? "error" : "completed";
-	const messageEntryId = session.sessionManager.getEntryIdByMessage(message);
-	if (!session._extensionRunner.hasHandlers("turn_end")) return false;
+	const messageEntryId = access.sessionManager.getEntryIdByMessage(message);
+	if (!access._extensionRunner.hasHandlers("turn_end")) return false;
 	if (!messageEntryId) {
-		session._extensionRunner.emitError({
+		access._extensionRunner.emitError({
 			extensionPath: "<boundary>",
 			event: "turn_end",
 			error: "turn_end could not resolve the persisted assistant entry ID",
@@ -31,34 +50,37 @@ export async function session_dispatchTurnEndBoundary(
 		return false;
 	}
 	const toolResultEntryIds = toolResults.flatMap((result) => {
-		const entryId = session.sessionManager.getEntryIdByMessage(result);
+		const entryId = access.sessionManager.getEntryIdByMessage(result);
 		return entryId ? [entryId] : [];
 	});
-	const boundary = await session._extensionRunner.emitBoundary(
+	const boundary = await access._extensionRunner.emitBoundary(
 		{
 			type: "turn_end",
-			turnIndex: session._run.turnIndex,
+			turnIndex: access._run.turnIndex,
 			message,
 			toolResults,
 			messageEntryId,
 			toolResultEntryIds,
-			outcome: session._run.lastActivityOutcome,
+			outcome: access._run.lastActivityOutcome,
 		},
-		(entries: any) => session._buildBoundaryContext(entries, "turn_end"),
+		(entries: any) => access.buildBoundaryContext(entries, "turn_end"),
 	);
-	session._commitBoundaryDrafts(boundary.entries);
-	if (boundary.continue && !session._buildBoundaryContext([], "turn_end").canContinue) {
-		session._reportInvalidBoundaryContinuation("turn_end");
+	access.commitBoundaryDrafts(boundary.entries);
+	if (boundary.continue && !access.buildBoundaryContext([], "turn_end").canContinue) {
+		access.reportInvalidBoundaryContinuation("turn_end");
 		return false;
 	}
 	return boundary.continue;
 }
 
-export function session_installAgentBoundaryHooks(session: AgentSessionBoundaryHost): void {
-	const previousFinishTurn = session.agent.finishTurn;
-	session.agent.finishTurn = async (turn: any, signal: any) => {
-		session._run.boundaryDispatchedMessages.add(turn.message);
-		const extensionContinue = await session._dispatchTurnEndBoundary(turn.message, turn.toolResults);
+export function session_installAgentBoundaryHooks(
+	access: SessionBoundaryAccess,
+	dispatchTurnEndBoundary: (message: AssistantMessage, toolResults: ToolResultMessage[]) => Promise<boolean>,
+): void {
+	const previousFinishTurn = access.agent.finishTurn;
+	access.agent.finishTurn = async (turn: any, signal: any) => {
+		access._run.boundaryDispatchedMessages.add(turn.message);
+		const extensionContinue = await dispatchTurnEndBoundary(turn.message, turn.toolResults);
 		const previousDecision = await previousFinishTurn?.(turn, signal);
 		if (previousDecision?.action === "end") return previousDecision;
 		if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
@@ -66,15 +88,14 @@ export function session_installAgentBoundaryHooks(session: AgentSessionBoundaryH
 	};
 }
 
-export function session_refreshFinalizedContext(session: AgentSessionBoundaryHost): void {
-	// The message→entryId mapping is the memoized projection view
-	// (sessionManager.getEntryIdByMessage); no separate WeakMap backfill.
-	session.agent.state.messages = session.sessionManager.buildSessionProjection().messages;
+export function session_refreshFinalizedContext(agent: Agent, sessionManager: SessionManager): void {
+	agent.state.messages = sessionManager.buildSessionProjection().messages;
 }
 
 export function session_applyBoundaryDrafts(
-	session: AgentSessionBoundaryHost,
-	manager: SessionManager, drafts: SessionBoundaryDraft[]
+	_managerAccess: SessionBoundaryAccess,
+	manager: SessionManager,
+	drafts: SessionBoundaryDraft[],
 ): SessionEntry[] {
 	const appended: SessionEntry[] = [];
 	for (const draft of drafts) {
@@ -117,32 +138,34 @@ export function session_applyBoundaryDrafts(
 }
 
 export function session_createBoundaryPreviewManager(
-	session: AgentSessionBoundaryHost,
-	drafts: SessionBoundaryDraft[]
+	access: SessionBoundaryAccess,
+	drafts: SessionBoundaryDraft[],
 ): SessionManager {
-	const header = session.sessionManager.getHeader();
+	const header = access.sessionManager.getHeader();
 	if (!header) throw new Error("Session header is missing");
-	const manager = SessionManager.inMemory(session._cwd, undefined, [header, ...session.sessionManager.getBranch()]);
-	session._applyBoundaryDrafts(manager, drafts);
+	const manager = SessionManager.inMemory(access._cwd, undefined, [header, ...access.sessionManager.getBranch()]);
+	session_applyBoundaryDrafts(access, manager, drafts);
 	return manager;
 }
 
-export function session_getPendingBoundaryMessages(session: AgentSessionBoundaryHost): AgentMessage[] {
-	return [...session.agent.peekQueuedMessages(), ...session._queue.pendingCustomMessages];
+export function session_getPendingBoundaryMessages(
+	access: SessionBoundaryAccess,
+): AgentMessage[] {
+	return [...access.agent.peekQueuedMessages(), ...access._queue.pendingCustomMessages];
 }
 
 export function session_buildBoundaryContext(
-	session: AgentSessionBoundaryHost,
+	access: SessionBoundaryAccess,
 	drafts: SessionBoundaryDraft[],
 	boundary: "turn_end" | "agent_before_settle",
 ): BoundaryContextPreview {
-	const projection = session._createBoundaryPreviewManager(drafts).buildSessionProjection();
-	const pendingMessages = session._getPendingBoundaryMessages();
+	const projection = session_createBoundaryPreviewManager(access, drafts).buildSessionProjection();
+	const pendingMessages = session_getPendingBoundaryMessages(access);
 	const llmMessages = convertToLlm(projection.messages);
 	const finalRole = llmMessages[llmMessages.length - 1]?.role;
 	const hasNonSystemContext = llmMessages.some((message) => message.role !== "system");
 	const contextCanContinue = hasNonSystemContext && finalRole !== "assistant";
-	const pendingCustomContext = session._queue.pendingCustomMessages.length > 0;
+	const pendingCustomContext = access._queue.pendingCustomMessages.length > 0;
 	return {
 		contextEntries: projection.entries,
 		contextMessages: projection.messages,
@@ -152,52 +175,51 @@ export function session_buildBoundaryContext(
 			contextCanContinue ||
 			pendingCustomContext ||
 			(boundary === "turn_end"
-				? session.agent.hasQueuedMessages()
-				: finalRole === "assistant" && session.agent.hasQueuedMessages()),
+				? access.agent.hasQueuedMessages()
+				: finalRole === "assistant" && access.agent.hasQueuedMessages()),
 	};
 }
 
 export function session_commitBoundaryDrafts(
-	session: AgentSessionBoundaryHost,
-	drafts: SessionBoundaryDraft[]
+	access: SessionBoundaryAccess,
+	drafts: SessionBoundaryDraft[],
 ): void {
-	const appended = session._applyBoundaryDrafts(session.sessionManager, drafts);
-	session._refreshFinalizedContext();
-	for (const entry of appended) session._emit({ type: "entry_appended", entry });
+	const appended = session_applyBoundaryDrafts(access, access.sessionManager, drafts);
+	session_refreshFinalizedContext(access.agent, access.sessionManager);
+	for (const entry of appended) access.emit({ type: "entry_appended", entry });
 }
 
 export function session_reportInvalidBoundaryContinuation(
-	session: AgentSessionBoundaryHost,
-	event: "turn_end" | "agent_before_settle"
+	access: SessionBoundaryAccess,
+	event: "turn_end" | "agent_before_settle",
 ): void {
-	session._extensionRunner.emitError({
+	access._extensionRunner.emitError({
 		extensionPath: "<boundary>",
 		event,
 		error: `${event} requested continuation without runnable model context`,
 	});
 }
 
-export async function session_runBeforeSettleBoundary(session: AgentSessionBoundaryHost): Promise<boolean> {
-	if (!session._extensionRunner.hasHandlers("agent_before_settle")) return session.agent.hasQueuedMessages();
-	session._run.isBeforeSettle = true;
-	session._run.abortDuringBeforeSettle = false;
+export async function session_runBeforeSettleBoundary(access: SessionBoundaryAccess): Promise<boolean> {
+	if (!access._extensionRunner.hasHandlers("agent_before_settle")) return access.agent.hasQueuedMessages();
+	access._run.isBeforeSettle = true;
+	access._run.abortDuringBeforeSettle = false;
 	try {
-		const result = await session._extensionRunner.emitBoundary(
-			{ type: "agent_before_settle", outcome: session._run.lastActivityOutcome },
-			(entries: any) => session._buildBoundaryContext(entries, "agent_before_settle"),
+		const result = await access._extensionRunner.emitBoundary(
+			{ type: "agent_before_settle", outcome: access._run.lastActivityOutcome },
+			(entries: any) => access.buildBoundaryContext(entries, "agent_before_settle"),
 		);
-		session._commitBoundaryDrafts(result.entries);
-		session._flushPendingCustomMessages();
-		const finalContext = session._buildBoundaryContext([], "agent_before_settle");
-		if (session._run.abortDuringBeforeSettle) return false;
-		const shouldContinue = result.continue || session.agent.hasQueuedMessages();
+		access.commitBoundaryDrafts(result.entries);
+		access.flushPendingCustomMessages();
+		const finalContext = access.buildBoundaryContext([], "agent_before_settle");
+		if (access._run.abortDuringBeforeSettle) return false;
+		const shouldContinue = result.continue || access.agent.hasQueuedMessages();
 		if (shouldContinue && !finalContext.canContinue) {
-			if (result.continue) session._reportInvalidBoundaryContinuation("agent_before_settle");
+			if (result.continue) access.reportInvalidBoundaryContinuation("agent_before_settle");
 			return false;
 		}
 		return shouldContinue;
 	} finally {
-		session._run.isBeforeSettle = false;
+		access._run.isBeforeSettle = false;
 	}
 }
-

@@ -5,7 +5,7 @@ import { areExperimentalFeaturesEnabled } from "../experimental.ts";
 import type { ContextUsage } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../shared/footer-data-provider.ts";
 import type { UsageTotals } from "../../../session/usage-totals.ts";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 
 /**
  * Sanitize text for display in a single-line status.

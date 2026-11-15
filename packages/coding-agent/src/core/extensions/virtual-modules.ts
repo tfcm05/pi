@@ -48,11 +48,6 @@ export function bindCodingAgentModule(moduleNamespace: object): void {
 	bundledPiCodingAgent = moduleNamespace;
 }
 
-/** True once the host namespace is bound (by provider or direct bind). */
-export function isHostBound(): boolean {
-	return bundledPiCodingAgent !== undefined;
-}
-
 /** Resolve and bind the host namespace through the registered provider. Throws if none is registered. */
 export async function bindHostViaProvider(): Promise<void> {
 	if (bundledPiCodingAgent) return;

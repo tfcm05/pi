@@ -217,17 +217,16 @@ if (unexplained.length) {
 	process.exit(1);
 }
 
-// 基线理由过期检查：一条 baseline reason 不应比它所解释的前提活得更久。
-// 每个条目把某条已入基线的违规映射到“其记录的过期条件是否已满足”。
-// 满足时大声告警，促使重新审视（修复，或带新理由重新钉住），
-// 而不是无声地永远留在基线里。
+// Baseline reason expiry check: a baseline reason must not outlive the premise it explained.
+// Each entry maps a baselined violation to "has its recorded expiry condition been met?".
+// When met, warn loudly so the entry gets re-reviewed (fix it, or re-pin with a new reason)
+// instead of sitting in the baseline silently forever.
 const EXPIRED_REASONS = {};
 for (const s of soft) {
 	if (EXPIRED_REASONS[s] && reasons[s]) {
 		console.warn(
 			`WARN baselined reason expired for: ${s}\n` +
-				`  Its expiry condition is met. Re-review: fix the violation or re-pin with an updated reason.\n` +
-				`  其过期条件已满足，请重新审视：修复该违规，或更新理由后重新钉住。`,
+				"  Its expiry condition is met. Re-review: fix the violation or re-pin with an updated reason.",
 		);
 	}
 }

@@ -51,46 +51,22 @@ import {
 	createCustomMessage,
 } from "../shared/messages.ts";
 import {
-	ALL_SESSION_LIST_PUBLISH_INTERVAL,
+	CURRENT_SESSION_VERSION,
 	applyWorkingSetHydrate,
 	assertValidSessionId,
-	buildContextEntries,
 	buildEntryIdsByMessage,
 	buildSessionContext,
-	buildSessionInfosWithConcurrency,
 	buildSessionProjection,
-	projectContextEntry,
 	createSessionId,
-	findMostRecentSession,
 	generateId,
-	getDefaultSessionDir,
-	getDefaultSessionDirPath,
-	getSessionHeaderCwd,
-	indexEntryFromFileEntry,
-	listSessionsFromDir,
-	loadEntriesFromFile,
-	loadIndexedEntriesFromFile,
-	loadWorkingSetFromFile,
-	mapWithConcurrency,
-	MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
 	migrateToCurrentVersion,
-	readEntriesAtLocations,
-	readEntryAtLocation,
-	readSessionHeader,
-	readSessionHeaderForDiscovery,
-	sessionCwdMatches,
-	SessionHeaderScanLimitError,
-	sortSessionInfos,
-	writeSessionIndex,
+	projectContextEntry,
 	type BranchSummaryEntry,
 	type CompactionEntry,
+	type ContextEditEntry,
 	type CustomEntry,
 	type CustomMessageEntry,
-	type SessionFileCandidate,
-	type ContextEditEntry,
-	type EntryFileLocation,
 	type FileEntry,
-	type IndexedFileEntry,
 	type LabelEntry,
 	type ModelChangeEntry,
 	type NewSessionOptions,
@@ -98,18 +74,50 @@ import {
 	type SessionContext,
 	type SessionEntry,
 	type SessionHeader,
-	type SessionIndexEntry,
-	type SessionInfo,
 	type SessionInfoEntry,
-	type SessionListProgress,
 	type SessionMessageEntry,
 	type SessionProjection,
 	type SessionTreeNode,
 	type ThinkingLevelChangeEntry,
 	type UsageEntry,
-	type WorkingSetLoadResult,
-	CURRENT_SESSION_VERSION,
 } from "./session-projection.ts";
+import {
+	SessionHeaderScanLimitError,
+	indexEntryFromFileEntry,
+	loadEntriesFromFile,
+	loadIndexedEntriesFromFile,
+	loadWorkingSetFromFile,
+	readEntriesAtLocations,
+	readEntryAtLocation,
+	readSessionHeader,
+	readSessionHeaderForDiscovery,
+	writeSessionIndex,
+	type EntryFileLocation,
+	type IndexedFileEntry,
+	type SessionIndexEntry,
+	type WorkingSetLoadResult,
+} from "./session-store.ts";
+import {
+	ALL_SESSION_LIST_PUBLISH_INTERVAL,
+	MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
+	buildSessionInfosWithConcurrency,
+	findMostRecentSession,
+	getDefaultSessionDir,
+	getSessionHeaderCwd,
+	listSessionsFromDir,
+	mapWithConcurrency,
+	sessionCwdMatches,
+	sortSessionInfos,
+	type SessionFileCandidate,
+	type SessionInfo,
+	type SessionListProgress,
+} from "./session-discovery.ts";
+import {
+	getDefaultSessionDirPath,
+} from "./session-paths.ts";
+import {
+	buildContextEntries,
+} from "./session-context-entries.ts";
 
 // Stable public surface: re-export projection/persistence free functions and types.
 export {
@@ -182,7 +190,7 @@ export type ReadonlySessionManager = Pick<
 
 const SESSION_PERF_PROBE_KEY = Symbol.for("@pi/coding-agent/perf-probe");
 
-function bumpSessionProjectionRebuildProbe(): void {
+function bumpSessionProbe(field: "projectionRebuilds" | "projectionNoteAppends"): void {
 	type Probe = {
 		convertCalls: number;
 		convertMessages: number;
@@ -196,24 +204,7 @@ function bumpSessionProjectionRebuildProbe(): void {
 		projectionRebuilds: 0,
 		projectionNoteAppends: 0,
 	});
-	probe.projectionRebuilds++;
-}
-
-function bumpSessionProjectionNoteAppendProbe(): void {
-	type Probe = {
-		convertCalls: number;
-		convertMessages: number;
-		projectionRebuilds: number;
-		projectionNoteAppends: number;
-	};
-	const g = globalThis as typeof globalThis & { [SESSION_PERF_PROBE_KEY]?: Probe };
-	const probe = (g[SESSION_PERF_PROBE_KEY] ??= {
-		convertCalls: 0,
-		convertMessages: 0,
-		projectionRebuilds: 0,
-		projectionNoteAppends: 0,
-	});
-	probe.projectionNoteAppends++;
+	probe[field]++;
 }
 
 export class SessionManager {
@@ -339,7 +330,7 @@ export class SessionManager {
 			return;
 		}
 
-		bumpSessionProjectionNoteAppendProbe();
+		bumpSessionProbe("projectionNoteAppends");
 
 		const projectedMessages = projectContextEntry(entry, undefined);
 		const projectedEntry: ProjectedSessionEntry = { sourceEntry: entry, messages: projectedMessages };
@@ -1208,7 +1199,7 @@ export class SessionManager {
 			return this.projectionCache;
 		}
 
-		bumpSessionProjectionRebuildProbe();
+		bumpSessionProbe("projectionRebuilds");
 		const projection = buildSessionProjection([], this.leafId, this.byId);
 		this.projectionCache = projection;
 		this.projectionFingerprint = fingerprint;

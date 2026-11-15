@@ -1,7 +1,7 @@
 import { Container, hyperlink, Text, type TUI } from "pi-tui";
 import { copyToClipboard } from "../../../utils/clipboard.ts";
-import { theme } from "../theme/theme.ts";
-import { keyHint } from "./keybinding-hints.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
+import { keyHint } from "../../../ui-kit/keybinding-hints.ts";
 
 /**
  * A sign-in URL with a click hint and a copy hint. Hosts call `copy()` when `app.message.copy` is

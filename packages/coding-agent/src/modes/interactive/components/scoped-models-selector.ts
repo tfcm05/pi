@@ -11,9 +11,9 @@ import {
 	Text,
 } from "pi-tui";
 import { getModelSearchText } from "../model-search.ts";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyDisplayText } from "./keybinding-hints.ts";
+import { keyDisplayText } from "../../../ui-kit/keybinding-hints.ts";
 
 // EnabledIds: null = all enabled (no filter), string[] = explicit ordered list
 type EnabledIds = string[] | null;

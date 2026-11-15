@@ -324,21 +324,3 @@ export function createCodemodeToolDefinition(
 		...codemodeRenderers,
 	};
 }
-
-/**
- * Create the codemode tool as an AgentTool. The description lists the given tools; the script can
- * call whatever tools the agent loop provides at execution time.
- */
-export function createCodemodeTool(
-	tools: readonly AgentTool<any>[] = [],
-	options: CodemodeToolOptions = {},
-): AgentTool<typeof codemodeSchema> {
-	const definition = createCodemodeToolDefinition(options);
-	const tool = wrapToolDefinition(definition);
-	Object.assign(tool, {
-		description: createCodemodeDescription(tools, { models: options.models === true }),
-		promptSnippet: definition.promptSnippet,
-		promptGuidelines: definition.promptGuidelines,
-	});
-	return tool;
-}

@@ -57,7 +57,6 @@ import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "../mod
 import { type BashResult, executeBashWithOperations } from "../tools/bash-executor.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "../models/observability/cache-warmer.ts";
 import {
-	type CompactionPreparation,
 	type CompactionResult,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
@@ -92,7 +91,6 @@ import {
 	type ToolExecutionEndEvent,
 	type ToolExecutionStartEvent,
 	type ToolExecutionUpdateEvent,
-	type ToolExposure,
 	type ToolInfo,
 	type ToolLoadout,
 	type TreePreparation,
@@ -198,8 +196,6 @@ import {
 } from "./agent-session-inspect.ts";
 
 import {
-	session_runDefaultCompaction,
-	session_clearManualCompactionState,
 	sessionCompact,
 	sessionAbortCompaction,
 	sessionAbortBranchSummary,
@@ -208,6 +204,7 @@ import {
 	sessionSetAutoCompactionEnabled,
 	sessionAutoCompactionEnabled,
 } from "./agent-session-compaction.ts";
+import type { SessionCompactionAccess } from "./agent-session-compaction.ts";
 import {
 	sessionExecuteBash,
 	sessionRecordBashResult,
@@ -225,24 +222,19 @@ import {
 	sessionSetActiveToolsByName,
 	session_setActiveTools,
 	session_isAllowedTool,
-	session_isActivatable,
-	session_getToolExposure,
 	session_getCallableTools,
 	session_applyToolLoadout,
-	session_normalizePromptSnippet,
-	session_normalizePromptGuidelines,
 	session_refreshToolRegistry,
-	session_isDeclarable,
 	session_isActivatedOnRegistration,
 } from "./agent-session-tools.ts";
+import type { SessionToolsAccess } from "./agent-session-tools.ts";
 import {
 	sessionBindExtensions,
 	sessionExtendResourcesFromExtensions,
-	sessionBuildExtensionResourcePaths,
-	sessionGetExtensionSourceLabel,
 	session_applyExtensionBindings,
 	session_bindExtensionCore,
 } from "./agent-session-extensions.ts";
+import type { SessionExtensionBindAccess } from "./agent-session-extensions.ts";
 
 import {
 	session_dispatchTurnEndBoundary,
@@ -256,6 +248,7 @@ import {
 	session_reportInvalidBoundaryContinuation,
 	session_runBeforeSettleBoundary,
 } from "./agent-session-boundary.ts";
+import type { SessionBoundaryAccess } from "./agent-session-boundary.ts";
 import {
 	session_installAgentNextTurnRefresh,
 	session_rebuildSystemPrompt,
@@ -270,6 +263,7 @@ import {
 	session_tryExecuteExtensionCommand,
 	session_expandSkillCommand,
 } from "./agent-session-prompting.ts";
+import type { SessionPromptingAccess } from "./agent-session-prompting.ts";
 import {
 	session_handlePostAgentRun,
 	session_queueUserInput,
@@ -284,6 +278,7 @@ import {
 	sessionGetSteeringMessages,
 	sessionGetFollowUpMessages,
 } from "./agent-session-queue.ts";
+import type { SessionQueueAccess } from "./agent-session-queue.ts";
 import { createAgentSessionState } from "./agent-session-state.ts";
 
 export class AgentSession {
@@ -314,6 +309,219 @@ export class AgentSession {
 	/** Extension callback bindings. */
 	get _ext() {
 		return this._state.extension;
+	}
+
+	/**
+	 * Access shims for the `agent-session-*.ts` helper modules. Each opens a short-lived view over
+	 * this session's fields, which is what keeps those helpers free of `import type { AgentSession }`
+	 * (that import would close a module cycle). Helpers only read through these views.
+	 *
+	 * `_refreshToolRegistry` is the one exception: it *writes* `_toolDefinitions`, `_toolPromptSnippets`,
+	 * `_toolPromptGuidelines` and `_toolRegistry` as its way of installing a new registry. It is called
+	 * with `this` instead of `this._toolsAccess()`, so those assignments land on the real fields;
+	 * passing a throwaway view would silently discard them.
+	 */
+	private _toolsAccess(): SessionToolsAccess {
+		return {
+			agent: this.agent,
+			_toolRegistry: this._toolRegistry,
+			_toolDefinitions: this._toolDefinitions,
+			_toolPromptSnippets: this._toolPromptSnippets,
+			_toolPromptGuidelines: this._toolPromptGuidelines,
+			_baseToolDefinitions: this._baseToolDefinitions,
+			_customTools: this._customTools,
+			_extensionRunner: this._extensionRunner,
+			_allowedTools: this._allowedTools,
+			_allowlistFiltersMcp: this._allowlistFiltersMcp,
+			_excludedTools: this._excludedTools,
+			_pendingToolNames: this._pendingToolNames,
+			_rebuildSystemPrompt: (toolNames: string[]) => this._rebuildSystemPrompt(toolNames),
+			_setHiddenDeclarations: (hidden: ReadonlySet<string>) => this._setHiddenDeclarations(hidden),
+		};
+	}
+
+	private _boundaryAccess(): SessionBoundaryAccess {
+		return {
+			_run: this._run,
+			_queue: this._queue,
+			agent: this.agent,
+			sessionManager: this.sessionManager,
+			_cwd: this._cwd,
+			_extensionRunner: this._extensionRunner,
+			emit: (event: AgentSessionEvent) => this._emit(event),
+			applyBoundaryDrafts: (manager: SessionManager, drafts: SessionBoundaryDraft[]) =>
+				this._applyBoundaryDrafts(manager, drafts),
+			buildBoundaryContext: (drafts: SessionBoundaryDraft[], boundary: "turn_end" | "agent_before_settle") =>
+				this._buildBoundaryContext(drafts, boundary),
+			commitBoundaryDrafts: (drafts: SessionBoundaryDraft[]) => this._commitBoundaryDrafts(drafts),
+			createBoundaryPreviewManager: (drafts: SessionBoundaryDraft[]) => this._createBoundaryPreviewManager(drafts),
+			getPendingBoundaryMessages: () => this._getPendingBoundaryMessages(),
+			flushPendingCustomMessages: () => this._flushPendingCustomMessages(),
+			reportInvalidBoundaryContinuation: (event: "turn_end" | "agent_before_settle") =>
+				this._reportInvalidBoundaryContinuation(event),
+		};
+	}
+
+	private _queueAccess(): SessionQueueAccess {
+		return {
+			_queue: this._queue,
+			_run: this._run,
+			agent: this.agent,
+			isStreaming: this.isStreaming,
+			promptTemplates: this.promptTemplates,
+			extensionRunnerGetCommand: (name: string) => this._extensionRunner.getCommand(name),
+			emit: (event: AgentSessionEvent) => this._emit(event),
+			finishCancelledRetry: () => this._finishCancelledRetry(),
+			isRetryableError: (message: AssistantMessage) => this._isRetryableError(message),
+			prepareRetry: (message: AssistantMessage) => this._prepareRetry(message),
+			checkCompaction: (message: AssistantMessage) => this._checkCompaction(message),
+			runInputHandlers: (
+				text: string,
+				images: ImageContent[] | undefined,
+				source: InputSource,
+				streamingBehavior?: "steer" | "followUp",
+			) => this._runInputHandlers(text, images, source, streamingBehavior),
+			expandSkillCommand: (text: string) => this._expandSkillCommand(text),
+			queueSteer: (text: string, images?: ImageContent[]) => this._queueSteer(text, images),
+			queueFollowUp: (text: string, images?: ImageContent[]) => this._queueFollowUp(text, images),
+		};
+	}
+
+	private _compactionAccess(): SessionCompactionAccess {
+		return {
+			_recovery: this._recovery,
+			_run: this._run,
+			agent: this.agent,
+			sessionManager: this.sessionManager,
+			settingsManager: this.settingsManager,
+			getModel: () => this.model,
+			_extensionRunner: this._extensionRunner,
+			emit: (event: AgentSessionEvent) => this._emit(event),
+			getSummarizationRequestAuth: (model: Model<any>, signal?: AbortSignal) =>
+				this._getRequiredRequestAuth(model, signal),
+			summarizationRetryCallbacks: (
+				ctx:
+					| { source: "branchSummary" }
+					| { source: "compaction"; reason: "manual" | "threshold" | "overflow" },
+			) => this._summarizationRetryCallbacks(ctx),
+			refreshFinalizedContext: () => this._refreshFinalizedContext(),
+			resolveIdleWaitIfIdle: () => this._resolveIdleWaitIfIdle(),
+			emitSessionCompactFailed: (event: Omit<SessionCompactFailedEvent, "type">) =>
+				this._emitSessionCompactFailed(event),
+			omitRecoveryAttempt: (message: AssistantMessage) => this._omitRecoveryAttempt(message),
+			modelForMessage: (message: AssistantMessage) => this._modelForMessage(message),
+			abort: () => this.abort(),
+		};
+	}
+
+	private _promptingAccess(): SessionPromptingAccess {
+		const session = this;
+		return {
+			_queue: this._queue,
+			_recovery: this._recovery,
+			_run: this._run,
+			agent: this.agent,
+			settingsManager: this.settingsManager,
+			resourceLoader: this._resourceLoader,
+			promptTemplates: this.promptTemplates,
+			isStreaming: this.isStreaming,
+			getModel: () => session.model,
+			_cwd: this._cwd,
+			_pendingToolNames: this._pendingToolNames,
+			_hiddenDeclarations: this._hiddenDeclarations,
+			_toolRegistry: this._toolRegistry,
+			_toolPromptSnippets: this._toolPromptSnippets,
+			_toolPromptGuidelines: this._toolPromptGuidelines,
+			get _baseSystemPromptOptions() {
+				return session._baseSystemPromptOptions;
+			},
+			get _runSystemPromptOptions() {
+				return session._runSystemPromptOptions;
+			},
+			setRunSystemPromptOptions: (options: NormalizedBuildSystemPromptOptions | undefined) => {
+				session._runSystemPromptOptions = options;
+			},
+			setBaseSystemPromptOptions: (options: NormalizedBuildSystemPromptOptions) => {
+				session._baseSystemPromptOptions = options;
+			},
+			_extensionRunner: this._extensionRunner,
+			_modelRuntime: this._modelRuntime,
+			limitsModel: () => session._limitsModel(),
+			applyToolLoadout: (toolNames: string[]) => session._applyToolLoadout(toolNames),
+			compactBeforeNextAssistantResponse: (context: any) => session._compactBeforeNextAssistantResponse(context),
+			checkCompaction: (message: AssistantMessage, skipAbortedCheck?: boolean) =>
+				session._checkCompaction(message, skipAbortedCheck),
+			emitAgentSettled: () => session._emitAgentSettled(),
+			expandSkillCommand: (text: string) => session._expandSkillCommand(text),
+			findLastAssistantMessage: () => session._findLastAssistantMessage(),
+			finishCancelledRetry: () => session._finishCancelledRetry(),
+			flushPendingBashMessages: () => session._flushPendingBashMessages(),
+			flushPendingCustomMessages: () => session._flushPendingCustomMessages(),
+			handlePostAgentRun: () => session._handlePostAgentRun(),
+			normalizePromptImages: (images: ImageContent[] | undefined) => session._normalizePromptImages(images),
+			preparePromptAndToolLoadout: (options: NormalizedBuildSystemPromptOptions, messages?: AgentMessage[]) =>
+				session._preparePromptAndToolLoadout(options, messages),
+			prepareRun: (trigger: BeforeAgentStartTrigger) => session._prepareRun(trigger),
+			queueFollowUp: (text: string, images?: ImageContent[]) => session._queueFollowUp(text, images),
+			queueSteer: (text: string, images?: ImageContent[]) => session._queueSteer(text, images),
+			recordSelection: () => session._recordSelection(),
+			resolveIdleWaitIfIdle: () => session._resolveIdleWaitIfIdle(),
+			runBeforeSettleBoundary: () => session._runBeforeSettleBoundary(),
+			runInputHandlers: (
+				text: string,
+				images: ImageContent[] | undefined,
+				source: InputSource,
+				streamingBehavior?: "steer" | "followUp",
+			) => session._runInputHandlers(text, images, source, streamingBehavior),
+			startRun: (trigger: BeforeAgentStartTrigger, onStarted?: () => void) => session._startRun(trigger, onStarted),
+			tryExecuteExtensionCommand: (text: string) => session._tryExecuteExtensionCommand(text),
+			prompt: (text: string, options?: PromptOptions) => session.prompt(text, options),
+		};
+	}
+
+	private _extensionBindAccess(): SessionExtensionBindAccess {
+		const session = this;
+		return {
+			_ext: this._ext,
+			agent: this.agent,
+			sessionManager: this.sessionManager,
+			settingsManager: this.settingsManager,
+			promptTemplates: this.promptTemplates,
+			getSystemPrompt: () => session.systemPrompt,
+			getThinkingLevel: () => session.thinkingLevel,
+			getModel: () => session.model,
+			getPendingMessageCount: () => session.pendingMessageCount,
+			isIdle: () => session.isIdle,
+			_cwd: this._cwd,
+			_extensionRunner: this._extensionRunner,
+			_sessionStartEvent: this._sessionStartEvent,
+			_resourceLoader: this._resourceLoader,
+			_modelRuntime: this._modelRuntime,
+			_scopedModels: this._scopedModels,
+			_baseSystemPromptOptions: this._baseSystemPromptOptions,
+			emit: (event: AgentSessionEvent) => session._emit(event),
+			rebuildSystemPrompt: (toolNames: string[]) => session._rebuildSystemPrompt(toolNames),
+			refreshToolRegistry: (options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }) =>
+				session._refreshToolRegistry(options),
+			refreshCurrentModelFromRegistry: () => session._refreshCurrentModelFromRegistry(),
+			getCallableTools: (active?: ReadonlySet<string>) => session._getCallableTools(active),
+			executeNestedToolCall: (callerId: string, name: string, args: unknown, options?: ExecuteToolOptions) =>
+				session._executeNestedToolCall(callerId, name, args, options ?? {}),
+			abort: () => session.abort(),
+			compact: (customInstructions?: string) => session.compact(customInstructions),
+			getActiveToolNames: () => session.getActiveToolNames(),
+			getAllTools: () => session.getAllTools(),
+			getContextUsage: () => session.getContextUsage(),
+			prompt: (text: string, options?: unknown) => session.prompt(text, options as PromptOptions | undefined),
+			sendCustomMessage: (message: unknown, options?: unknown) =>
+				session.sendCustomMessage(message as any, options as any),
+			sendUserMessage: (content: unknown, options?: unknown) =>
+				session.sendUserMessage(content as any, options as any),
+			setActiveToolsByName: (toolNames: string[]) => session.setActiveToolsByName(toolNames),
+			setModel: (model: Model<any>, options?: unknown) => session.setModel(model, options as ModelMutationOptions | undefined),
+			setSessionName: (name: string) => session.setSessionName(name),
+			setThinkingLevel: (level: ThinkingLevel) => session.setThinkingLevel(level),
+		};
 	}
 
 	_resourceLoader: ResourceLoader;
@@ -731,15 +939,15 @@ export class AgentSession {
 		message: AssistantMessage,
 		toolResults: ToolResultMessage[],
 	): Promise<boolean> {
-		return session_dispatchTurnEndBoundary(this, message, toolResults);
+		return session_dispatchTurnEndBoundary(this._boundaryAccess(), message, toolResults);
 	}
 
 	private _installAgentBoundaryHooks(): void {
-		return session_installAgentBoundaryHooks(this);
+		return session_installAgentBoundaryHooks(this._boundaryAccess(), (message, toolResults) => this._dispatchTurnEndBoundary(message, toolResults));
 	}
 
 	private _installAgentNextTurnRefresh(): void {
-		return session_installAgentNextTurnRefresh(this);
+		return session_installAgentNextTurnRefresh(this._promptingAccess());
 	}
 
 	// =========================================================================
@@ -747,34 +955,34 @@ export class AgentSession {
 	// =========================================================================
 
 	_refreshFinalizedContext(): void {
-		return session_refreshFinalizedContext(this);
+		return session_refreshFinalizedContext(this.agent, this.sessionManager);
 	}
 
 	_applyBoundaryDrafts(manager: SessionManager, drafts: SessionBoundaryDraft[]): SessionEntry[] {
-		return session_applyBoundaryDrafts(this, manager, drafts);
+		return session_applyBoundaryDrafts(this._boundaryAccess(), manager, drafts);
 	}
 
 	_createBoundaryPreviewManager(drafts: SessionBoundaryDraft[]): SessionManager {
-		return session_createBoundaryPreviewManager(this, drafts);
+		return session_createBoundaryPreviewManager(this._boundaryAccess(), drafts);
 	}
 
 	_getPendingBoundaryMessages(): AgentMessage[] {
-		return session_getPendingBoundaryMessages(this);
+		return session_getPendingBoundaryMessages(this._boundaryAccess());
 	}
 
 	_buildBoundaryContext(
 		drafts: SessionBoundaryDraft[],
 		boundary: "turn_end" | "agent_before_settle",
 	): BoundaryContextPreview {
-		return session_buildBoundaryContext(this, drafts, boundary);
+		return session_buildBoundaryContext(this._boundaryAccess(), drafts, boundary);
 	}
 
 	_commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
-		return session_commitBoundaryDrafts(this, drafts);
+		return session_commitBoundaryDrafts(this._boundaryAccess(), drafts);
 	}
 
 	_reportInvalidBoundaryContinuation(event: "turn_end" | "agent_before_settle"): void {
-		return session_reportInvalidBoundaryContinuation(this, event);
+		return session_reportInvalidBoundaryContinuation(this._boundaryAccess(), event);
 	}
 
 	/** Emit an event to all listeners */
@@ -785,7 +993,7 @@ export class AgentSession {
 	}
 
 	_emitQueueUpdate(): void {
-		session_emitQueueUpdate(this);
+		session_emitQueueUpdate(this._queueAccess());
 	}
 
 	async _emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void> {
@@ -1223,23 +1431,23 @@ export class AgentSession {
 	 * Tools with `codemode` or `deferred` exposure are callable from other tools without being active.
 	 */
 	getActiveToolNames(): string[] {
-		return sessionGetActiveToolNames(this);
+		return sessionGetActiveToolNames(this.agent);
 	}
 
 	/** Get the names of the tools that tools can call through `ctx.executeTool()`. */
 	getCallableToolNames(): string[] {
-		return sessionGetCallableToolNames(this);
+		return sessionGetCallableToolNames(this._toolsAccess());
 	}
 
 	/**
 	 * Get all configured tools with name, description, parameter schema, prompt guidelines, and source metadata.
 	 */
 	getAllTools(): ToolInfo[] {
-		return sessionGetAllTools(this);
+		return sessionGetAllTools(this._toolsAccess());
 	}
 
 	getToolDefinition(name: string): ToolDefinition | undefined {
-		return sessionGetToolDefinition(this, name);
+		return sessionGetToolDefinition(this._toolsAccess(), name);
 	}
 
 	/**
@@ -1249,11 +1457,11 @@ export class AgentSession {
 	 * Changes take effect on the next agent turn.
 	 */
 	setActiveToolsByName(toolNames: string[]): void {
-		return sessionSetActiveToolsByName(this, toolNames);
+		return sessionSetActiveToolsByName(this._toolsAccess(), toolNames);
 	}
 
 	private _setActiveTools(toolNames: string[]): void {
-		return session_setActiveTools(this, toolNames);
+		return session_setActiveTools(this._toolsAccess(), toolNames);
 	}
 
 	/**
@@ -1261,29 +1469,16 @@ export class AgentSession {
 	 * unless the allowlist filters them (see `_allowlistFiltersMcp`).
 	 */
 	private _isAllowedTool(name: string): boolean {
-		return session_isAllowedTool(this, name);
+		return session_isAllowedTool(this._toolsAccess(), name);
 	}
 
-	/**
-	 * Whether the tool may be active, which declares it to the model. MCP tools the allowlist keeps
-	 * without matching them are only for codemode and tool_search: they may be declared only when
-	 * tool_search can load them (non-`direct` exposure and tool_search registered). This also applies
-	 * to tools restored from the transcript or set by extensions.
-	 */
-	private _isActivatable(name: string): boolean {
-		return session_isActivatable(this, name);
-	}
-
-	private _getToolExposure(name: string): ToolExposure {
-		return session_getToolExposure(this, name);
-	}
 
 	/**
 	 * Tools callable through `ctx.executeTool()`: the active `direct` tools and every registered
 	 * `codemode` or `deferred` tool.
 	 */
 	_getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
-		return session_getCallableTools(this, active);
+		return session_getCallableTools(this._toolsAccess(), active);
 	}
 
 	/**
@@ -1293,7 +1488,7 @@ export class AgentSession {
 	 * requests (see {@link _installHiddenDeclarationsProjection}).
 	 */
 	_applyToolLoadout(toolNames: string[]): AgentTool[] {
-		return session_applyToolLoadout(this, toolNames);
+		return session_applyToolLoadout(this._toolsAccess(), toolNames);
 	}
 
 	/** Whether compaction or branch summarization is currently running */
@@ -1350,31 +1545,29 @@ export class AgentSession {
 		return this._resourceLoader.getPrompts().prompts;
 	}
 
-	private _normalizePromptSnippet(text: string | undefined): string | undefined {
-		return session_normalizePromptSnippet(this, text);
-	}
-
-	private _normalizePromptGuidelines(guidelines: string[] | undefined): string[] {
-		return session_normalizePromptGuidelines(this, guidelines);
-	}
 
 	_rebuildSystemPrompt(toolNames: string[]): void {
-		return session_rebuildSystemPrompt(this, toolNames);
+		return session_rebuildSystemPrompt(this._promptingAccess(), toolNames);
+	}
+
+	/** Hide tool declarations from requests, from `prepareLoadout` hooks. */
+	_setHiddenDeclarations(hidden: ReadonlySet<string>): void {
+		this._hiddenDeclarations = hidden;
 	}
 
 	_preparePromptAndToolLoadout(
 		options: NormalizedBuildSystemPromptOptions,
 		messages: AgentMessage[] = this.agent.state.messages,
 	): SystemMessage | undefined {
-		return session_preparePromptAndToolLoadout(this, options, messages);
+		return session_preparePromptAndToolLoadout(this._promptingAccess(), options, messages);
 	}
 
 	private _installHiddenDeclarationsProjection(): void {
-		return session_installHiddenDeclarationsProjection(this);
+		return session_installHiddenDeclarationsProjection(this._promptingAccess());
 	}
 
 	private _installAgentForcedPromptProjection(): void {
-		return session_installAgentForcedPromptProjection(this);
+		return session_installAgentForcedPromptProjection(this._promptingAccess());
 	}
 
 	/**
@@ -1421,19 +1614,19 @@ export class AgentSession {
 	// =========================================================================
 
 	async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
-		return session_startRun(this, trigger, onStarted);
+		return session_startRun(this._promptingAccess(), trigger, onStarted);
 	}
 
 	async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
-		return session_prepareRun(this, trigger);
+		return session_prepareRun(this._promptingAccess(), trigger);
 	}
 
 	async _handlePostAgentRun(): Promise<boolean> {
-		return session_handlePostAgentRun(this);
+		return session_handlePostAgentRun(this._queueAccess());
 	}
 
 	async _runBeforeSettleBoundary(): Promise<boolean> {
-		return session_runBeforeSettleBoundary(this);
+		return session_runBeforeSettleBoundary(this._boundaryAccess());
 	}
 
 	async _runInputHandlers(
@@ -1442,13 +1635,13 @@ export class AgentSession {
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
-		return session_runInputHandlers(this, text, images, source, streamingBehavior);
+		return session_runInputHandlers(this._promptingAccess(), text, images, source, streamingBehavior);
 	}
 
 	async _normalizePromptImages(
 		images: ImageContent[] | undefined,
 	): Promise<{ images: ImageContent[]; hints: string[] }> {
-		return session_normalizePromptImages(this, images);
+		return session_normalizePromptImages(this._promptingAccess(), images);
 	}
 
 	/**
@@ -1461,25 +1654,17 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
-		return sessionPrompt(this, text, options);
+		return sessionPrompt(this._promptingAccess(), text, options);
 	}
 
 	async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
-		return session_tryExecuteExtensionCommand(this, text);
+		return session_tryExecuteExtensionCommand(this._promptingAccess(), text);
 	}
 
 	_expandSkillCommand(text: string): string {
-		return session_expandSkillCommand(this, text);
+		return session_expandSkillCommand(this._promptingAccess(), text);
 	}
 
-	async _queueUserInput(
-		text: string,
-		images: ImageContent[] | undefined,
-		behavior: "steer" | "followUp",
-		source: InputSource,
-	): Promise<QueuedInputDisposition> {
-		return session_queueUserInput(this, text, images, behavior, source);
-	}
 
 	/**
 	 * Queue a steering message while the agent is running.
@@ -1495,7 +1680,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
-		return sessionSteer(this, text, images, options);
+		return sessionSteer(this._queueAccess(), text, images, options);
 	}
 
 	/**
@@ -1511,29 +1696,23 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
-		return sessionFollowUp(this, text, images, options);
+		return sessionFollowUp(this._queueAccess(), text, images, options);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		return session_queueSteer(this, text, images);
+		return session_queueSteer(this._queueAccess(), text, images);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
 	async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		return session_queueFollowUp(this, text, images);
+		return session_queueFollowUp(this._queueAccess(), text, images);
 	}
 
-	/**
-	 * Throw an error if the text is an extension command.
-	 */
-	_throwIfExtensionCommand(text: string): void {
-		session_throwIfExtensionCommand(this, text);
-	}
 
 	/**
 	 * Send a custom message to the session. Creates a CustomMessageEntry.
@@ -1658,22 +1837,22 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		return sessionClearQueue(this);
+		return sessionClearQueue(this._queueAccess());
 	}
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return sessionPendingMessageCount(this);
+		return sessionPendingMessageCount(this._queueAccess());
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return sessionGetSteeringMessages(this);
+		return sessionGetSteeringMessages(this._queueAccess());
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return sessionGetFollowUpMessages(this);
+		return sessionGetFollowUpMessages(this._queueAccess());
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -1967,69 +2146,44 @@ export class AgentSession {
 	// Compaction (impl in agent-session-compaction.ts)
 	// =========================================================================
 
-	async _runDefaultCompaction(
-		preparation: CompactionPreparation,
-		model: Model<any>,
-		customInstructions: string | undefined,
-		signal: AbortSignal,
-		reason: "manual" | "threshold" | "overflow",
-	): Promise<CompactionResult> {
-		return session_runDefaultCompaction(this, preparation, model, customInstructions, signal, reason);
-	}
-
-	_clearManualCompactionState(): void {
-		session_clearManualCompactionState(this);
-	}
-
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		return sessionCompact(this, customInstructions);
+		return sessionCompact(this._compactionAccess(), customInstructions);
 	}
 
 	abortCompaction(): void {
-		sessionAbortCompaction(this);
+		sessionAbortCompaction(this._recovery);
 	}
 
 	abortBranchSummary(): void {
-		sessionAbortBranchSummary(this);
+		sessionAbortBranchSummary(this._recovery);
 	}
 
 	async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
-		return session_checkCompaction(this, assistantMessage, skipAbortedCheck);
+		return session_checkCompaction(this._compactionAccess(), assistantMessage, skipAbortedCheck);
 	}
 
 	async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
-		return session_runAutoCompaction(this, reason, willRetry);
+		return session_runAutoCompaction(this._compactionAccess(), reason, willRetry);
 	}
 
 	setAutoCompactionEnabled(enabled: boolean): void {
-		sessionSetAutoCompactionEnabled(this, enabled);
+		sessionSetAutoCompactionEnabled(this.settingsManager, enabled);
 	}
 
 	get autoCompactionEnabled(): boolean {
-		return sessionAutoCompactionEnabled(this);
+		return sessionAutoCompactionEnabled(this.settingsManager);
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
-		return sessionBindExtensions(this, bindings);
+		return sessionBindExtensions(this._extensionBindAccess(), bindings);
 	}
 
 	private async extendResourcesFromExtensions(reason: "startup" | "reload"): Promise<void> {
-		return sessionExtendResourcesFromExtensions(this, reason);
-	}
-
-	private buildExtensionResourcePaths(entries: Array<{ path: string; extensionPath: string }>): Array<{
-		path: string;
-		metadata: { source: string; scope: "temporary"; origin: "top-level"; baseDir?: string };
-	}> {
-		return sessionBuildExtensionResourcePaths(this, entries);
-	}
-
-	private getExtensionSourceLabel(extensionPath: string): string {
-		return sessionGetExtensionSourceLabel(this, extensionPath);
+		return sessionExtendResourcesFromExtensions(this._extensionBindAccess(), reason);
 	}
 
 	private _applyExtensionBindings(runner: ExtensionRunner): void {
-		return session_applyExtensionBindings(this, runner);
+		return session_applyExtensionBindings(this._extensionBindAccess(), runner);
 	}
 
 	_refreshCurrentModelFromRegistry(): void {
@@ -2047,21 +2201,16 @@ export class AgentSession {
 	}
 
 	private _bindExtensionCore(runner: ExtensionRunner): void {
-		return session_bindExtensionCore(this, runner);
+		return session_bindExtensionCore(this._extensionBindAccess(), runner);
 	}
 
 	_refreshToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
 		return session_refreshToolRegistry(this, options);
 	}
 
-	/** Whether activating the tool declares it to the model. */
-	private _isDeclarable(name: string): boolean {
-		return session_isDeclarable(this, name);
-	}
-
 	/** Whether registering the tool activates it, which declares it to the model. */
 	private _isActivatedOnRegistration(name: string): boolean {
-		return session_isActivatedOnRegistration(this, name);
+		return session_isActivatedOnRegistration(this._toolsAccess(), name);
 	}
 
 	private _buildRuntime(options: {
@@ -2295,27 +2444,27 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
 	): Promise<BashResult> {
-		return sessionExecuteBash(this, command, onChunk, options);
+		return sessionExecuteBash(this._queue, this.settingsManager, this.sessionManager, (event) => this._emit(event), (command, result, options) => this.recordBashResult(command, result, options), command, onChunk, options);
 	}
 
 	recordBashResult(command: string, result: BashResult, options?: { excludeFromContext?: boolean }): void {
-		sessionRecordBashResult(this, command, result, options);
+		sessionRecordBashResult(this._queue, this.isStreaming, this.sessionManager, () => this._refreshFinalizedContext(), command, result, options);
 	}
 
 	abortBash(): void {
-		sessionAbortBash(this);
+		sessionAbortBash(this._queue);
 	}
 
 	get isBashRunning(): boolean {
-		return sessionIsBashRunning(this);
+		return sessionIsBashRunning(this._queue);
 	}
 
 	get hasPendingBashMessages(): boolean {
-		return sessionHasPendingBashMessages(this);
+		return sessionHasPendingBashMessages(this._queue);
 	}
 
 	_flushPendingBashMessages(): void {
-		session_flushPendingBashMessages(this);
+		session_flushPendingBashMessages(this._queue, this.sessionManager, () => this._refreshFinalizedContext());
 	}
 
 	// Session tree / stats / export (impl in agent-session-inspect.ts)

@@ -1,10 +1,10 @@
 import type { AuthInfoLink, OAuthDeviceCodeInfo } from "pi-ai";
 import { Container, type Focusable, getKeybindings, Input, Spacer, Text, type TUI } from "pi-tui";
 import { openBrowser } from "../../../utils/open-browser.ts";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 import { AuthUrlComponent } from "./auth-url.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyHint } from "./keybinding-hints.ts";
+import { keyHint } from "../../../ui-kit/keybinding-hints.ts";
 
 /**
  * Login dialog component - replaces editor during OAuth login flow

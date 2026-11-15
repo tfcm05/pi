@@ -5,7 +5,6 @@
 
 import { readFileSync } from "node:fs";
 import type { PrepareNextTurnContext } from "pi-agent-core";
-import type { AgentMessage } from "pi-agent-core";
 import { getCurrentSystemMessage, type ImageContent, type SystemMessage } from "pi-ai";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -19,76 +18,141 @@ import {
 	type NormalizedBuildSystemPromptOptions,
 	normalizeBuildSystemPromptOptions,
 } from "../resources/system-prompt.ts";
+import type { Agent, AgentMessage } from "pi-agent-core";
+import type { AssistantMessage, Model } from "pi-ai";
+import type { ExtensionRunner } from "../core/extensions/index.ts";
+import type { ModelRuntime } from "../models/model-runtime.ts";
+import type { PromptTemplate } from "../resources/prompt-templates.ts";
+import type { ResourceLoader } from "../resources/resource-loader.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
+import type { AgentTool } from "pi-agent-core";
 import type { PromptOptions } from "./agent-session-types.ts";
+import type { AgentSessionQueueState, AgentSessionRecoveryState, AgentSessionRunState } from "./agent-session-state.ts";
+import { sessionGetActiveToolNames } from "./agent-session-tools.ts";
 
-import type { AgentSessionPromptingHost } from "./agent-session-host.ts";
+export type SessionPromptingAccess = {
+	_queue: AgentSessionQueueState;
+	_recovery: AgentSessionRecoveryState;
+	_run: AgentSessionRunState;
+	agent: Agent;
+	settingsManager: SettingsManager;
+	resourceLoader: ResourceLoader;
+	promptTemplates: ReadonlyArray<PromptTemplate>;
+	isStreaming: boolean;
+	getModel: () => Model<any> | undefined;
+	_cwd: string;
+	_pendingToolNames: Set<string>;
+	_hiddenDeclarations: ReadonlySet<string>;
+	_toolRegistry: Map<string, AgentTool>;
+	_toolPromptSnippets: Map<string, string>;
+	_toolPromptGuidelines: Map<string, string[]>;
+	_baseSystemPromptOptions: NormalizedBuildSystemPromptOptions;
+	_runSystemPromptOptions?: NormalizedBuildSystemPromptOptions;
+	setRunSystemPromptOptions: (options: NormalizedBuildSystemPromptOptions | undefined) => void;
+	setBaseSystemPromptOptions: (options: NormalizedBuildSystemPromptOptions) => void;
+	_extensionRunner: ExtensionRunner;
+	_modelRuntime: ModelRuntime;
+	limitsModel: () => Model<any> | undefined;
+	applyToolLoadout: (toolNames: string[]) => AgentTool[];
+	compactBeforeNextAssistantResponse: (context: any) => Promise<any>;
+	checkCompaction: (message: AssistantMessage, skipAbortedCheck?: boolean) => Promise<boolean>;
+	emitAgentSettled: () => Promise<void>;
+	expandSkillCommand: (text: string) => string;
+	findLastAssistantMessage: () => AssistantMessage | undefined;
+	finishCancelledRetry: () => void;
+	flushPendingBashMessages: () => void;
+	flushPendingCustomMessages: () => void;
+	handlePostAgentRun: () => Promise<boolean>;
+	normalizePromptImages: (images: ImageContent[] | undefined) => Promise<{ images: ImageContent[]; hints: string[] }>;
+	preparePromptAndToolLoadout: (
+		options: NormalizedBuildSystemPromptOptions,
+		messages?: AgentMessage[],
+	) => SystemMessage | undefined;
+	prepareRun: (trigger: BeforeAgentStartTrigger) => Promise<AgentMessage[]>;
+	queueFollowUp: (text: string, images?: ImageContent[]) => Promise<void>;
+	queueSteer: (text: string, images?: ImageContent[]) => Promise<void>;
+	recordSelection: () => void;
+	resolveIdleWaitIfIdle: () => void;
+	runBeforeSettleBoundary: () => Promise<boolean>;
+	runInputHandlers: (
+		text: string,
+		images: ImageContent[] | undefined,
+		source: InputSource,
+		streamingBehavior?: "steer" | "followUp",
+	) => Promise<{ text: string; images: ImageContent[] | undefined } | undefined>;
+	startRun: (trigger: BeforeAgentStartTrigger, onStarted?: () => void) => Promise<void>;
+	tryExecuteExtensionCommand: (text: string) => Promise<boolean>;
+	prompt: (text: string, options?: PromptOptions) => Promise<void>;
+};
 
 
-export function session_installAgentNextTurnRefresh(session: AgentSessionPromptingHost): void {
+export function session_installAgentNextTurnRefresh(access: SessionPromptingAccess): void {
 	const previousPrepareNextTurnWithContext =
-		session.agent.prepareNextTurnWithContext ??
-		(session.agent.prepareNextTurn
-			? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await session.agent.prepareNextTurn?.(signal)
+		access.agent.prepareNextTurnWithContext ??
+		(access.agent.prepareNextTurn
+			? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await access.agent.prepareNextTurn?.(signal)
 			: undefined);
-	session.agent.prepareNextTurnWithContext = async (turn: any, signal: any) => {
-		const context = await session._compactBeforeNextAssistantResponse(turn.context);
+	access.agent.prepareNextTurnWithContext = async (turn: any, signal: any) => {
+		const context = await access.compactBeforeNextAssistantResponse(turn.context);
 		const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context }, signal);
 		const nextContext = previousSnapshot?.context ?? context;
-		const runOptions = session._runSystemPromptOptions ?? session._baseSystemPromptOptions;
+		const runOptions = access._runSystemPromptOptions ?? access._baseSystemPromptOptions;
 		const options = normalizeBuildSystemPromptOptions({
 			...runOptions,
-			selectedTools: session.getActiveToolNames(),
-			toolSnippets: { ...session._baseSystemPromptOptions.toolSnippets, ...runOptions.toolSnippets },
-			toolGuidelines: { ...session._baseSystemPromptOptions.toolGuidelines, ...runOptions.toolGuidelines },
+			selectedTools: sessionGetActiveToolNames(access.agent),
+			toolSnippets: { ...access._baseSystemPromptOptions.toolSnippets, ...runOptions.toolSnippets },
+			toolGuidelines: { ...access._baseSystemPromptOptions.toolGuidelines, ...runOptions.toolGuidelines },
 		});
-		const updateMessage = session._preparePromptAndToolLoadout(options, nextContext.messages);
+		const updateMessage = access.preparePromptAndToolLoadout(options, nextContext.messages);
 		// Keep session.systemPrompt and ctx.getSystemPrompt() in step with what the provider sees.
-		session._runSystemPromptOptions = options;
+		access.setRunSystemPromptOptions(options);
 
 		return {
 			...previousSnapshot,
 			context: {
 				...nextContext,
-				tools: session.agent.state.tools.slice(),
+				tools: access.agent.state.tools.slice(),
 			},
 			messages: updateMessage
 				? [...(previousSnapshot?.messages ?? []), updateMessage]
 				: previousSnapshot?.messages,
-			model: session.agent.state.model,
-			thinkingLevel: session.agent.state.thinkingLevel,
+			model: access.agent.state.model,
+			thinkingLevel: access.agent.state.thinkingLevel,
 		};
 	};
 }
 
 export function session_rebuildSystemPrompt(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	toolNames: string[]
 ): void {
-	const validToolNames = toolNames.filter((name) => session._toolRegistry.has(name));
+	const validToolNames = toolNames.filter((name) => access._toolRegistry.has(name));
 	const toolSnippets: Record<string, string> = {};
-	for (const name of session._toolRegistry.keys()) {
-		const snippet = session._toolPromptSnippets.get(name);
+	for (const name of access._toolRegistry.keys()) {
+		const snippet = access._toolPromptSnippets.get(name);
 		// Tools without a snippet are not listed.
 		if (snippet) toolSnippets[name] = snippet;
 	}
 
-	const loaderSystemPrompt = session._resourceLoader.getSystemPrompt();
-	const loaderAppendSystemPrompt = session._resourceLoader.getAppendSystemPrompt();
+	const loaderSystemPrompt = access.resourceLoader.getSystemPrompt();
+	const loaderAppendSystemPrompt = access.resourceLoader.getAppendSystemPrompt();
 	const appendSystemPrompt = loaderAppendSystemPrompt.length > 0 ? loaderAppendSystemPrompt.join("\n\n") : "";
-	const loadedSkills = session._resourceLoader.getSkills().skills;
-	const loadedContextFiles = session._resourceLoader.getAgentsFiles().agentsFiles;
+	const loadedSkills = access.resourceLoader.getSkills().skills;
+	const loadedContextFiles = access.resourceLoader.getAgentsFiles().agentsFiles;
 
-	session._baseSystemPromptOptions = normalizeBuildSystemPromptOptions({
-		cwd: session._cwd,
-		skills: loadedSkills,
-		contextFiles: loadedContextFiles,
-		customPrompt: loaderSystemPrompt,
-		appendSystemPrompt,
-		selectedTools: validToolNames,
-		hiddenTools: [...session._hiddenDeclarations],
-		toolSnippets,
-		toolGuidelines: Object.fromEntries(session._toolPromptGuidelines),
-	});
+	access.setBaseSystemPromptOptions(
+		normalizeBuildSystemPromptOptions({
+			cwd: access._cwd,
+			skills: loadedSkills,
+			contextFiles: loadedContextFiles,
+			customPrompt: loaderSystemPrompt,
+			appendSystemPrompt,
+			selectedTools: validToolNames,
+			hiddenTools: [...access._hiddenDeclarations],
+			toolSnippets,
+			toolGuidelines: Object.fromEntries(access._toolPromptGuidelines),
+		}),
+	);
 }
 
 /**
@@ -102,13 +166,13 @@ export function session_rebuildSystemPrompt(
  * {@link _installAgentForcedPromptProjection}.
  */
 export function session_preparePromptAndToolLoadout(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	options: NormalizedBuildSystemPromptOptions,
-	messages: AgentMessage[] = session.agent.state.messages,
+	messages: AgentMessage[] = access.agent.state.messages,
 ): SystemMessage | undefined {
-	options.selectedTools = session._applyToolLoadout(options.selectedTools).map((tool: any) => tool.name);
+	options.selectedTools = access.applyToolLoadout(options.selectedTools).map((tool: any) => tool.name);
 	// The tool list and rules must match the declarations the request carries.
-	options.hiddenTools = [...session._hiddenDeclarations];
+	options.hiddenTools = [...access._hiddenDeclarations];
 	const sections = diffSystemPromptSections(
 		getCurrentSystemMessage(messages)?.sections ?? {},
 		buildSystemPromptSections(options),
@@ -121,11 +185,11 @@ export function session_preparePromptAndToolLoadout(
  * transcript is filtered with the current set, so the projected declarations stay consistent
  * across requests and only change when the loadout does.
  */
-export function session_installHiddenDeclarationsProjection(session: AgentSessionPromptingHost): void {
-	const previousTransformContext = session.agent.transformContext;
-	session.agent.transformContext = async (messages: any, signal: any) => {
+export function session_installHiddenDeclarationsProjection(access: SessionPromptingAccess): void {
+	const previousTransformContext = access.agent.transformContext;
+	access.agent.transformContext = async (messages: any, signal: any) => {
 		const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
-		const hidden = session._hiddenDeclarations;
+		const hidden = access._hiddenDeclarations;
 		if (hidden.size === 0) return transformed;
 		return transformed.map((message: any) => {
 			if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
@@ -151,11 +215,11 @@ export function session_installHiddenDeclarationsProjection(session: AgentSessio
  * collapse into one head holding the forced text and the current tools. Runs after the
  * `context` extension handlers.
  */
-export function session_installAgentForcedPromptProjection(session: AgentSessionPromptingHost): void {
-	const previousTransformContext = session.agent.transformContext;
-	session.agent.transformContext = async (messages: any, signal: any) => {
+export function session_installAgentForcedPromptProjection(access: SessionPromptingAccess): void {
+	const previousTransformContext = access.agent.transformContext;
+	access.agent.transformContext = async (messages: any, signal: any) => {
 		const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
-		const forced = session._runSystemPromptOptions?.forceSystemPrompt;
+		const forced = access._runSystemPromptOptions?.forceSystemPrompt;
 		if (forced === undefined) return transformed;
 		const current = getCurrentSystemMessage(transformed);
 		const head: SystemMessage = {
@@ -175,52 +239,52 @@ export function session_installAgentForcedPromptProjection(session: AgentSession
  * @param onStarted Called once the run's messages are prepared, before the first request.
  */
 export async function session_startRun(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	trigger: BeforeAgentStartTrigger, onStarted?: () => void
 ): Promise<void> {
-	session._run.isAgentRunActive = true;
-	session._run.agentRunAbortRequested = false;
+	access._run.isAgentRunActive = true;
+	access._run.agentRunAbortRequested = false;
 	let messages: AgentMessage[];
 	try {
-		messages = await session._prepareRun(trigger);
+		messages = await access.prepareRun(trigger);
 	} catch (error) {
-		session._run.isAgentRunActive = false;
-		session._flushPendingBashMessages();
-		session._flushPendingCustomMessages();
-		session._resolveIdleWaitIfIdle();
+		access._run.isAgentRunActive = false;
+		access.flushPendingBashMessages();
+		access.flushPendingCustomMessages();
+		access.resolveIdleWaitIfIdle();
 		throw error;
 	}
 	// Messages held while the run was starting go before its starting messages, as they would
 	// have while idle. No run exists yet, so they cannot split a tool call from its result.
-	session._flushPendingBashMessages();
-	session._flushPendingCustomMessages();
+	access.flushPendingBashMessages();
+	access.flushPendingCustomMessages();
 	onStarted?.();
 
 	// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
-	session._run.failedResponse = undefined;
-	session._recordSelection();
+	access._run.failedResponse = undefined;
+	access.recordSelection();
 	// The run records the loadout in the transcript; restored tools that did not register by now
 	// are dropped, so a tool that never registers does not stay pending.
-	session._pendingToolNames.clear();
+	access._pendingToolNames.clear();
 	try {
-		await session.agent.prompt(messages);
-		while (!session._run.agentRunAbortRequested) {
-			if (await session._handlePostAgentRun()) {
-				if (session._run.agentRunAbortRequested) break;
-				await session.agent.continue();
+		await access.agent.prompt(messages);
+		while (!access._run.agentRunAbortRequested) {
+			if (await access.handlePostAgentRun()) {
+				if (access._run.agentRunAbortRequested) break;
+				await access.agent.continue();
 				continue;
 			}
-			if (session._run.agentRunAbortRequested || !(await session._runBeforeSettleBoundary())) break;
-			if (session._run.agentRunAbortRequested) break;
-			await session.agent.continue();
+			if (access._run.agentRunAbortRequested || !(await access.runBeforeSettleBoundary())) break;
+			if (access._run.agentRunAbortRequested) break;
+			await access.agent.continue();
 		}
 	} finally {
-		if (session._run.agentRunAbortRequested) session._finishCancelledRetry();
-		session._run.failedResponse = undefined;
-		session._runSystemPromptOptions = undefined;
-		session._flushPendingBashMessages();
-		session._flushPendingCustomMessages();
-		await session._emitAgentSettled();
+		if (access._run.agentRunAbortRequested) access.finishCancelledRetry();
+		access._run.failedResponse = undefined;
+		access.setRunSystemPromptOptions(undefined);
+		access.flushPendingBashMessages();
+		access.flushPendingCustomMessages();
+		await access.emitAgentSettled();
 	}
 }
 
@@ -231,25 +295,25 @@ export async function session_startRun(
  * system patch first when the prompt changed.
  */
 export async function session_prepareRun(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	trigger: BeforeAgentStartTrigger
 ): Promise<AgentMessage[]> {
 	// Check if we need to compact before sending (catches aborted responses).
 	// The starting message is sent below, so do not call agent.continue() here.
-	const lastAssistant = session._findLastAssistantMessage();
+	const lastAssistant = access.findLastAssistantMessage();
 	if (lastAssistant) {
-		await session._checkCompaction(lastAssistant, false);
+		await access.checkCompaction(lastAssistant, false);
 	}
 
-	const selectedToolsBefore = session._baseSystemPromptOptions.selectedTools;
-	const result = await session._extensionRunner.emitBeforeAgentStart(trigger, session._baseSystemPromptOptions);
+	const selectedToolsBefore = access._baseSystemPromptOptions.selectedTools;
+	const result = await access._extensionRunner.emitBeforeAgentStart(trigger, access._baseSystemPromptOptions);
 	// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
 	// which updates the live loadout instead. An explicit edit wins; otherwise the live
 	// loadout is authoritative, so a setActiveTools() call is not undone here.
 	const handlerEditedTools =
 		result.systemPromptOptions.selectedTools.length !== selectedToolsBefore.length ||
 		result.systemPromptOptions.selectedTools.some((name: any, index: any) => name !== selectedToolsBefore[index]);
-	if (!handlerEditedTools) result.systemPromptOptions.selectedTools = session.getActiveToolNames();
+	if (!handlerEditedTools) result.systemPromptOptions.selectedTools = sessionGetActiveToolNames(access.agent);
 
 	const messages: AgentMessage[] = [];
 	if (trigger.messageType === "custom") {
@@ -257,7 +321,7 @@ export async function session_prepareRun(
 	} else {
 		// Normalize images after before_agent_start so extension-driven model selection
 		// determines the resize profile used for the request and history.
-		const normalized = await session._normalizePromptImages(trigger.images);
+		const normalized = await access.normalizePromptImages(trigger.images);
 		const text =
 			normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
 		messages.push({
@@ -267,8 +331,8 @@ export async function session_prepareRun(
 		});
 	}
 	// Inject any pending "nextTurn" messages as context alongside the starting message
-	messages.push(...session._queue.pendingNextTurnMessages);
-	session._queue.pendingNextTurnMessages = [];
+	messages.push(...access._queue.pendingNextTurnMessages);
+	access._queue.pendingNextTurnMessages = [];
 	for (const msg of result.messages) {
 		messages.push({
 			role: "custom",
@@ -280,24 +344,24 @@ export async function session_prepareRun(
 			timestamp: Date.now(),
 		});
 	}
-	const updateMessage = session._preparePromptAndToolLoadout(result.systemPromptOptions);
-	session._runSystemPromptOptions = result.systemPromptOptions;
+	const updateMessage = access.preparePromptAndToolLoadout(result.systemPromptOptions);
+	access.setRunSystemPromptOptions(result.systemPromptOptions);
 	if (updateMessage) messages.unshift(updateMessage);
 	return messages;
 }
 
 export async function session_runInputHandlers(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	text: string,
 	images: ImageContent[] | undefined,
 	source: InputSource,
 	streamingBehavior?: "steer" | "followUp",
 ): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
-	if (!session._extensionRunner.hasHandlers("input")) {
+	if (!access._extensionRunner.hasHandlers("input")) {
 		return { text, images };
 	}
 
-	const inputResult = await session._extensionRunner.emitInput(text, images, source, streamingBehavior);
+	const inputResult = await access._extensionRunner.emitInput(text, images, source, streamingBehavior);
 	if (inputResult.action === "handled") {
 		return undefined;
 	}
@@ -308,7 +372,7 @@ export async function session_runInputHandlers(
 }
 
 export async function session_normalizePromptImages(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	images: ImageContent[] | undefined,
 ): Promise<{ images: ImageContent[]; hints: string[] }> {
 	if (!images) return { images: [], hints: [] };
@@ -317,8 +381,8 @@ export async function session_normalizePromptImages(
 	const hints: string[] = [];
 	for (const image of images) {
 		const processed = await processImage(Buffer.from(image.data, "base64"), image.mimeType, {
-			autoResizeImages: session.settingsManager.getImageAutoResize(),
-			resizeOptions: session._limitsModel()?.inputLimits?.images?.resize,
+			autoResizeImages: access.settingsManager.getImageAutoResize(),
+			resizeOptions: access.limitsModel()?.inputLimits?.images?.resize,
 		});
 		if (!processed.ok) {
 			hints.push(processed.message);
@@ -340,11 +404,11 @@ export async function session_normalizePromptImages(
  * @throws Error if no model selected or no API key available (when not streaming)
  */
 export async function sessionPrompt(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	text: string, options?: PromptOptions
 ): Promise<void> {
-	if (session._run.isEmittingAgentSettled) {
-		session._run.deferredSettledActions.push(async () => await session.prompt(text, options));
+	if (access._run.isEmittingAgentSettled) {
+		access._run.deferredSettledActions.push(async () => await access.prompt(text, options));
 		return;
 	}
 	const expandPromptTemplates = options?.expandPromptTemplates ?? true;
@@ -352,7 +416,7 @@ export async function sessionPrompt(
 	// Handle extension commands first (execute immediately, even during streaming)
 	// Extension commands manage their own LLM interaction via pi.sendMessage()
 	if (expandPromptTemplates && text.startsWith("/")) {
-		const handled = await session._tryExecuteExtensionCommand(text);
+		const handled = await access.tryExecuteExtensionCommand(text);
 		if (handled) {
 			// Extension command executed, no prompt to send
 			preflightResult?.("handled");
@@ -360,18 +424,18 @@ export async function sessionPrompt(
 		}
 	}
 
-	if (session._recovery.compactionAbortController !== undefined) {
+	if (access._recovery.compactionAbortController !== undefined) {
 		throw new Error(
 			"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
 		);
 	}
 
 	// Emit input event for extension interception (before skill/template expansion)
-	const processedInput = await session._runInputHandlers(
+	const processedInput = await access.runInputHandlers(
 		text,
 		options?.images,
 		options?.source ?? "interactive",
-		session.isStreaming ? options?.streamingBehavior : undefined,
+		access.isStreaming ? options?.streamingBehavior : undefined,
 	);
 	if (!processedInput) {
 		preflightResult?.("handled");
@@ -382,47 +446,48 @@ export async function sessionPrompt(
 	// Expand skill commands (/skill:name args) and prompt templates (/template args)
 	let expandedText = currentText;
 	if (expandPromptTemplates) {
-		expandedText = session._expandSkillCommand(expandedText);
-		expandedText = expandPromptTemplate(expandedText, [...session.promptTemplates]);
+		expandedText = access.expandSkillCommand(expandedText);
+		expandedText = expandPromptTemplate(expandedText, [...access.promptTemplates]);
 	}
 
 	// If streaming, queue via steer() or followUp() based on option
-	if (session.isStreaming) {
+	if (access.isStreaming) {
 		if (!options?.streamingBehavior) {
 			throw new Error(
 				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 			);
 		}
 		if (options.streamingBehavior === "followUp") {
-			await session._queueFollowUp(expandedText, currentImages);
+			await access.queueFollowUp(expandedText, currentImages);
 		} else {
-			await session._queueSteer(expandedText, currentImages);
+			await access.queueSteer(expandedText, currentImages);
 		}
 		preflightResult?.("queued");
 		return;
 	}
 
 	// Validate model
-	if (!session.model) {
+	const model = access.getModel();
+	if (!model) {
 		throw new Error(formatNoModelSelectedMessage());
 	}
 
 	const hasConfiguredAuth =
-		session._modelRuntime.hasConfiguredAuth(session.model.provider) ||
-		(await session._modelRuntime.checkAuth(session.model.provider)) !== undefined;
+		access._modelRuntime.hasConfiguredAuth(model.provider) ||
+		(await access._modelRuntime.checkAuth(model.provider)) !== undefined;
 	if (!hasConfiguredAuth) {
-		const isOAuth = session._modelRuntime.isUsingOAuth(session.model.provider);
+		const isOAuth = access._modelRuntime.isUsingOAuth(model.provider);
 		if (isOAuth) {
 			throw new Error(
-				`Authentication failed for "${session.model.provider}". ` +
+				`Authentication failed for "${model.provider}". ` +
 					`Credentials may have expired or network is unavailable. ` +
-					`Run '/login ${session.model.provider}' to re-authenticate.`,
+					`Run '/login ${model.provider}' to re-authenticate.`,
 			);
 		}
-		throw new Error(formatNoApiKeyFoundMessage(session.model.provider));
+		throw new Error(formatNoApiKeyFoundMessage(model.provider));
 	}
 
-	await session._startRun({ messageType: "user", prompt: expandedText, images: currentImages }, () =>
+	await access.startRun({ messageType: "user", prompt: expandedText, images: currentImages }, () =>
 		preflightResult?.("started"),
 	);
 }
@@ -431,7 +496,7 @@ export async function sessionPrompt(
  * Try to execute an extension command. Returns true if command was found and executed.
  */
 export async function session_tryExecuteExtensionCommand(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	text: string
 ): Promise<boolean> {
 	// Parse command name and args
@@ -439,18 +504,18 @@ export async function session_tryExecuteExtensionCommand(
 	const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 	const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
 
-	const command = session._extensionRunner.getCommand(commandName);
+	const command = access._extensionRunner.getCommand(commandName);
 	if (!command) return false;
 
 	// Get command context from extension runner (includes session control methods)
-	const ctx = session._extensionRunner.createCommandContext();
+	const ctx = access._extensionRunner.createCommandContext();
 
 	try {
 		await command.handler(args, ctx);
 		return true;
 	} catch (err) {
 		// Emit error via extension runner
-		session._extensionRunner.emitError({
+		access._extensionRunner.emitError({
 			extensionPath: `command:${commandName}`,
 			event: "command",
 			error: err instanceof Error ? err.message : String(err),
@@ -465,7 +530,7 @@ export async function session_tryExecuteExtensionCommand(
  * Emits errors via extension runner if file read fails.
  */
 export function session_expandSkillCommand(
-	session: AgentSessionPromptingHost,
+	access: SessionPromptingAccess,
 	text: string
 ): string {
 	if (!text.startsWith("/skill:")) return text;
@@ -474,7 +539,7 @@ export function session_expandSkillCommand(
 	const skillName = spaceIndex === -1 ? text.slice(7) : text.slice(7, spaceIndex);
 	const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1).trim();
 
-	const skill = session.resourceLoader.getSkills().skills.find((s: any) => s.name === skillName);
+	const skill = access.resourceLoader.getSkills().skills.find((s: any) => s.name === skillName);
 	if (!skill) return text; // Unknown skill, pass through
 
 	try {
@@ -484,7 +549,7 @@ export function session_expandSkillCommand(
 		return args ? `${skillBlock}\n\n${args}` : skillBlock;
 	} catch (err) {
 		// Emit error like extension commands do
-		session._extensionRunner.emitError({
+		access._extensionRunner.emitError({
 			extensionPath: skill.filePath,
 			event: "skill_expansion",
 			error: err instanceof Error ? err.message : String(err),

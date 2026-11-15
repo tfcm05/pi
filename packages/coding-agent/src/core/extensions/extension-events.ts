@@ -556,45 +556,6 @@ interface ToolCallEventBase {
 	parentToolCallId?: string;
 }
 
-export interface BashToolCallEvent extends ToolCallEventBase {
-	toolName: "bash";
-	input: BashToolInput;
-}
-
-export interface ReadToolCallEvent extends ToolCallEventBase {
-	toolName: "read";
-	input: ReadToolInput;
-}
-
-export interface EditToolCallEvent extends ToolCallEventBase {
-	toolName: "edit";
-	input: EditToolInput;
-}
-
-export interface WriteToolCallEvent extends ToolCallEventBase {
-	toolName: "write";
-	input: WriteToolInput;
-}
-
-export interface GrepToolCallEvent extends ToolCallEventBase {
-	toolName: "grep";
-	input: GrepToolInput;
-}
-
-export interface FindToolCallEvent extends ToolCallEventBase {
-	toolName: "find";
-	input: FindToolInput;
-}
-
-export interface LsToolCallEvent extends ToolCallEventBase {
-	toolName: "ls";
-	input: LsToolInput;
-}
-
-export interface CustomToolCallEvent extends ToolCallEventBase {
-	toolName: string;
-	input: Record<string, unknown>;
-}
 
 /**
  * Fired before a tool executes. Can block.
@@ -603,14 +564,25 @@ export interface CustomToolCallEvent extends ToolCallEventBase {
  * Later `tool_call` handlers see earlier mutations. No re-validation is performed after mutation.
  */
 export type ToolCallEvent =
-	| BashToolCallEvent
-	| ReadToolCallEvent
-	| EditToolCallEvent
-	| WriteToolCallEvent
-	| GrepToolCallEvent
-	| FindToolCallEvent
-	| LsToolCallEvent
-	| CustomToolCallEvent;
+	| (ToolCallEventBase & { toolName: "bash"; input: BashToolInput })
+	| (ToolCallEventBase & { toolName: "read"; input: ReadToolInput })
+	| (ToolCallEventBase & { toolName: "edit"; input: EditToolInput })
+	| (ToolCallEventBase & { toolName: "write"; input: WriteToolInput })
+	| (ToolCallEventBase & { toolName: "grep"; input: GrepToolInput })
+	| (ToolCallEventBase & { toolName: "find"; input: FindToolInput })
+	| (ToolCallEventBase & { toolName: "ls"; input: LsToolInput })
+	| (ToolCallEventBase & { toolName: string; input: Record<string, unknown> });
+
+/* Narrowed aliases for built-in tools. `toolName` is the discriminant, so Extract picks the member. */
+export type BashToolCallEvent = Extract<ToolCallEvent, { toolName: "bash" }>;
+export type ReadToolCallEvent = Extract<ToolCallEvent, { toolName: "read" }>;
+export type EditToolCallEvent = Extract<ToolCallEvent, { toolName: "edit" }>;
+export type WriteToolCallEvent = Extract<ToolCallEvent, { toolName: "write" }>;
+export type GrepToolCallEvent = Extract<ToolCallEvent, { toolName: "grep" }>;
+export type FindToolCallEvent = Extract<ToolCallEvent, { toolName: "find" }>;
+export type LsToolCallEvent = Extract<ToolCallEvent, { toolName: "ls" }>;
+/** Call event for a custom tool (a toolName outside the built-in set). */
+export type CustomToolCallEvent = Extract<ToolCallEvent, { toolName: string; input: Record<string, unknown> }>;
 
 interface ToolResultEventBase {
 	type: "tool_result";
@@ -630,56 +602,28 @@ interface ToolResultEventBase {
 	usage?: Usage;
 }
 
-export interface BashToolResultEvent extends ToolResultEventBase {
-	toolName: "bash";
-	details: BashToolDetails | undefined;
-}
-
-export interface ReadToolResultEvent extends ToolResultEventBase {
-	toolName: "read";
-	details: ReadToolDetails | undefined;
-}
-
-export interface EditToolResultEvent extends ToolResultEventBase {
-	toolName: "edit";
-	details: EditToolDetails | undefined;
-}
-
-export interface WriteToolResultEvent extends ToolResultEventBase {
-	toolName: "write";
-	details: undefined;
-}
-
-export interface GrepToolResultEvent extends ToolResultEventBase {
-	toolName: "grep";
-	details: GrepToolDetails | undefined;
-}
-
-export interface FindToolResultEvent extends ToolResultEventBase {
-	toolName: "find";
-	details: FindToolDetails | undefined;
-}
-
-export interface LsToolResultEvent extends ToolResultEventBase {
-	toolName: "ls";
-	details: LsToolDetails | undefined;
-}
-
-export interface CustomToolResultEvent extends ToolResultEventBase {
-	toolName: string;
-	details: unknown;
-}
 
 /** Fired after a tool executes. Can modify result. */
 export type ToolResultEvent =
-	| BashToolResultEvent
-	| ReadToolResultEvent
-	| EditToolResultEvent
-	| WriteToolResultEvent
-	| GrepToolResultEvent
-	| FindToolResultEvent
-	| LsToolResultEvent
-	| CustomToolResultEvent;
+	| (ToolResultEventBase & { toolName: "bash"; details: BashToolDetails | undefined })
+	| (ToolResultEventBase & { toolName: "read"; details: ReadToolDetails | undefined })
+	| (ToolResultEventBase & { toolName: "edit"; details: EditToolDetails | undefined })
+	| (ToolResultEventBase & { toolName: "write"; details: undefined })
+	| (ToolResultEventBase & { toolName: "grep"; details: GrepToolDetails | undefined })
+	| (ToolResultEventBase & { toolName: "find"; details: FindToolDetails | undefined })
+	| (ToolResultEventBase & { toolName: "ls"; details: LsToolDetails | undefined })
+	| (ToolResultEventBase & { toolName: string; details: unknown });
+
+/* Narrowed aliases for built-in tools; `toolName` is the discriminant. */
+export type BashToolResultEvent = Extract<ToolResultEvent, { toolName: "bash" }>;
+export type ReadToolResultEvent = Extract<ToolResultEvent, { toolName: "read" }>;
+export type EditToolResultEvent = Extract<ToolResultEvent, { toolName: "edit" }>;
+export type WriteToolResultEvent = Extract<ToolResultEvent, { toolName: "write" }>;
+export type GrepToolResultEvent = Extract<ToolResultEvent, { toolName: "grep" }>;
+export type FindToolResultEvent = Extract<ToolResultEvent, { toolName: "find" }>;
+export type LsToolResultEvent = Extract<ToolResultEvent, { toolName: "ls" }>;
+/** Result event for a custom tool (a toolName outside the built-in set). */
+export type CustomToolResultEvent = Extract<ToolResultEvent, { toolName: string; details: unknown }>;
 
 /** Union of all event types */
 export type ExtensionEvent =

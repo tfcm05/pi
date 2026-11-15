@@ -8,7 +8,7 @@ import {
 	Spacer,
 	Text,
 } from "pi-tui";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 
 export type AuthSelectorProvider = {

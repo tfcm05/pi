@@ -3,6 +3,8 @@
  * Zero runtime dependencies; safe to import from tests and main.
  */
 
+import { isTruthyEnvFlag } from "./env.ts";
+
 export type PerfProbeState = {
 	convertCalls: number;
 	convertMessages: number;
@@ -69,11 +71,6 @@ export function resetPerfProbe(): void {
 	state.projectionRebuilds = 0;
 	state.projectionNoteAppends = 0;
 	state.convertCacheHits = 0;
-}
-
-function isTruthyEnvFlag(value: string | undefined): boolean {
-	if (!value) return false;
-	return value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "yes";
 }
 
 let printerInstalled = false;

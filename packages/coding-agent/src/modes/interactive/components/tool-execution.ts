@@ -19,8 +19,8 @@ export type { ToolRenderers };
 import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../tools/render-utils.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
 import { DeferredDisplay } from "../streaming-content-coalesce.ts";
-import { theme } from "../theme/theme.ts";
-import { keyHint } from "./keybinding-hints.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
+import { keyHint } from "../../../ui-kit/keybinding-hints.ts";
 
 const FALLBACK_PREVIEW_LINES = 10;
 

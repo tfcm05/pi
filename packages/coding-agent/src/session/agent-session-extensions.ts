@@ -3,48 +3,100 @@
  */
 
 import { basename, dirname } from "node:path";
-import type { ExtensionRunner } from "../core/extensions/index.ts";
 import type { ResourceExtensionPaths } from "../resources/resource-loader.ts";
 import type { SlashCommandInfo } from "../shared/slash-commands.ts";
 import { isSyntheticPath } from "../shared/source-info.ts";
-import type { ExtensionBindings } from "./agent-session-types.ts";
+import type { Agent, AgentToolCallOutcome, ThinkingLevel } from "pi-agent-core";
+import type { Model } from "pi-ai";
+import type { ContextUsage, ExtensionRunner, ExecuteToolOptions, SessionStartEvent, ToolInfo } from "../core/extensions/index.ts";
+import type { ModelRuntime } from "../models/model-runtime.ts";
+import type { PromptTemplate } from "../resources/prompt-templates.ts";
+import type { ResourceLoader } from "../resources/resource-loader.ts";
+import type { SessionManager } from "../persistence/session-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
+import type { AgentTool } from "pi-agent-core";
+import type { AgentSessionEvent, ExtensionBindings } from "./agent-session-types.ts";
+import type { AgentSessionExtensionState } from "./agent-session-state.ts";
+import type { NormalizedBuildSystemPromptOptions } from "../resources/system-prompt.ts";
+import type { CompactionResult } from "./compaction/index.ts";
 
-import type { AgentSessionExtensionsHost } from "./agent-session-host.ts";
+export type SessionExtensionBindAccess = {
+	_ext: AgentSessionExtensionState;
+	agent: Agent;
+	sessionManager: SessionManager;
+	settingsManager: SettingsManager;
+	promptTemplates: ReadonlyArray<PromptTemplate>;
+	getSystemPrompt: () => string;
+	getThinkingLevel: () => ThinkingLevel;
+	getModel: () => Model<any> | undefined;
+	getPendingMessageCount: () => number;
+	isIdle: () => boolean;
+	_cwd: string;
+	_extensionRunner: ExtensionRunner;
+	_sessionStartEvent: SessionStartEvent;
+	_resourceLoader: ResourceLoader;
+	_modelRuntime: ModelRuntime;
+	_scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
+	_baseSystemPromptOptions: NormalizedBuildSystemPromptOptions;
+	emit: (event: AgentSessionEvent) => void;
+	rebuildSystemPrompt: (toolNames: string[]) => void;
+	refreshToolRegistry: (options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }) => void | Promise<void>;
+	refreshCurrentModelFromRegistry: () => void | Promise<void>;
+	getCallableTools: (active?: ReadonlySet<string>) => AgentTool[];
+	executeNestedToolCall: (
+		callerId: string,
+		name: string,
+		args: unknown,
+		options?: ExecuteToolOptions,
+	) => Promise<AgentToolCallOutcome>;
+	abort: () => Promise<void>;
+	compact: (customInstructions?: string) => Promise<CompactionResult>;
+	getActiveToolNames: () => string[];
+	getAllTools: () => ToolInfo[];
+	getContextUsage: () => ContextUsage | undefined;
+	prompt: (text: string, options?: unknown) => Promise<void>;
+	sendCustomMessage: (message: unknown, options?: unknown) => Promise<void>;
+	sendUserMessage: (content: unknown, options?: unknown) => Promise<void>;
+	setActiveToolsByName: (toolNames: string[]) => void;
+	setModel: (model: Model<any>, options?: unknown) => Promise<unknown> | unknown;
+	setSessionName: (name: string) => void;
+	setThinkingLevel: (level: ThinkingLevel) => void;
+};
 
 
-export async function sessionBindExtensions(session: AgentSessionExtensionsHost, bindings: ExtensionBindings): Promise<void> {
+export async function sessionBindExtensions(access: SessionExtensionBindAccess, bindings: ExtensionBindings): Promise<void> {
 	if (bindings.uiContext !== undefined) {
-		session._ext.extensionUIContext = bindings.uiContext;
+		access._ext.extensionUIContext = bindings.uiContext;
 	}
 	if (bindings.mode !== undefined) {
-		session._ext.extensionMode = bindings.mode;
+		access._ext.extensionMode = bindings.mode;
 	}
 	if (bindings.commandContextActions !== undefined) {
-		session._ext.extensionCommandContextActions = bindings.commandContextActions;
+		access._ext.extensionCommandContextActions = bindings.commandContextActions;
 	}
 	if (bindings.abortHandler !== undefined) {
-		session._ext.extensionAbortHandler = bindings.abortHandler;
+		access._ext.extensionAbortHandler = bindings.abortHandler;
 	}
 	if (bindings.shutdownHandler !== undefined) {
-		session._ext.extensionShutdownHandler = bindings.shutdownHandler;
+		access._ext.extensionShutdownHandler = bindings.shutdownHandler;
 	}
 	if (bindings.onError !== undefined) {
-		session._ext.extensionErrorListener = bindings.onError;
+		access._ext.extensionErrorListener = bindings.onError;
 	}
 
-	session_applyExtensionBindings(session, session._extensionRunner);
-	await session._extensionRunner.emit(session._sessionStartEvent);
-	session._extensionRunner.reportUnhandledMcpServers();
-	await sessionExtendResourcesFromExtensions(session, session._sessionStartEvent.reason === "reload" ? "reload" : "startup");
+	session_applyExtensionBindings(access, access._extensionRunner);
+	await access._extensionRunner.emit(access._sessionStartEvent);
+	access._extensionRunner.reportUnhandledMcpServers();
+	await sessionExtendResourcesFromExtensions(access, access._sessionStartEvent.reason === "reload" ? "reload" : "startup");
 }
 
-export async function sessionExtendResourcesFromExtensions(session: AgentSessionExtensionsHost, reason: "startup" | "reload"): Promise<void> {
-	if (!session._extensionRunner.hasHandlers("resources_discover")) {
+export async function sessionExtendResourcesFromExtensions(access: SessionExtensionBindAccess, reason: "startup" | "reload"): Promise<void> {
+	if (!access._extensionRunner.hasHandlers("resources_discover")) {
 		return;
 	}
 
-	const { skillPaths, promptPaths, themePaths } = await session._extensionRunner.emitResourcesDiscover(
-		session._cwd,
+	const { skillPaths, promptPaths, themePaths } = await access._extensionRunner.emitResourcesDiscover(
+		access._cwd,
 		reason,
 	);
 
@@ -53,21 +105,21 @@ export async function sessionExtendResourcesFromExtensions(session: AgentSession
 	}
 
 	const extensionPaths: ResourceExtensionPaths = {
-		skillPaths: sessionBuildExtensionResourcePaths(session, skillPaths),
-		promptPaths: sessionBuildExtensionResourcePaths(session, promptPaths),
-		themePaths: sessionBuildExtensionResourcePaths(session, themePaths),
+		skillPaths: sessionBuildExtensionResourcePaths(access, skillPaths),
+		promptPaths: sessionBuildExtensionResourcePaths(access, promptPaths),
+		themePaths: sessionBuildExtensionResourcePaths(access, themePaths),
 	};
 
-	session._resourceLoader.extendResources(extensionPaths);
-	session._rebuildSystemPrompt(session.getActiveToolNames());
+	access._resourceLoader.extendResources(extensionPaths);
+	access.rebuildSystemPrompt(access.getActiveToolNames());
 }
 
-export function sessionBuildExtensionResourcePaths(session: AgentSessionExtensionsHost, entries: Array<{ path: string; extensionPath: string }>): Array<{
+export function sessionBuildExtensionResourcePaths(access: SessionExtensionBindAccess, entries: Array<{ path: string; extensionPath: string }>): Array<{
 	path: string;
 	metadata: { source: string; scope: "temporary"; origin: "top-level"; baseDir?: string };
 }> {
 	return entries.map((entry) => {
-		const source = sessionGetExtensionSourceLabel(session, entry.extensionPath);
+		const source = sessionGetExtensionSourceLabel(access, entry.extensionPath);
 		const baseDir = isSyntheticPath(entry.extensionPath) ? undefined : dirname(entry.extensionPath);
 		return {
 			path: entry.path,
@@ -81,7 +133,7 @@ export function sessionBuildExtensionResourcePaths(session: AgentSessionExtensio
 	});
 }
 
-export function sessionGetExtensionSourceLabel(session: AgentSessionExtensionsHost, extensionPath: string): string {
+export function sessionGetExtensionSourceLabel(access: SessionExtensionBindAccess, extensionPath: string): string {
 	if (isSyntheticPath(extensionPath)) {
 		return `extension:${extensionPath.replace(/[<>]/g, "")}`;
 	}
@@ -90,17 +142,17 @@ export function sessionGetExtensionSourceLabel(session: AgentSessionExtensionsHo
 	return `extension:${name}`;
 }
 
-export function session_applyExtensionBindings(session: AgentSessionExtensionsHost, runner: ExtensionRunner): void {
-	runner.setUIContext(session._ext.extensionUIContext, session._ext.extensionMode);
-	runner.bindCommandContext(session._ext.extensionCommandContextActions);
+export function session_applyExtensionBindings(access: SessionExtensionBindAccess, runner: ExtensionRunner): void {
+	runner.setUIContext(access._ext.extensionUIContext, access._ext.extensionMode);
+	runner.bindCommandContext(access._ext.extensionCommandContextActions);
 
-	session._ext.extensionErrorUnsubscriber?.();
-	session._ext.extensionErrorUnsubscriber = session._ext.extensionErrorListener
-		? runner.onError(session._ext.extensionErrorListener)
+	access._ext.extensionErrorUnsubscriber?.();
+	access._ext.extensionErrorUnsubscriber = access._ext.extensionErrorListener
+		? runner.onError(access._ext.extensionErrorListener)
 		: undefined;
 }
 
-export function session_bindExtensionCore(session: AgentSessionExtensionsHost, runner: ExtensionRunner): void {
+export function session_bindExtensionCore(access: SessionExtensionBindAccess, runner: ExtensionRunner): void {
 	const getCommands = (): SlashCommandInfo[] => {
 		const extensionCommands: SlashCommandInfo[] = runner.getRegisteredCommands().map((command) => ({
 			name: command.invocationName,
@@ -109,14 +161,14 @@ export function session_bindExtensionCore(session: AgentSessionExtensionsHost, r
 			sourceInfo: command.sourceInfo,
 		}));
 
-		const templates: SlashCommandInfo[] = session.promptTemplates.map((template: any) => ({
+		const templates: SlashCommandInfo[] = access.promptTemplates.map((template: any) => ({
 			name: template.name,
 			description: template.description,
 			source: "prompt",
 			sourceInfo: template.sourceInfo,
 		}));
 
-		const skills: SlashCommandInfo[] = session._resourceLoader.getSkills().skills.map((skill: any) => ({
+		const skills: SlashCommandInfo[] = access._resourceLoader.getSkills().skills.map((skill: any) => ({
 			name: `skill:${skill.name}`,
 			description: skill.description,
 			source: "skill",
@@ -129,7 +181,7 @@ export function session_bindExtensionCore(session: AgentSessionExtensionsHost, r
 	runner.bindCore(
 		{
 			sendMessage: (message, options) => {
-				session.sendCustomMessage(message, options).catch((err: any) => {
+				access.sendCustomMessage(message, options).catch((err: any) => {
 					runner.emitError({
 						extensionPath: "<runtime>",
 						event: "send_message",
@@ -138,7 +190,7 @@ export function session_bindExtensionCore(session: AgentSessionExtensionsHost, r
 				});
 			},
 			sendUserMessage: (content, options) => {
-				session.sendUserMessage(content, options).catch((err: any) => {
+				access.sendUserMessage(content, options).catch((err: any) => {
 					runner.emitError({
 						extensionPath: "<runtime>",
 						event: "send_user_message",
@@ -147,57 +199,57 @@ export function session_bindExtensionCore(session: AgentSessionExtensionsHost, r
 				});
 			},
 			appendEntry: (customType, data) => {
-				const entryId = session.sessionManager.appendCustomEntry(customType, data);
-				const entry = session.sessionManager.getEntry(entryId);
+				const entryId = access.sessionManager.appendCustomEntry(customType, data);
+				const entry = access.sessionManager.getEntry(entryId);
 				if (entry) {
-					session._emit({ type: "entry_appended", entry });
+					access.emit({ type: "entry_appended", entry });
 				}
 			},
 			setSessionName: (name) => {
-				session.setSessionName(name);
+				access.setSessionName(name);
 			},
 			getSessionName: () => {
-				return session.sessionManager.getSessionName();
+				return access.sessionManager.getSessionName();
 			},
 			setLabel: (entryId, label) => {
-				session.sessionManager.appendLabelChange(entryId, label);
+				access.sessionManager.appendLabelChange(entryId, label);
 			},
-			getActiveTools: () => session.getActiveToolNames(),
-			getAllTools: () => session.getAllTools(),
-			getSettings: () => session.settingsManager.getSettings(),
-			setActiveTools: (toolNames) => session.setActiveToolsByName(toolNames),
-			refreshTools: () => session._refreshToolRegistry(),
+			getActiveTools: () => access.getActiveToolNames(),
+			getAllTools: () => access.getAllTools(),
+			getSettings: () => access.settingsManager.getSettings(),
+			setActiveTools: (toolNames) => access.setActiveToolsByName(toolNames),
+			refreshTools: () => access.refreshToolRegistry(),
 			getCommands,
 			setModel: async (model) => {
-				if (!session._modelRuntime.hasConfiguredAuth(model.provider)) return false;
-				await session.setModel(model);
+				if (!access._modelRuntime.hasConfiguredAuth(model.provider)) return false;
+				await access.setModel(model);
 				return true;
 			},
-			getThinkingLevel: () => session.thinkingLevel,
-			setThinkingLevel: (level) => session.setThinkingLevel(level),
+			getThinkingLevel: () => access.getThinkingLevel(),
+			setThinkingLevel: (level) => access.setThinkingLevel(level),
 		},
 		{
-			getModel: () => session.model,
-			getScopedModels: () => session._scopedModels,
-			isIdle: () => session.isIdle,
-			isProjectTrusted: () => session.settingsManager.isProjectTrusted(),
-			getSignal: () => session.agent.signal,
+			getModel: () => access.getModel(),
+			getScopedModels: () => access._scopedModels,
+			isIdle: () => access.isIdle(),
+			isProjectTrusted: () => access.settingsManager.isProjectTrusted(),
+			getSignal: () => access.agent.signal,
 			abort: () => {
-				if (session._ext.extensionAbortHandler) {
-					session._ext.extensionAbortHandler();
+				if (access._ext.extensionAbortHandler) {
+					access._ext.extensionAbortHandler();
 					return;
 				}
-				void session.abort();
+				void access.abort();
 			},
-			hasPendingMessages: () => session.pendingMessageCount > 0,
+			hasPendingMessages: () => access.getPendingMessageCount() > 0,
 			shutdown: () => {
-				session._ext.extensionShutdownHandler?.();
+				access._ext.extensionShutdownHandler?.();
 			},
-			getContextUsage: () => session.getContextUsage(),
+			getContextUsage: () => access.getContextUsage(),
 			compact: (options) => {
 				void (async () => {
 					try {
-						const result = await session.compact(options?.customInstructions);
+						const result = await access.compact(options?.customInstructions);
 						options?.onComplete?.(result);
 					} catch (error) {
 						const err = error instanceof Error ? error : new Error(String(error));
@@ -205,31 +257,31 @@ export function session_bindExtensionCore(session: AgentSessionExtensionsHost, r
 					}
 				})();
 			},
-			getSystemPrompt: () => session.systemPrompt,
-			getSystemPromptOptions: () => session._baseSystemPromptOptions,
-			executeTool: (callerId, name, args, options) => session._executeNestedToolCall(callerId, name, args, options),
-			getCallableTools: () => session._getCallableTools(),
+			getSystemPrompt: () => access.getSystemPrompt(),
+			getSystemPromptOptions: () => access._baseSystemPromptOptions,
+			executeTool: (callerId, name, args, options) => access.executeNestedToolCall(callerId, name, args, options),
+			getCallableTools: () => access.getCallableTools(),
 		},
 		{
 			registerProvider: (name, config) => {
-				session._modelRuntime.registerProvider(name, config);
-				session._refreshCurrentModelFromRegistry();
+				access._modelRuntime.registerProvider(name, config);
+				access.refreshCurrentModelFromRegistry();
 			},
 			registerNativeProvider: (provider) => {
-				session._modelRuntime.registerNativeProvider(provider);
-				session._refreshCurrentModelFromRegistry();
+				access._modelRuntime.registerNativeProvider(provider);
+				access.refreshCurrentModelFromRegistry();
 			},
 			unregisterProvider: (name) => {
-				session._modelRuntime.unregisterProvider(name);
-				session._refreshCurrentModelFromRegistry();
+				access._modelRuntime.unregisterProvider(name);
+				access.refreshCurrentModelFromRegistry();
 			},
 			registerVirtualModel: (definition) => {
-				session._modelRuntime.registerVirtualModel(definition);
-				session._refreshCurrentModelFromRegistry();
+				access._modelRuntime.registerVirtualModel(definition);
+				access.refreshCurrentModelFromRegistry();
 			},
 			unregisterVirtualModel: (provider, id) => {
-				session._modelRuntime.unregisterVirtualModel(provider, id);
-				session._refreshCurrentModelFromRegistry();
+				access._modelRuntime.unregisterVirtualModel(provider, id);
+				access.refreshCurrentModelFromRegistry();
 			},
 		},
 	);

@@ -15,9 +15,9 @@ import {
 } from "pi-tui";
 import type { KeybindingsManager } from "../../../settings/keybindings.ts";
 import { editInExternalEditor } from "../external-editor.ts";
-import { getEditorTheme, theme } from "../theme/theme.ts";
+import { getEditorTheme, theme } from "../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyHint } from "./keybinding-hints.ts";
+import { keyHint } from "../../../ui-kit/keybinding-hints.ts";
 
 export interface ExtensionEditorOptions extends EditorOptions {
 	description?: string;

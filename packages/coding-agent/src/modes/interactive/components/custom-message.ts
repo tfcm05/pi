@@ -3,7 +3,7 @@ import type { Component } from "pi-tui";
 import { Box, Container, Markdown, type MarkdownTheme, Spacer, Text } from "pi-tui";
 import type { MessageRenderer } from "../../../core/extensions/types.ts";
 import type { CustomMessage } from "../../../shared/messages.ts";
-import { getMarkdownTheme, theme } from "../theme/theme.ts";
+import { getMarkdownTheme, theme } from "../../../ui-kit/theme/theme.ts";
 
 /**
  * Component that renders a custom message entry from extensions.

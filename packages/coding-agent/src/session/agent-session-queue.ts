@@ -3,159 +3,163 @@
  */
 
 import type { ImageContent, TextContent } from "pi-ai";
+import type { AssistantMessage } from "pi-ai";
 import type { InputSource } from "../core/extensions/index.ts";
 import { expandPromptTemplate } from "../resources/prompt-templates.ts";
-import type { QueuedInputDisposition } from "./agent-session-types.ts";
-import type { AgentSessionQueueHost } from "./agent-session-host.ts";
+import type { PromptTemplate } from "../resources/prompt-templates.ts";
+import type { QueuedInputDisposition, AgentSessionEvent } from "./agent-session-types.ts";
+import type { AgentSessionQueueState, AgentSessionRunState } from "./agent-session-state.ts";
 
-export async function session_handlePostAgentRun(session: AgentSessionQueueHost): Promise<boolean> {
-	const message = session._run.lastAssistantMessage;
-	session._run.lastAssistantMessage = undefined;
-	if (session._run.agentRunAbortRequested) {
-		session._finishCancelledRetry();
+type SessionQueueAgent = {
+	hasQueuedMessages(): boolean;
+	steer(message: any): void;
+	followUp(message: any): void;
+	clearAllQueues(): void;
+};
+
+export type SessionQueueAccess = {
+	_queue: AgentSessionQueueState;
+	_run: AgentSessionRunState;
+	agent: SessionQueueAgent;
+	isStreaming: boolean;
+	promptTemplates: ReadonlyArray<PromptTemplate>;
+	extensionRunnerGetCommand: (name: string) => unknown;
+	emit: (event: AgentSessionEvent) => void;
+	finishCancelledRetry: () => void;
+	isRetryableError: (message: AssistantMessage) => boolean;
+	prepareRetry: (message: AssistantMessage) => Promise<boolean>;
+	checkCompaction: (message: AssistantMessage) => Promise<boolean>;
+	runInputHandlers: (
+		text: string,
+		images: ImageContent[] | undefined,
+		source: InputSource,
+		streamingBehavior?: "steer" | "followUp",
+	) => Promise<{ text: string; images: ImageContent[] | undefined } | undefined>;
+	expandSkillCommand: (text: string) => string;
+	queueSteer: (text: string, images?: ImageContent[]) => Promise<void>;
+	queueFollowUp: (text: string, images?: ImageContent[]) => Promise<void>;
+};
+
+export async function session_handlePostAgentRun(access: SessionQueueAccess): Promise<boolean> {
+	const message = access._run.lastAssistantMessage;
+	access._run.lastAssistantMessage = undefined;
+	if (access._run.agentRunAbortRequested) {
+		access.finishCancelledRetry();
 		return false;
 	}
-	if (!message) return session.agent.hasQueuedMessages();
+	if (!message) return access.agent.hasQueuedMessages();
 
-	if (session._isRetryableError(message) && (await session._prepareRetry(message))) {
-		if (session._run.agentRunAbortRequested) session._finishCancelledRetry();
-		session._run.failedResponse = message;
-		return !session._run.agentRunAbortRequested;
+	if (access.isRetryableError(message) && (await access.prepareRetry(message))) {
+		if (access._run.agentRunAbortRequested) access.finishCancelledRetry();
+		access._run.failedResponse = message;
+		return !access._run.agentRunAbortRequested;
 	}
-	if (session._run.agentRunAbortRequested) {
-		session._finishCancelledRetry();
+	if (access._run.agentRunAbortRequested) {
+		access.finishCancelledRetry();
 		return false;
 	}
 
-	if (message.stopReason === "error" && session._run.retryAttempt > 0) {
-		session._emit({
+	if (message.stopReason === "error" && access._run.retryAttempt > 0) {
+		access.emit({
 			type: "auto_retry_end",
 			success: false,
-			attempt: session._run.retryAttempt,
+			attempt: access._run.retryAttempt,
 			finalError: message.errorMessage,
 		});
-		session._run.retryAttempt = 0;
+		access._run.retryAttempt = 0;
 	}
 
-	if (await session._checkCompaction(message)) {
-		return !session._run.agentRunAbortRequested;
+	if (await access.checkCompaction(message)) {
+		return !access._run.agentRunAbortRequested;
 	}
 
-	// The low-level loop drains both queues before agent_end. Messages queued by
-	// agent_end handlers require a fresh run before pre-settlement handlers fire.
-	return !session._run.agentRunAbortRequested && session.agent.hasQueuedMessages();
+	return !access._run.agentRunAbortRequested && access.agent.hasQueuedMessages();
 }
 
 export async function session_queueUserInput(
-	session: AgentSessionQueueHost,
+	access: SessionQueueAccess,
 	text: string,
 	images: ImageContent[] | undefined,
 	behavior: "steer" | "followUp",
 	source: InputSource,
 ): Promise<QueuedInputDisposition> {
 	if (text.startsWith("/")) {
-		session._throwIfExtensionCommand(text);
+		session_throwIfExtensionCommand(access, text);
 	}
 
-	const processedInput = await session._runInputHandlers(
+	const processedInput = await access.runInputHandlers(
 		text,
 		images,
 		source,
-		session.isStreaming ? behavior : undefined,
+		access.isStreaming ? behavior : undefined,
 	);
 	if (!processedInput) return "handled";
 
-	let expandedText = session._expandSkillCommand(processedInput.text);
-	expandedText = expandPromptTemplate(expandedText, [...session.promptTemplates]);
+	let expandedText = access.expandSkillCommand(processedInput.text);
+	expandedText = expandPromptTemplate(expandedText, [...access.promptTemplates]);
 
 	if (behavior === "steer") {
-		await session._queueSteer(expandedText, processedInput.images);
+		await access.queueSteer(expandedText, processedInput.images);
 	} else {
-		await session._queueFollowUp(expandedText, processedInput.images);
+		await access.queueFollowUp(expandedText, processedInput.images);
 	}
 	return "queued";
 }
 
-/**
- * Queue a steering message while the agent is running.
- * Delivered after the current assistant turn finishes executing its tool calls,
- * before the next LLM call.
- * Expands skill commands and prompt templates. Errors on extension commands.
- * @param images Optional image attachments to include with the message
- * @param options Input source; defaults to interactive
- * @throws Error if text is an extension command
- */
 export async function sessionSteer(
-	session: AgentSessionQueueHost,
+	access: SessionQueueAccess,
 	text: string,
 	images?: ImageContent[],
 	options?: { source?: InputSource },
 ): Promise<QueuedInputDisposition> {
-	return session._queueUserInput(text, images, "steer", options?.source ?? "interactive");
+	return session_queueUserInput(access, text, images, "steer", options?.source ?? "interactive");
 }
 
-/**
- * Queue a follow-up message to be processed after the agent finishes.
- * Delivered only when agent has no more tool calls or steering messages.
- * Expands skill commands and prompt templates. Errors on extension commands.
- * @param images Optional image attachments to include with the message
- * @param options Input source; defaults to interactive
- * @throws Error if text is an extension command
- */
 export async function sessionFollowUp(
-	session: AgentSessionQueueHost,
+	access: SessionQueueAccess,
 	text: string,
 	images?: ImageContent[],
 	options?: { source?: InputSource },
 ): Promise<QueuedInputDisposition> {
-	return session._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
+	return session_queueUserInput(access, text, images, "followUp", options?.source ?? "interactive");
 }
 
-/**
- * Internal: Queue a steering message (already expanded, no extension command check).
- */
 export async function session_queueSteer(
-	session: AgentSessionQueueHost,
+	access: SessionQueueAccess,
 	text: string,
 	images?: ImageContent[],
 ): Promise<void> {
-	session._queue.steeringMessages.push(text);
-	session._emitQueueUpdate();
+	access._queue.steeringMessages.push(text);
+	session_emitQueueUpdate(access);
 	const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 	if (images) {
 		content.push(...images);
 	}
-	session.agent.steer({
+	access.agent.steer({
 		role: "user",
 		content,
 		timestamp: Date.now(),
 	});
 }
 
-/**
- * Internal: Queue a follow-up message (already expanded, no extension command check).
- */
 export async function session_queueFollowUp(
-	session: AgentSessionQueueHost,
+	access: SessionQueueAccess,
 	text: string,
 	images?: ImageContent[],
 ): Promise<void> {
-	session._queue.followUpMessages.push(text);
-	session._emitQueueUpdate();
+	access._queue.followUpMessages.push(text);
+	session_emitQueueUpdate(access);
 	const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 	if (images) {
 		content.push(...images);
 	}
-	session.agent.followUp({ role: "user", content, timestamp: Date.now() });
+	access.agent.followUp({ role: "user", content, timestamp: Date.now() });
 }
 
-/**
- * Throw an error if the text is an extension command.
- */
-export function session_throwIfExtensionCommand(session: AgentSessionQueueHost, text: string): void {
+export function session_throwIfExtensionCommand(access: SessionQueueAccess, text: string): void {
 	const spaceIndex = text.indexOf(" ");
 	const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
-	const command = session._extensionRunner.getCommand(commandName);
+	const command = access.extensionRunnerGetCommand(commandName);
 
 	if (command) {
 		throw new Error(
@@ -164,40 +168,32 @@ export function session_throwIfExtensionCommand(session: AgentSessionQueueHost, 
 	}
 }
 
-export function session_emitQueueUpdate(session: AgentSessionQueueHost): void {
-	session._emit({
+export function session_emitQueueUpdate(access: SessionQueueAccess): void {
+	access.emit({
 		type: "queue_update",
-		steering: [...session._queue.steeringMessages],
-		followUp: [...session._queue.followUpMessages],
+		steering: [...access._queue.steeringMessages],
+		followUp: [...access._queue.followUpMessages],
 	});
 }
 
-/**
- * Clear all queued messages and return them.
- * Useful for restoring to editor when user aborts.
- * @returns Object with steering and followUp arrays
- */
-export function sessionClearQueue(session: AgentSessionQueueHost): { steering: string[]; followUp: string[] } {
-	const steering = [...session._queue.steeringMessages];
-	const followUp = [...session._queue.followUpMessages];
-	session._queue.steeringMessages = [];
-	session._queue.followUpMessages = [];
-	session.agent.clearAllQueues();
-	session._emitQueueUpdate();
+export function sessionClearQueue(access: SessionQueueAccess): { steering: string[]; followUp: string[] } {
+	const steering = [...access._queue.steeringMessages];
+	const followUp = [...access._queue.followUpMessages];
+	access._queue.steeringMessages = [];
+	access._queue.followUpMessages = [];
+	access.agent.clearAllQueues();
+	session_emitQueueUpdate(access);
 	return { steering, followUp };
 }
 
-/** Number of pending messages (includes both steering and follow-up) */
-export function sessionPendingMessageCount(session: AgentSessionQueueHost): number {
-	return session._queue.steeringMessages.length + session._queue.followUpMessages.length;
+export function sessionPendingMessageCount(access: SessionQueueAccess): number {
+	return access._queue.steeringMessages.length + access._queue.followUpMessages.length;
 }
 
-/** Get pending steering messages (read-only) */
-export function sessionGetSteeringMessages(session: AgentSessionQueueHost): readonly string[] {
-	return session._queue.steeringMessages;
+export function sessionGetSteeringMessages(access: SessionQueueAccess): readonly string[] {
+	return access._queue.steeringMessages;
 }
 
-/** Get pending follow-up messages (read-only) */
-export function sessionGetFollowUpMessages(session: AgentSessionQueueHost): readonly string[] {
-	return session._queue.followUpMessages;
+export function sessionGetFollowUpMessages(access: SessionQueueAccess): readonly string[] {
+	return access._queue.followUpMessages;
 }

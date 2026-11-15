@@ -1,9 +1,9 @@
 import { Container, getKeybindings, Spacer, Text } from "pi-tui";
 import { APP_NAME } from "../../../utils/config.ts";
-import { SYSTEM_THEME_NAME } from "../theme/system-theme.ts";
-import { theme } from "../theme/theme.ts";
+import { SYSTEM_THEME_NAME } from "../../../ui-kit/theme/system-theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyHint, rawKeyHint } from "./keybinding-hints.ts";
+import { keyHint, rawKeyHint } from "../../../ui-kit/keybinding-hints.ts";
 
 export interface FirstTimeSetupResult {
 	theme: string;

@@ -1,5 +1,5 @@
 import { backgroundAnsi, foregroundAnsi, rgbColor } from "pi-tui";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 
 const CORAL = rgbColor(228, 138, 122);
 const BLUE = rgbColor(79, 142, 179);

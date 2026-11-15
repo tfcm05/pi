@@ -47,6 +47,7 @@ import {
 	resolvePath,
 } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
+import { isTruthyEnvFlag } from "../utils/env.ts";
 import { isStdoutTakenOver } from "../utils/output-guard.ts";
 import { type PiManifest, readPiManifest } from "./pi-manifest.ts";
 import type { SettingsPort } from "../shared/settings-port.ts";
@@ -57,11 +58,6 @@ const NETWORK_TIMEOUT_MS = 10000;
 const UPDATE_CHECK_CONCURRENCY = 4;
 const GIT_UPDATE_CONCURRENCY = 4;
 
-function isOfflineModeEnabled(): boolean {
-	const value = process.env.PI_OFFLINE;
-	if (!value) return false;
-	return value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "yes";
-}
 
 function isExactNpmVersion(version: string | undefined): boolean {
 	return valid(version ?? "") !== null;
@@ -1098,7 +1094,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async updateConfiguredSources(sources: ConfiguredUpdateSource[]): Promise<void> {
-		if (isOfflineModeEnabled() || sources.length === 0) {
+		if (isTruthyEnvFlag(process.env.PI_OFFLINE) || sources.length === 0) {
 			return;
 		}
 
@@ -1193,7 +1189,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	async checkForAvailableUpdates(): Promise<PackageUpdate[]> {
-		if (isOfflineModeEnabled()) {
+		if (isTruthyEnvFlag(process.env.PI_OFFLINE)) {
 			return [];
 		}
 
@@ -1278,7 +1274,7 @@ export class DefaultPackageManager implements PackageManager {
 			}
 
 			const installMissing = async (): Promise<boolean> => {
-				if (isOfflineModeEnabled()) return false;
+				if (isTruthyEnvFlag(process.env.PI_OFFLINE)) return false;
 				if (!onMissing) {
 					await this.installParsedSource(parsed, resolvedScope);
 					return true;
@@ -1310,7 +1306,7 @@ export class DefaultPackageManager implements PackageManager {
 				if (!existsSync(installedPath)) {
 					const installed = await installMissing();
 					if (!installed) continue;
-				} else if (resolvedScope === "temporary" && !parsed.pinned && !isOfflineModeEnabled()) {
+				} else if (resolvedScope === "temporary" && !parsed.pinned && !isTruthyEnvFlag(process.env.PI_OFFLINE)) {
 					await this.refreshTemporaryGitSource(parsed, resolvedSource);
 				}
 				metadata.baseDir = installedPath;
@@ -1491,7 +1487,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async npmHasAvailableUpdate(source: NpmSource, installedPath: string): Promise<boolean> {
-		if (isOfflineModeEnabled()) {
+		if (isTruthyEnvFlag(process.env.PI_OFFLINE)) {
 			return false;
 		}
 
@@ -1542,7 +1538,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async gitHasAvailableUpdate(installedPath: string): Promise<boolean> {
-		if (isOfflineModeEnabled()) {
+		if (isTruthyEnvFlag(process.env.PI_OFFLINE)) {
 			return false;
 		}
 
@@ -1996,7 +1992,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async refreshTemporaryGitSource(source: GitSource, sourceStr: string): Promise<void> {
-		if (isOfflineModeEnabled()) {
+		if (isTruthyEnvFlag(process.env.PI_OFFLINE)) {
 			return;
 		}
 		try {

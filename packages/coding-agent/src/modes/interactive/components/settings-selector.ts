@@ -30,9 +30,9 @@ import {
 	SYSTEM_THEME_NAME,
 	type TerminalTheme,
 	theme,
-} from "../theme/theme.ts";
+} from "../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyDisplayText } from "./keybinding-hints.ts";
+import { keyDisplayText } from "../../../ui-kit/keybinding-hints.ts";
 import { SelectSubmenu, SteppedSubmenu, type SteppedSubmenuStep } from "./settings-submenu.ts";
 
 const MODEL_PICKER_LAYOUT = { minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 46 };

@@ -14,9 +14,9 @@ import {
 } from "pi-tui";
 import type { SessionTreeNode } from "../../../persistence/session-manager.ts";
 import { formatReadLineRange } from "../../../tools/render-utils.ts";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { formatKeyText, keyHint } from "./keybinding-hints.ts";
+import { formatKeyText, keyHint } from "../../../ui-kit/keybinding-hints.ts";
 
 /** Gutter info: position (displayIndent where connector was) and whether to show │ */
 interface GutterInfo {

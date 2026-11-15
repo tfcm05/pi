@@ -1,7 +1,7 @@
 import { Box, Container, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text } from "pi-tui";
 import type { BranchSummaryMessage } from "../../../shared/messages.ts";
-import { getMarkdownTheme, theme } from "../theme/theme.ts";
-import { keyText } from "./keybinding-hints.ts";
+import { getMarkdownTheme, theme } from "../../../ui-kit/theme/theme.ts";
+import { keyText } from "../../../ui-kit/keybinding-hints.ts";
 
 /**
  * Component that renders a branch summary message with collapsed/expanded state.

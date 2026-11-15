@@ -27,7 +27,13 @@ const FORBIDDEN = [
 const BUDGETS = new Map([
 	["modes/print-mode.ts", 8],
 	["modes/rpc/rpc-mode.ts", 9],
-	["rpc-entry.ts", 144],
+	// 144 → 148 in the persistence de-triangle commit: session-store.ts + session-discovery.ts
+	// were split out of session-projection.ts, and session-paths.ts + session-context-entries.ts
+	// were extracted as the acyclic leaves that break the store↔projection↔discovery cycle.
+	// 148 → 149: utils/env.ts holds `isTruthyEnvFlag`, which four modules had reimplemented.
+	// It cannot live in config.ts — perf-probe.ts is a zero-dependency leaf that tests import
+	// directly — so one shared module replaces four copies and costs one path slot.
+	["rpc-entry.ts", 149],
 ]);
 
 const files = collectSources(srcRoot);

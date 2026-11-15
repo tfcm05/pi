@@ -2,7 +2,7 @@ import type { Component } from "pi-tui";
 import { Box, Container, Spacer, Text } from "pi-tui";
 import type { EntryRenderer } from "../../../core/extensions/types.ts";
 import type { CustomEntry } from "../../../persistence/session-manager.ts";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 
 /**
  * Component that renders a custom session entry from extensions.

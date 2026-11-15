@@ -2,7 +2,7 @@ import { Marked, type Token } from "pi-tui";
 import type { MermaidArt, Span } from "grok-mermaid";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import type { MermaidRenderingMode } from "../../../settings/settings-manager.ts";
-import type { Theme } from "../theme/theme.ts";
+import type { Theme } from "../../../ui-kit/theme/theme.ts";
 
 const markdownParser = new Marked();
 

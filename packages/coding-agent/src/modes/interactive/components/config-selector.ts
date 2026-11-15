@@ -21,9 +21,9 @@ import type { PathMetadata, ResolvedPaths, ResolvedResource } from "../../../pac
 import type { PackageSource, SettingsManager } from "../../../settings/settings-manager.ts";
 import { BUILTIN_PATH_PREFIX } from "../../../shared/source-info.ts";
 import { canonicalizePath, isLocalPath, resolvePath } from "../../../utils/paths.ts";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyHint, rawKeyHint } from "./keybinding-hints.ts";
+import { keyHint, rawKeyHint } from "../../../ui-kit/keybinding-hints.ts";
 
 type ResourceType = "extensions" | "skills" | "prompts" | "themes";
 type ConfigWriteScope = "global" | "project";

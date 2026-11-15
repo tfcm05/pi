@@ -2,43 +2,58 @@
  * Tool registry / loadout helpers for AgentSession (single authority; no second registry).
  */
 
-import type { AgentTool } from "pi-agent-core";
+import type { Agent, AgentTool } from "pi-agent-core";
 import {
 	type ToolDefinition,
 	type ToolExposure,
 	type ToolInfo,
 	type ToolLoadout,
 	wrapRegisteredTools,
+	type ExtensionRunner,
 } from "../core/extensions/index.ts";
 import { isMcpToolName } from "../shared/mcp-servers.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../shared/source-info.ts";
 import type { ToolDefinitionEntry } from "./agent-session-types.ts";
 
-import type { AgentSessionToolsHost } from "./agent-session-host.ts";
-
+export type SessionToolsAccess = {
+	agent: Agent;
+	_toolRegistry: Map<string, AgentTool>;
+	_toolDefinitions: Map<string, ToolDefinitionEntry>;
+	_toolPromptSnippets: Map<string, string>;
+	_toolPromptGuidelines: Map<string, string[]>;
+	_baseToolDefinitions: Map<string, ToolDefinition>;
+	_customTools: ToolDefinition[];
+	_extensionRunner: ExtensionRunner;
+	_allowedTools?: (name: string) => boolean;
+	_allowlistFiltersMcp: boolean;
+	_excludedTools?: (name: string) => boolean;
+	_pendingToolNames: Set<string>;
+	_rebuildSystemPrompt: (toolNames: string[]) => void;
+	_setHiddenDeclarations: (hidden: ReadonlySet<string>) => void;
+};
 
 /**
  * Get the names of currently active tools, which are the tools declared to the model.
  * Tools with `codemode` or `deferred` exposure are callable from other tools without being active.
  */
-export function sessionGetActiveToolNames(session: AgentSessionToolsHost): string[] {
-	return session.agent.state.tools.map((t: any) => t.name);
+export function sessionGetActiveToolNames(agent: Agent): string[] {
+	return agent.state.tools.map((t: any) => t.name);
 }
 
-export function sessionGetCallableToolNames(session: AgentSessionToolsHost): string[] {
-	return session_getCallableTools(session).map((t) => t.name);
+export function sessionGetCallableToolNames(access: SessionToolsAccess): string[] {
+	return session_getCallableTools(access).map((t) => t.name);
 }
 
 /**
  * Get all configured tools with name, description, parameter schema, prompt guidelines, and source metadata.
  */
-export function sessionGetAllTools(session: AgentSessionToolsHost): ToolInfo[] {
-	return Array.from(session._toolDefinitions.values() as Iterable<any>).map(({ definition, sourceInfo }: any) => ({
+export function sessionGetAllTools(access: SessionToolsAccess): ToolInfo[] {
+	return Array.from(access._toolDefinitions.values() as Iterable<any>).map(({ definition, sourceInfo }: any) => ({
 		name: definition.name,
 		description: definition.description,
 		parameters: definition.parameters,
 		promptGuidelines: definition.promptGuidelines,
-		exposure: session_getToolExposure(session, definition.name),
+		exposure: session_getToolExposure(access, definition.name),
 		...(definition.namespace ? { namespace: definition.namespace } : {}),
 		...(definition.annotations ? { annotations: { ...definition.annotations } } : {}),
 		...(definition.reachesTools ? { reachesTools: definition.reachesTools } : {}),
@@ -46,8 +61,11 @@ export function sessionGetAllTools(session: AgentSessionToolsHost): ToolInfo[] {
 	}));
 }
 
-export function sessionGetToolDefinition(session: AgentSessionToolsHost, name: string): ToolDefinition | undefined {
-	return session._toolDefinitions.get(name)?.definition;
+export function sessionGetToolDefinition(
+	access: SessionToolsAccess,
+	name: string,
+): ToolDefinition | undefined {
+	return access._toolDefinitions.get(name)?.definition;
 }
 
 /**
@@ -56,29 +74,27 @@ export function sessionGetToolDefinition(session: AgentSessionToolsHost, name: s
  * Also rebuilds the system prompt to reflect the new tool set.
  * Changes take effect on the next agent turn.
  */
-export function sessionSetActiveToolsByName(session: AgentSessionToolsHost, toolNames: string[]): void {
-	const previous = sessionGetActiveToolNames(session);
-	session_setActiveTools(session, toolNames);
-	// A loadout that deactivates a tool replaces the restored one, whose pending tools are dropped.
-	// One that only adds tools, like activating tool_search, keeps them.
-	const active = new Set(sessionGetActiveToolNames(session));
-	if (previous.some((name) => !active.has(name))) session._pendingToolNames.clear();
+export function sessionSetActiveToolsByName(access: SessionToolsAccess, toolNames: string[]): void {
+	const previous = sessionGetActiveToolNames(access.agent);
+	session_setActiveTools(access, toolNames);
+	const active = new Set(sessionGetActiveToolNames(access.agent));
+	if (previous.some((name) => !active.has(name))) access._pendingToolNames.clear();
 }
 
-export function session_setActiveTools(session: AgentSessionToolsHost, toolNames: string[]): void {
-	const tools = session_applyToolLoadout(session, toolNames);
-	for (const tool of tools) session._pendingToolNames.delete(tool.name);
-	session._rebuildSystemPrompt(tools.map((tool) => tool.name));
+export function session_setActiveTools(access: SessionToolsAccess, toolNames: string[]): void {
+	const tools = session_applyToolLoadout(access, toolNames);
+	for (const tool of tools) access._pendingToolNames.delete(tool.name);
+	access._rebuildSystemPrompt(tools.map((tool) => tool.name));
 }
 
 /**
  * Whether `--tools` and `--exclude-tools` keep the tool registered. MCP tools stay registered
  * unless the allowlist filters them (see `_allowlistFiltersMcp`).
  */
-export function session_isAllowedTool(session: AgentSessionToolsHost, name: string): boolean {
-	if (session._excludedTools?.(name)) return false;
-	if (!session._allowedTools || session._allowedTools(name)) return true;
-	return !session._allowlistFiltersMcp && isMcpToolName(name);
+export function session_isAllowedTool(access: SessionToolsAccess, name: string): boolean {
+	if (access._excludedTools?.(name)) return false;
+	if (!access._allowedTools || access._allowedTools(name)) return true;
+	return !access._allowlistFiltersMcp && isMcpToolName(name);
 }
 
 /**
@@ -87,22 +103,25 @@ export function session_isAllowedTool(session: AgentSessionToolsHost, name: stri
  * tool_search can load them (non-`direct` exposure and tool_search registered). This also applies
  * to tools restored from the transcript or set by extensions.
  */
-export function session_isActivatable(session: AgentSessionToolsHost, name: string): boolean {
-	if (!session._allowedTools || session._allowedTools(name) || !isMcpToolName(name)) return true;
-	return session_getToolExposure(session, name) !== "direct" && session._toolRegistry.has("tool_search");
+export function session_isActivatable(access: SessionToolsAccess, name: string): boolean {
+	if (!access._allowedTools || access._allowedTools(name) || !isMcpToolName(name)) return true;
+	return session_getToolExposure(access, name) !== "direct" && access._toolRegistry.has("tool_search");
 }
 
-export function session_getToolExposure(session: AgentSessionToolsHost, name: string): ToolExposure {
-	return session._toolDefinitions.get(name)?.definition.exposure ?? "direct";
+export function session_getToolExposure(access: SessionToolsAccess, name: string): ToolExposure {
+	return access._toolDefinitions.get(name)?.definition.exposure ?? "direct";
 }
 
 /**
  * Tools callable through `ctx.executeTool()`: the active `direct` tools and every registered
  * `codemode` or `deferred` tool.
  */
-export function session_getCallableTools(session: AgentSessionToolsHost, active: ReadonlySet<string> = new Set(sessionGetActiveToolNames(session))): AgentTool[] {
-	return [...session._toolRegistry.values()].filter((tool) => {
-		const exposure = session_getToolExposure(session, tool.name);
+export function session_getCallableTools(
+	access: SessionToolsAccess,
+	active: ReadonlySet<string> = new Set(sessionGetActiveToolNames(access.agent)),
+): AgentTool[] {
+	return [...access._toolRegistry.values()].filter((tool) => {
+		const exposure = session_getToolExposure(access, tool.name);
 		return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name));
 	});
 }
@@ -113,13 +132,15 @@ export function session_getCallableTools(session: AgentSessionToolsHost, active:
  * `prepareLoadout` hook can change the declared descriptions and hide declarations from
  * requests (see {@link _installHiddenDeclarationsProjection}).
  */
-export function session_applyToolLoadout(session: AgentSessionToolsHost, toolNames: string[]): AgentTool[] {
+export function session_applyToolLoadout(access: SessionToolsAccess, toolNames: string[]): AgentTool[] {
 	const tools = [...new Set(toolNames)].flatMap((name) => {
-		const tool = session._toolRegistry.get(name);
-		return tool && session_getToolExposure(session, name) !== "hidden" && session_isActivatable(session, name) ? [tool] : [];
+		const tool = access._toolRegistry.get(name);
+		return tool && session_getToolExposure(access, name) !== "hidden" && session_isActivatable(access, name)
+			? [tool]
+			: [];
 	});
 	const hooks = tools.flatMap((tool) => {
-		const entry = session._toolDefinitions.get(tool.name);
+		const entry = access._toolDefinitions.get(tool.name);
 		return entry?.definition.prepareLoadout ? [entry] : [];
 	});
 	const hidden = new Set<string>();
@@ -127,11 +148,11 @@ export function session_applyToolLoadout(session: AgentSessionToolsHost, toolNam
 	if (hooks.length > 0) {
 		const loadout: ToolLoadout = {
 			declared: tools,
-			callable: session_getCallableTools(session, new Set(tools.map((tool) => tool.name))),
-			registered: [...session._toolRegistry.values()],
-			getExposure: (name) => session_getToolExposure(session, name),
-			getNamespace: (name) => session._toolDefinitions.get(name)?.definition.namespace,
-			getPromptGuidelines: (name) => session._toolPromptGuidelines.get(name) ?? [],
+			callable: session_getCallableTools(access, new Set(tools.map((tool) => tool.name))),
+			registered: [...access._toolRegistry.values()],
+			getExposure: (name) => session_getToolExposure(access, name),
+			getNamespace: (name) => access._toolDefinitions.get(name)?.definition.namespace,
+			getPromptGuidelines: (name) => access._toolPromptGuidelines.get(name) ?? [],
 		};
 		const descriptions = new Map<string, string>();
 		for (const { definition, sourceInfo } of hooks) {
@@ -142,7 +163,7 @@ export function session_applyToolLoadout(session: AgentSessionToolsHost, toolNam
 				}
 				for (const name of changes?.hiddenDeclarations ?? []) hidden.add(name);
 			} catch (error) {
-				session._extensionRunner.emitError({
+				access._extensionRunner.emitError({
 					extensionPath: sourceInfo.path,
 					event: "prepare_loadout",
 					error: error instanceof Error ? error.message : String(error),
@@ -155,12 +176,12 @@ export function session_applyToolLoadout(session: AgentSessionToolsHost, toolNam
 			return description === undefined ? tool : { ...tool, description };
 		});
 	}
-	session._hiddenDeclarations = hidden;
-	session.agent.state.tools = declared;
+	access._setHiddenDeclarations(hidden);
+	access.agent.state.tools = declared;
 	return declared;
 }
 
-export function session_normalizePromptSnippet(session: AgentSessionToolsHost, text: string | undefined): string | undefined {
+export function session_normalizePromptSnippet(_access: SessionToolsAccess, text: string | undefined): string | undefined {
 	if (!text) return undefined;
 	const oneLine = text
 		.replace(/[\r\n]+/g, " ")
@@ -169,7 +190,7 @@ export function session_normalizePromptSnippet(session: AgentSessionToolsHost, t
 	return oneLine.length > 0 ? oneLine : undefined;
 }
 
-export function session_normalizePromptGuidelines(session: AgentSessionToolsHost, guidelines: string[] | undefined): string[] {
+export function session_normalizePromptGuidelines(_access: SessionToolsAccess, guidelines: string[] | undefined): string[] {
 	if (!guidelines || guidelines.length === 0) {
 		return [];
 	}
@@ -184,26 +205,27 @@ export function session_normalizePromptGuidelines(session: AgentSessionToolsHost
 	return Array.from(unique);
 }
 
-export function session_refreshToolRegistry(session: AgentSessionToolsHost, options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
-	// Tools that were already activated on registration. A tool whose exposure changes to
-	// `direct` or `model-only` (for example from `hidden`) is activated like a new tool.
+export function session_refreshToolRegistry(
+	access: SessionToolsAccess,
+	options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean },
+): void {
 	const previousActivatedOnRegistration = new Set(
-		[...session._toolRegistry.keys()].filter((name) => session_isActivatedOnRegistration(session, name)),
+		[...access._toolRegistry.keys()].filter((name) => session_isActivatedOnRegistration(access, name)),
 	);
-	const previousActiveToolNames = sessionGetActiveToolNames(session);
-	const allowedTools = session._allowedTools;
+	const previousActiveToolNames = sessionGetActiveToolNames(access.agent);
+	const allowedTools = access._allowedTools;
 
-	const registeredTools = session._extensionRunner.getAllRegisteredTools();
+	const registeredTools = access._extensionRunner.getAllRegisteredTools();
 	const allCustomTools = [
 		...registeredTools,
-		...session._customTools.map((definition: any) => ({
+		...access._customTools.map((definition: any) => ({
 			definition,
 			sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
 		})),
-	].filter((tool) => session_isAllowedTool(session, tool.definition.name));
+	].filter((tool) => session_isAllowedTool(access, tool.definition.name));
 	const definitionRegistry = new Map<string, ToolDefinitionEntry>(
-		Array.from(session._baseToolDefinitions.entries() as Iterable<[any, any]>)
-			.filter(([name]) => session_isAllowedTool(session, name))
+		Array.from(access._baseToolDefinitions.entries() as Iterable<[any, any]>)
+			.filter(([name]) => session_isAllowedTool(access, name))
 			.map(([name, definition]) => [
 				name,
 				{
@@ -218,27 +240,29 @@ export function session_refreshToolRegistry(session: AgentSessionToolsHost, opti
 			sourceInfo: tool.sourceInfo,
 		});
 	}
-	session._toolDefinitions = definitionRegistry;
-	session._toolPromptSnippets = new Map(
-		Array.from(definitionRegistry.values()).map(({ definition }) => {
-				const snippet = session_normalizePromptSnippet(session, definition.promptSnippet);
+	access._toolDefinitions = definitionRegistry;
+	access._toolPromptSnippets = new Map(
+		Array.from(definitionRegistry.values())
+			.map(({ definition }) => {
+				const snippet = session_normalizePromptSnippet(access, definition.promptSnippet);
 				return snippet ? ([definition.name, snippet] as const) : undefined;
 			})
 			.filter((entry): entry is readonly [string, string] => entry !== undefined),
 	);
-	session._toolPromptGuidelines = new Map(
-		Array.from(definitionRegistry.values()).map(({ definition }) => {
-				const guidelines = session_normalizePromptGuidelines(session, definition.promptGuidelines);
+	access._toolPromptGuidelines = new Map(
+		Array.from(definitionRegistry.values())
+			.map(({ definition }) => {
+				const guidelines = session_normalizePromptGuidelines(access, definition.promptGuidelines);
 				return guidelines.length > 0 ? ([definition.name, guidelines] as const) : undefined;
 			})
 			.filter((entry): entry is readonly [string, string[]] => entry !== undefined),
 	);
-	const runner = session._extensionRunner;
+	const runner = access._extensionRunner;
 	const wrappedExtensionTools = wrapRegisteredTools(allCustomTools, runner);
 	const wrappedBuiltInTools = wrapRegisteredTools(
-		Array.from(session._baseToolDefinitions.values() as unknown as any[])
-				.filter((definition: any) => session_isAllowedTool(session, definition.name))
-				.map((definition: any) => ({
+		Array.from(access._baseToolDefinitions.values() as unknown as any[])
+			.filter((definition: any) => session_isAllowedTool(access, definition.name))
+			.map((definition: any) => ({
 				definition,
 				sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${definition.name}`, {
 					source: "builtin",
@@ -251,42 +275,39 @@ export function session_refreshToolRegistry(session: AgentSessionToolsHost, opti
 	for (const tool of wrappedExtensionTools as AgentTool[]) {
 		toolRegistry.set(tool.name, tool);
 	}
-	session._toolRegistry = toolRegistry;
+	access._toolRegistry = toolRegistry;
 
 	const nextActiveToolNames = (
 		options?.activeToolNames ? [...options.activeToolNames] : [...previousActiveToolNames]
-	).filter((name) => session_isAllowedTool(session, name));
+	).filter((name) => session_isAllowedTool(access, name));
 
 	if (allowedTools) {
-		for (const toolName of session._toolRegistry.keys()) {
-			// Naming or matching a tool activates it even when it is not active by default. MCP tools
-			// kept registered without being named stay inactive.
-			if (allowedTools(toolName) && session_isDeclarable(session, toolName)) {
+		for (const toolName of access._toolRegistry.keys()) {
+			if (allowedTools(toolName) && session_isDeclarable(access, toolName)) {
 				nextActiveToolNames.push(toolName);
 			}
 		}
 	} else if (options?.includeAllExtensionTools) {
 		for (const tool of wrappedExtensionTools) {
-			if (session_isActivatedOnRegistration(session, tool.name)) nextActiveToolNames.push(tool.name);
+			if (session_isActivatedOnRegistration(access, tool.name)) nextActiveToolNames.push(tool.name);
 		}
 	} else if (!options?.activeToolNames) {
-		for (const toolName of session._toolRegistry.keys()) {
-			if (!previousActivatedOnRegistration.has(toolName) && session_isActivatedOnRegistration(session, toolName)) {
+		for (const toolName of access._toolRegistry.keys()) {
+			if (!previousActivatedOnRegistration.has(toolName) && session_isActivatedOnRegistration(access, toolName)) {
 				nextActiveToolNames.push(toolName);
 			}
 		}
 	}
-	// Pending tools that are registered now become active.
-	nextActiveToolNames.push(...session._pendingToolNames);
+	nextActiveToolNames.push(...access._pendingToolNames);
 
-	session_setActiveTools(session, [...new Set(nextActiveToolNames)]);
+	session_setActiveTools(access, [...new Set(nextActiveToolNames)]);
 }
 
-export function session_isDeclarable(session: AgentSessionToolsHost, name: string): boolean {
-	const exposure = session_getToolExposure(session, name);
+export function session_isDeclarable(access: SessionToolsAccess, name: string): boolean {
+	const exposure = session_getToolExposure(access, name);
 	return exposure === "direct" || exposure === "model-only";
 }
 
-export function session_isActivatedOnRegistration(session: AgentSessionToolsHost, name: string): boolean {
-	return session_isDeclarable(session, name) && session._toolDefinitions.get(name)?.definition.defaultActive !== false;
+export function session_isActivatedOnRegistration(access: SessionToolsAccess, name: string): boolean {
+	return session_isDeclarable(access, name) && access._toolDefinitions.get(name)?.definition.defaultActive !== false;
 }

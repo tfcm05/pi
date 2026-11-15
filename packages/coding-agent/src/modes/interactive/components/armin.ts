@@ -3,7 +3,7 @@
  */
 
 import { type Component, markComponentDirty, type TUI } from "pi-tui";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 
 // XBM image: 31x36 pixels, LSB first, 1=background, 0=foreground
 export const ARMIN_WIDTH = 31;

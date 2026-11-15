@@ -11,10 +11,10 @@ import {
 } from "../../../tools/truncate.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { DeferredDisplay } from "../streaming-content-coalesce.ts";
-import { theme } from "../theme/theme.ts";
+import { theme } from "../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyHint, keyText } from "./keybinding-hints.ts";
-import { truncateToVisualLines } from "./visual-truncate.ts";
+import { keyHint, keyText } from "../../../ui-kit/keybinding-hints.ts";
+import { truncateToVisualLines } from "../../../ui-kit/visual-truncate.ts";
 
 // Preview line limit when not expanded (matches tool execution behavior)
 const PREVIEW_LINES = 20;
