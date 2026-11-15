@@ -17,10 +17,8 @@ import type {
 	TreePreparation,
 } from "../../core/extensions/index.ts";
 import { exportSessionToJsonl } from "../../persistence/session-export.ts";
-import {
-	type BranchSummaryEntry,
-	getLatestCompactionEntry,
-} from "../../persistence/session-manager.ts";
+import type { BranchSummaryEntry } from "../../shared/schema/session-entry.ts";
+import { getLatestCompactionEntry } from "../../persistence/session-projection.ts";
 import { addUsageToTotals, createUsageTotals } from "../usage-totals.ts";
 /** Host is the single AgentSession; typed loose so helpers can call private fields. */
 type AgentSessionInspectHost = any;

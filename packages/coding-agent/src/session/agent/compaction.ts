@@ -31,11 +31,8 @@ import type { SessionManager } from "../../persistence/session-manager.ts";
 import type { SettingsManager } from "../../settings/settings-manager.ts";
 import type { AgentSessionEvent } from "./types.ts";
 import type { AgentSessionRecoveryState, AgentSessionRunState } from "./state.ts";
-import {
-	type CompactionEntry,
-	type ContextEditEntry,
-	getLatestCompactionEntry,
-} from "../../persistence/session-manager.ts";
+import type { CompactionEntry, ContextEditEntry } from "../../shared/schema/session-entry.ts";
+import { getLatestCompactionEntry } from "../../persistence/session-projection.ts";
 import { estimateMessagesTokens } from "./types.ts";
 import { sessionTurnGovernor, type PostTurnCompactVerdict } from "./turn-governor.ts";
 
@@ -86,8 +83,8 @@ export async function sessionCompact(access: SessionCompactionAccess, customInst
 		// Manual compaction needs no model: the brief is compiled, not generated.
 		const settings = access.settingsManager.getCompactionSettings();
 		const pathEntries = access.sessionManager.getBranch();
-
-		const preparation = prepareCompaction(pathEntries, settings);
+		// Current leaf path, tree unchanged since the read: reuse the memoized projection.
+		const preparation = prepareCompaction(pathEntries, settings, access.sessionManager.buildSessionProjection());
 		if (!preparation) {
 			// Check why we can't compact
 			const lastEntry = pathEntries[pathEntries.length - 1];
@@ -398,7 +395,8 @@ export async function session_runAutoCompaction(access: SessionCompactionAccess,
 		}
 
 		const pathEntries = access.sessionManager.getBranch();
-		const preparation = prepareCompaction(pathEntries, settings);
+		// Current leaf path, tree unchanged since the read: reuse the memoized projection.
+		const preparation = prepareCompaction(pathEntries, settings, access.sessionManager.buildSessionProjection());
 		if (!preparation) {
 			return false;
 		}

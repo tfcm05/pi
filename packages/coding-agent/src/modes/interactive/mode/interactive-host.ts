@@ -11,12 +11,12 @@
  */
 
 import type { AutocompleteProviderFactory, EditorFactory, ExtensionRunner, MarkdownTransformer, WorkingIndicatorOptions } from "../../../core/extensions/index.ts";
-import type { SessionEntry, SessionManager } from "../../../persistence/session-manager.ts";
 import type { ResourceDiagnostic } from "../../../resources/resource-loader.ts";
 import type { AgentSession } from "../../../session/agent/agent-session.ts";
 import type { AgentSessionRuntime } from "../../../session/agent/runtime.ts";
 import type { KeybindingsManager } from "../../../settings/keybindings.ts";
 import type { FullscreenExitOutput, SettingsManager, TuiMode } from "../../../settings/settings-manager.ts";
+import type { SessionEntry } from "../../../shared/schema/session-entry.ts";
 import type { FooterDataProvider } from "../../../shared/view/footer-data-provider.ts";
 import type { SourceInfo } from "../../../shared/view/source-info.ts";
 import type { FooterComponent } from "../components/chrome/footer.ts";
@@ -34,6 +34,7 @@ import type { ActiveEditor, CompactionQueuedMessage, EditorSlotDialog, Interacti
 import type { AssistantMessage } from "pi-ai";
 import type * as TuiLayouts from "pi-tui";
 import type { AutocompleteProvider, Component, Container, MarkdownTheme, Spacer, TUI, TuiAltScreen, TuiMainScreen, TuiMainScreenRenderState } from "pi-tui";
+import type { SessionManager } from "../../../persistence/session-manager.ts";
 import type { Agent } from "pi-agent-core";
 
 export interface InteractiveHost {

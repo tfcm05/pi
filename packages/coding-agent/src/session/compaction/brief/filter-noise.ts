@@ -32,7 +32,13 @@ export const filterNoise = (blocks: NormalizedBlock[]): NormalizedBlock[] => {
       if (isNoiseUserBlock(b.text)) continue;
       const cleaned = cleanUserText(b.text);
       if (!cleaned) continue;
-      out.push({ kind: "user", text: cleaned, ...(b.injected ? { injected: true } : {}) });
+      // Keep sourceIndex so a cleaned user line can still print (#N).
+      out.push({
+        kind: "user",
+        text: cleaned,
+        ...(b.sourceIndex != null ? { sourceIndex: b.sourceIndex } : {}),
+        ...(b.injected ? { injected: true } : {}),
+      });
       continue;
     }
     out.push(b);

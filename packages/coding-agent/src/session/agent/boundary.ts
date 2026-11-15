@@ -9,7 +9,8 @@ import type { AssistantMessage, ToolResultMessage } from "pi-ai";
 import type { BoundaryContextPreview, ExtensionRunner, SessionBoundaryDraft } from "../../core/extensions/index.ts";
 import { estimateProjectedContextTokens } from "../compaction/index.ts";
 import { convertToLlm } from "../../shared/schema/messages.ts";
-import { type SessionEntry, SessionManager } from "../../persistence/session-manager.ts";
+import { SessionManager } from "../../persistence/session-manager.ts";
+import type { SessionEntry } from "../../shared/schema/session-entry.ts";
 import type { AgentSessionEvent } from "./types.ts";
 import type { AgentSessionQueueState, AgentSessionRunState } from "./state.ts";
 

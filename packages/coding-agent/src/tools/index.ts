@@ -1,4 +1,11 @@
-/** Tools — single createCodingTools stack. */
+/**
+ * Built-in file and shell tools.
+ *
+ * The host session constructs ToolDefinitions (`createAllToolDefinitions`, plus
+ * session-scoped recall) and wraps them to AgentTool only when handing them to
+ * pi-agent-core. `createCodingTools` is the frozen four-tool AgentTool wrapper
+ * and is not the host default set.
+ */
 export {
 	type BashOperations,
 	type BashSpawnContext,
@@ -71,13 +78,14 @@ export {
 
 import type { AgentTool } from "pi-agent-core";
 import type { ToolDefinition } from "./tool-protocol.ts";
-import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash/bash.ts";
-import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./files/edit.ts";
-import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./files/find.ts";
-import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./files/grep.ts";
-import { createLsTool, createLsToolDefinition, type LsToolOptions } from "./files/ls.ts";
-import { createReadTool, createReadToolDefinition, type ReadToolOptions } from "./files/read.ts";
-import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } from "./files/write.ts";
+import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+import { type BashToolOptions, createBashToolDefinition } from "./bash/bash.ts";
+import { createEditToolDefinition, type EditToolOptions } from "./files/edit.ts";
+import { createFindToolDefinition, type FindToolOptions } from "./files/find.ts";
+import { createGrepToolDefinition, type GrepToolOptions } from "./files/grep.ts";
+import { createLsToolDefinition, type LsToolOptions } from "./files/ls.ts";
+import { createReadToolDefinition, type ReadToolOptions } from "./files/read.ts";
+import { createWriteToolDefinition, type WriteToolOptions } from "./files/write.ts";
 
 export type Tool = AgentTool<any>;
 export type ToolDef = ToolDefinition<any, any>;
@@ -127,21 +135,22 @@ export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): R
 	};
 }
 
+/** Frozen export: read/bash/edit/write as AgentTools. Not the host default set. */
 export function createCodingTools(cwd: string, options?: ToolsOptions): Tool[] {
 	return [
-		createReadTool(cwd, options?.read),
-		createBashTool(cwd, options?.bash),
-		createEditTool(cwd, options?.edit),
-		createWriteTool(cwd, options?.write),
+		wrapToolDefinition(createReadToolDefinition(cwd, options?.read)),
+		wrapToolDefinition(createBashToolDefinition(cwd, options?.bash)),
+		wrapToolDefinition(createEditToolDefinition(cwd, options?.edit)),
+		wrapToolDefinition(createWriteToolDefinition(cwd, options?.write)),
 	];
 }
 
 export function createReadOnlyTools(cwd: string, options?: ToolsOptions): Tool[] {
 	return [
-		createReadTool(cwd, options?.read),
-		createGrepTool(cwd, options?.grep),
-		createFindTool(cwd, options?.find),
-		createLsTool(cwd, options?.ls),
+		wrapToolDefinition(createReadToolDefinition(cwd, options?.read)),
+		wrapToolDefinition(createGrepToolDefinition(cwd, options?.grep)),
+		wrapToolDefinition(createFindToolDefinition(cwd, options?.find)),
+		wrapToolDefinition(createLsToolDefinition(cwd, options?.ls)),
 	];
 }
 

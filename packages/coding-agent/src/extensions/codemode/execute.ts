@@ -26,7 +26,7 @@ import {
 } from "pi-codemode";
 import { getCodemodeWorkerSpecifier, getQuickJSWasmPath } from "../../utils/storage/config.ts";
 import type { ExtensionToolContext, ToolNamespace } from "../../core/extensions/contract/types.ts";
-import type { SessionEntry } from "../../persistence/session-manager.ts";
+import type { SessionEntry } from "../../shared/schema/session-entry.ts";
 import { formatSize, sliceHead, sliceTail } from "../../tools/truncate.ts";
 import { combineUsage } from "../../session/usage-totals.ts";
 import { writeOutputFile } from "../../utils/storage/output-files.ts";

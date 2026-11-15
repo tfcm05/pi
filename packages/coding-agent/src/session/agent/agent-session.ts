@@ -35,7 +35,6 @@ import {
 	getCurrentTools,
 	getSupportedThinkingLevels,
 	isContextOverflow,
-	isRecoverableLength,
 	isRetryableAssistantError,
 	modelsAreEqual,
 	retryDelayMs,
@@ -51,7 +50,7 @@ import {
 	type Usage,
 	type UserMessage,
 } from "pi-ai";
-import { resetApiProviders, streamSimple } from "pi-ai/compat";
+import { resetApiProviders } from "pi-ai/compat";
 import { sleep } from "pi-ai/utils/http/sleep";
 import { normalizeToolResultImages } from "../../utils/image/image-process.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "../../models/auth/auth-guidance.ts";
@@ -59,16 +58,7 @@ import { type BashResult, executeBashWithOperations } from "../../tools/bash/bas
 import type { CacheWarmer, CacheWarmingStatus } from "../../models/observability/cache-warmer.ts";
 import {
 	type CompactionResult,
-	calculateContextTokens,
-	collectEntriesForBranchSummary,
-	compact,
-	estimateContextTokens,
-	estimateTokens,
-	generateBranchSummary,
-	prepareCompaction,
-	shouldCompact,
 	exceedsCompactionThreshold,
-	pickCompactionFields,
 } from "../compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../shared/settings/defaults.ts";
 import {
@@ -111,15 +101,14 @@ import { NestedToolCallRunner } from "../nested-tool-calls.ts";
 import type { PromptTemplate } from "../../resources/prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "../../resources/resource-loader.ts";
 import { exportSessionToJsonl } from "../../persistence/session-export.ts";
-import {
-	type BranchSummaryEntry,
-	type CompactionEntry,
-	type ContextEditEntry,
-	getLatestCompactionEntry,
-	type SessionEntry,
-	SessionManager,
-	type SessionProjection,
-} from "../../persistence/session-manager.ts";
+import { SessionManager } from "../../persistence/session-manager.ts";
+import type {
+	BranchSummaryEntry,
+	CompactionEntry,
+	ContextEditEntry,
+	SessionEntry,
+} from "../../shared/schema/session-entry.ts";
+import { getLatestCompactionEntry, type SessionProjection } from "../../persistence/session-projection.ts";
 import {
 	applyToolModifiers,
 	type CacheWarmingMode,
@@ -2166,7 +2155,7 @@ export class AgentSession {
 	}
 
 	// =========================================================================
-	// Compaction (impl in agent-session-compaction.ts)
+	// Compaction (impl in compaction.ts)
 	// =========================================================================
 
 	async compact(customInstructions?: string): Promise<CompactionResult> {
@@ -2264,6 +2253,8 @@ export class AgentSession {
 				"recall",
 				createRecallToolDefinition({
 					getEntries: () => this.sessionManager.getEntries(),
+					hydrateEntry: (id) => this.sessionManager.getEntry(id),
+					hydrateAll: () => this.sessionManager.hydrateAll("recall"),
 					getCwd: () => this.sessionManager.getCwd(),
 					getLineageIds: () => this.sessionManager.getBranch().map((entry) => entry.id),
 					getCurrentTurnIndices: () => currentTurnPositions(this.sessionManager),

@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { resolvePath } from "../utils/storage/paths.ts";
-import { CURRENT_SESSION_VERSION, type SessionHeader, type SessionManager } from "./session-manager.ts";
+import type { SessionManager } from "./session-manager.ts";
+import type { SessionHeader } from "../shared/schema/session-entry.ts";
+import { CURRENT_SESSION_VERSION } from "./session-projection.ts";
 
 type TrailingEntries = (parentId: string | null, timestamp: string) => readonly object[];
 

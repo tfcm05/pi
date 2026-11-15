@@ -4,7 +4,7 @@
 
 import { setKeybindings } from "pi-tui";
 import { KeybindingsManager } from "../../settings/keybindings.ts";
-import type { SessionInfo, SessionListProgress } from "../../persistence/session-manager.ts";
+import type { SessionInfo, SessionListProgress } from "../../persistence/session-discovery.ts";
 import type { SettingsManager } from "../../settings/settings-manager.ts";
 import { SessionSelectorComponent } from "../../modes/interactive/components/selectors/session-selector.ts";
 import { createStartupTui, startStartupTui } from "../startup-ui.ts";

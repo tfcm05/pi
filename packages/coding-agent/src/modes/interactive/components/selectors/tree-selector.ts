@@ -15,7 +15,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "pi-tui";
-import type { SessionTreeNode } from "../../../../persistence/session-manager.ts";
+import type { SessionTreeNode } from "../../../../persistence/session-projection.ts";
 import { formatReadLineRange } from "../../../../tools/renderers/render-utils.ts";
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";

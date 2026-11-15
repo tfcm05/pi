@@ -1,5 +1,5 @@
 import { fuzzyMatch } from "pi-tui";
-import type { SessionInfo } from "../../../../persistence/session-manager.ts";
+import type { SessionInfo } from "../../../../persistence/session-discovery.ts";
 
 export type SortMode = "threaded" | "recent" | "relevance";
 

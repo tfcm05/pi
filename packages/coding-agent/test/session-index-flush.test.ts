@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { UserMessage } from "pi-ai";
-import { SessionManager, sessionIndexPath } from "../src/persistence/session-manager.ts";
+import { SessionManager } from "../src/persistence/session-manager.ts";
+import { sessionIndexPath } from "../src/persistence/session-store.ts";
 
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 1 };

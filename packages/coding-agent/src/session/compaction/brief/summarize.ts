@@ -310,7 +310,10 @@ const compileWithBriefBlocks = (input: CompileInput, options: CompileWithBriefBl
   const fresh = formatSummary(data, { capBriefTranscript: options.capFreshBrief ?? true, maxLines });
   const merged = prev ? mergePrevious(prev, fresh, { preserveFreshBrief: options.preserveFreshBriefOnMerge, maxLines }) : fresh;
   if (!merged) return "";
-  return capBrief(wrapLongLines(merged + SEPARATOR + RECALL_NOTE), maxLines);
+  // Cap only the transcript. Headers and the closing recall note stay intact.
+  const { head, brief } = splitSummary(merged);
+  const cappedBrief = capBrief(brief, maxLines);
+  return wrapLongLines([head, cappedBrief, RECALL_NOTE].filter(Boolean).join(SEPARATOR));
 };
 
 export const compile = (input: CompileInput): string =>

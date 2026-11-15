@@ -15,7 +15,8 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "../../shared/schema/messages.ts";
-import type { ReadonlySessionManager, SessionEntry } from "../../persistence/session-manager.ts";
+import type { ReadonlySessionManager } from "../../persistence/session-manager.ts";
+import type { SessionEntry } from "../../shared/schema/session-entry.ts";
 import { toBriefInput } from "./brief/adapter.ts";
 import { compileRanked } from "./brief/summarize.ts";
 import { type FileOperations, createFileOps, extractFileOpsFromMessage } from "./utils.ts";

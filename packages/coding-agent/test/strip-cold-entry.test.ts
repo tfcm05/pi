@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { stripColdEntry } from "../src/persistence/session-manager.ts";
+import { stripColdEntry } from "../src/persistence/session-projection.ts";
 import type { SessionEntry, SessionMessageEntry } from "../src/shared/schema/session-entry.ts";
 
 const messageEntry = (message: Record<string, unknown>): SessionEntry =>

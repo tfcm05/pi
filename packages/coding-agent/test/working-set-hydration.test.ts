@@ -7,13 +7,14 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { SessionManager } from "../src/persistence/session-manager.ts";
+import { createRecallToolDefinition } from "../src/tools/recall.ts";
+import { buildContextEntries } from "../src/persistence/session-context-entries.ts";
 import {
-	SessionManager,
-	buildContextEntries,
 	loadEntriesFromFile,
 	loadWorkingSetFromFile,
 	sessionIndexPath,
-} from "../src/persistence/session-manager.ts";
+} from "../src/persistence/session-store.ts";
 import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
@@ -182,4 +183,40 @@ test("an in-bounds wrong offset still recovers the real body", () => {
 			assert.ok(hasContent(entry), `${id}: shifted offset must be repaired, not emptied`);
 		}
 	});
+});
+
+const recallText = (result: { content: Array<{ type: string; text?: string }> }): string => {
+	const block = result.content[0];
+	assert.equal(block?.type, "text");
+	assert.equal(typeof block.text, "string");
+	return block.text ?? "";
+};
+
+test("recall hydrates a released cold stub before search or expand", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-working-set-"));
+	try {
+		const fixture = buildFixture(dir);
+		const sm = SessionManager.open(fixture, dir);
+		assert.ok(sm.getColdEntryIds().size > 0);
+		const stub = sm.getEntries()[0];
+		assert.ok(stub && !hasContent(stub), "the first pre-compaction entry starts as a cold stub");
+
+		const tool = createRecallToolDefinition({
+			getEntries: () => sm.getEntries(),
+			hydrateEntry: (id) => sm.getEntry(id),
+			hydrateAll: () => sm.hydrateAll("recall"),
+			getCwd: () => dir,
+		});
+
+		const expanded = recallText(await tool.execute("expand-cold", { expand: [0] }, undefined, undefined, { cwd: dir }));
+		assert.match(expanded, /^#0 \[user\] /, expanded);
+		assert.match(expanded, /pre-user-0 /, expanded);
+		assert.ok(hasContent(sm.getEntries()[0]), "expand hydrates the requested entry");
+		assert.ok(sm.getColdEntryIds().size > 0, "expand does not hydrate the whole cold set");
+
+		const searched = recallText(await tool.execute("search-cold", { query: "pre-user-5" }, undefined, undefined, { cwd: dir }));
+		assert.match(searched, /pre-user-5 /, searched);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

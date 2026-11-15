@@ -7,7 +7,7 @@
  * loading anything again.
  */
 
-import type { SessionEntry } from "../persistence/session-manager.ts";
+import type { SessionEntry } from "../shared/schema/session-entry.ts";
 import { entryBody, type RecallCorpus } from "./recall-entries.ts";
 import { formatEntry, formatHits, formatTouched, TOUCHED_PAGE_SIZE } from "./recall-format.ts";
 import { expandEntryFile } from "./recall-drill.ts";

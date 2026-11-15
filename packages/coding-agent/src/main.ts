@@ -56,7 +56,8 @@ import {
 	MissingSessionCwdError,
 	type SessionCwdIssue,
 } from "./persistence/session-cwd.ts";
-import { assertValidSessionId, SessionManager } from "./persistence/session-manager.ts";
+import { SessionManager } from "./persistence/session-manager.ts";
+import { assertValidSessionId } from "./persistence/session-projection.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./settings/settings-diagnostics.ts";
 import { SettingsManager } from "./settings/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./utils/process/timings.ts";

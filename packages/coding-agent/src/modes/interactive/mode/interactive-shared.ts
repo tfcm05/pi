@@ -6,7 +6,7 @@ import { fuzzyFilter } from "pi-tui";
 import type { AutocompleteItem, Component, EditorComponent, TUI, Terminal } from "pi-tui";
 import { defaultModelPerProvider } from "../../../models/catalog/model-resolver.ts";
 import { SessionManager } from "../../../persistence/session-manager.ts";
-import type { SessionEntry } from "../../../persistence/session-manager.ts";
+import type { SessionEntry } from "../../../shared/schema/session-entry.ts";
 import type { AgentSession } from "../../../session/agent/agent-session.ts";
 import type { TuiMode } from "../../../settings/settings-manager.ts";
 import { theme } from "../../../ui-kit/theme/theme.ts";

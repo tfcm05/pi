@@ -1,8 +1,8 @@
 import { type Static, Type } from "typebox";
-import type { SessionEntry } from "../persistence/session-manager.ts";
+import type { SessionEntry } from "../shared/schema/session-entry.ts";
 import { buildCorpus } from "./recall-entries.ts";
-import { normalizeToolParams, parseToolRequest } from "./recall-request.ts";
-import { runRecall, SEARCH_PAGE_SIZE, type RecallContext, type RecallPagingHints } from "./recall-run.ts";
+import { normalizeToolParams, parseToolRequest, type RecallRequest } from "./recall-request.ts";
+import { RECENT_COUNT, runRecall, SEARCH_PAGE_SIZE, type RecallContext, type RecallPagingHints } from "./recall-run.ts";
 import type { ToolDefinition } from "./tool-protocol.ts";
 
 const recallSchema = Type.Object({
@@ -42,11 +42,89 @@ const recallSchema = Type.Object({
 export interface RecallToolOptions {
 	/** Session entries in file order; a summary's references index into this array. */
 	getEntries: () => readonly SessionEntry[];
+	/** Re-read one cold stub so recall can search or expand its original body. */
+	hydrateEntry?: (id: string) => SessionEntry | undefined;
+	/** Re-read every cold stub in one pass, when a search must scan the whole session. */
+	hydrateAll?: () => void;
 	getCwd: () => string;
 	/** Entry ids on the active path, when the session can tell. */
 	getLineageIds?: () => readonly string[] | undefined;
 	/** Positions of the turn in progress, which the model already has in context. */
 	getCurrentTurnIndices?: () => readonly number[] | undefined;
+}
+
+const idAt = (entries: readonly SessionEntry[], index: number): string | undefined =>
+	index >= 0 && index < entries.length ? entries[index]?.id : undefined;
+
+/** Entry ids whose bodies this request will read. Stubs keep type and role, so the set can be chosen before hydrate. */
+function idsToHydrateForRecall(
+	entries: readonly SessionEntry[],
+	request: RecallRequest,
+	options: RecallToolOptions,
+): string[] {
+	const action = request.action;
+	const scopedIds = (): string[] => {
+		if (request.scope === "lineage") {
+			const lineage = options.getLineageIds?.();
+			if (lineage && lineage.length > 0) return [...lineage];
+		}
+		return entries.map((entry) => entry.id);
+	};
+
+	switch (action.kind) {
+		case "expand": {
+			const ids: string[] = [];
+			for (const index of action.indices) {
+				const id = idAt(entries, index);
+				if (id) ids.push(id);
+				for (let i = index + 1; i < entries.length; i++) {
+					const entry = entries[i];
+					if (entry?.type !== "message" || entry.message.role !== "toolResult") break;
+					ids.push(entry.id);
+				}
+			}
+			return ids;
+		}
+		case "range": {
+			const ids: string[] = [];
+			const start = Math.max(0, action.from);
+			const end = Math.min(entries.length - 1, action.to);
+			for (let i = start; i <= end; i++) {
+				const id = entries[i]?.id;
+				if (id) ids.push(id);
+			}
+			return ids;
+		}
+		case "drill": {
+			const id = idAt(entries, action.target.index);
+			return id ? [id] : [];
+		}
+		case "recent":
+			return scopedIds().slice(-RECENT_COUNT);
+		case "touched":
+			return scopedIds();
+		case "search":
+			return entries.map((entry) => entry.id);
+	}
+}
+
+function hydrateRecallEntries(
+	options: RecallToolOptions,
+	entries: readonly SessionEntry[],
+	request: RecallRequest,
+): void {
+	if (!options.hydrateEntry && !options.hydrateAll) return;
+	const ids = [...new Set(idsToHydrateForRecall(entries, request, options))];
+	if (ids.length === 0) return;
+	if (options.hydrateAll && ids.length >= entries.length) {
+		options.hydrateAll();
+		return;
+	}
+	if (options.hydrateEntry) {
+		for (const id of ids) options.hydrateEntry(id);
+		return;
+	}
+	options.hydrateAll?.();
 }
 
 const HINTS: RecallPagingHints = {
@@ -108,9 +186,10 @@ export function createRecallToolDefinition(options: RecallToolOptions): ToolDefi
 		// Repair argument mistakes before validation, so a recoverable slip never fails the call.
 		prepareArguments: (args: unknown) => normalizeToolParams(args) as Static<typeof recallSchema>,
 		async execute(_toolCallId, params) {
-			const entries = options.getEntries();
 			// prepareArguments may have recorded what it had to remove; the request reads that back.
 			const request = parseToolRequest(params as Parameters<typeof parseToolRequest>[0]);
+			hydrateRecallEntries(options, options.getEntries(), request);
+			const entries = options.getEntries();
 			const text = runRecall(request, contextOf(options, entries), buildCorpus(entries), HINTS);
 			return { content: [{ type: "text", text }], details: undefined };
 		},

@@ -9,7 +9,7 @@
  * lines from there, `#42:path:full` shows everything.
  */
 
-import type { SessionEntry } from "../persistence/session-manager.ts";
+import type { SessionEntry } from "../shared/schema/session-entry.ts";
 import { isContentBearing } from "../shared/text-content.ts";
 import { extractPath } from "../shared/tool-args.ts";
 

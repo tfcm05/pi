@@ -16,7 +16,8 @@ import { findInitialModel } from "../models/catalog/model-resolver.ts";
 import { ModelRuntime } from "../models/routing/model-runtime.ts";
 import type { ResourceLoader } from "../resources/resource-loader.ts";
 import { DefaultResourceLoader } from "../resources/resource-loader.ts";
-import { getDefaultSessionDir, SessionManager } from "../persistence/session-manager.ts";
+import { SessionManager } from "../persistence/session-manager.ts";
+import { getDefaultSessionDir } from "../persistence/session-discovery.ts";
 import {
 	applyToolModifiers,
 	DEFAULT_TOOL_NAMES,

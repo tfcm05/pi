@@ -10,7 +10,8 @@ import type { ImageContent, Model } from "pi-ai";
 import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../session/agent/agent-session.ts";
 import type { BashResult } from "../../tools/bash/bash-executor.ts";
 import type { CompactionResult } from "../../session/compaction/index.ts";
-import type { SessionEntry, SessionTreeNode } from "../../persistence/session-manager.ts";
+import type { SessionEntry } from "../../shared/schema/session-entry.ts";
+import type { SessionTreeNode } from "../../persistence/session-projection.ts";
 import type { SourceInfo } from "../../shared/view/source-info.ts";
 
 // ============================================================================

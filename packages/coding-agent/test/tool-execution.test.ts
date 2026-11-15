@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createAllToolDefinitions } from "../src/tools/index.ts";
+import { createAllToolDefinitions, createCodingTools } from "../src/tools/index.ts";
 import { wrapToolDefinition } from "../src/tools/tool-definition-wrapper.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "pi-tools-test-"));
@@ -72,8 +72,23 @@ test("wrapToolDefinition forwards the declared fields unchanged", () => {
 		assert.equal(wrapped.prepareArguments, definition.prepareArguments);
 		assert.equal(wrapped.constrainedSampling, definition.constrainedSampling);
 		assert.deepEqual(definition.constrainedSampling, { type: "json_schema", strict: "prefer" });
+		assert.equal((wrapped as { promptSnippet?: string }).promptSnippet, definition.promptSnippet);
+		assert.deepEqual((wrapped as { promptGuidelines?: string[] }).promptGuidelines, definition.promptGuidelines);
 	}
 	// Explicit opt-out survives wrapping.
 	assert.equal(wrapToolDefinition({ ...read, constrainedSampling: false }).constrainedSampling, false);
 	assert.equal(grep.constrainedSampling, undefined);
 });
+
+test("createCodingTools bash AgentTool keeps promptSnippet and promptGuidelines", () => {
+	const tools = createCodingTools(process.cwd());
+	assert.deepEqual(tools.map((tool) => tool.name), ["read", "bash", "edit", "write"]);
+	const bash = tools.find((tool) => tool.name === "bash");
+	assert.ok(bash);
+	const definition = createAllToolDefinitions(process.cwd()).bash;
+	assert.equal((bash as { promptSnippet?: string }).promptSnippet, definition.promptSnippet);
+	assert.deepEqual((bash as { promptGuidelines?: string[] }).promptGuidelines, definition.promptGuidelines);
+	assert.ok(definition.promptSnippet);
+	assert.ok(definition.promptGuidelines && definition.promptGuidelines.length > 0);
+});
+

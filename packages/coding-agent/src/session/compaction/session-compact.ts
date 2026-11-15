@@ -4,7 +4,8 @@
  */
 
 import type { Model } from "pi-ai";
-import type { SessionEntry, SessionProjection } from "../../persistence/session-manager.ts";
+import type { SessionEntry } from "../../shared/schema/session-entry.ts";
+import type { SessionProjection } from "../../persistence/session-projection.ts";
 import {
 	type CompactionResult,
 	type ResolvedCompactionSettings,

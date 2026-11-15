@@ -142,7 +142,7 @@ export function createCustomMessage(
  *
  * This is used by:
  * - Agent's transormToLlm option (for prompt calls and queued messages)
- * - Compaction's generateSummary (for summarization)
+ * - Compaction brief compilation (prepareCompaction → compileCompactionSummary)
  * - Custom extensions and tools
  */
 

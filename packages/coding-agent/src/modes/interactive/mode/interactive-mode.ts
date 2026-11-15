@@ -57,7 +57,7 @@ import { type AppKeybinding, KeybindingsManager } from "../../../settings/keybin
 import { DefaultPackageManager } from "../../../packages/package-manager.ts";
 import type { ResourceDiagnostic } from "../../../resources/resource-loader.ts";
 
-import { type SessionEntry } from "../../../persistence/session-manager.ts";
+import type { SessionEntry } from "../../../shared/schema/session-entry.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../../settings/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../../shared/view/slash-commands.ts";
 import type { SourceInfo } from "../../../shared/view/source-info.ts";

@@ -24,9 +24,9 @@ import type {
 	CompactionEntry,
 	ContextEditEntry,
 	CustomEntry,
-	ProjectedSessionEntry,
 	SessionEntry,
-} from "../../../persistence/session-manager.ts";
+} from "../../../shared/schema/session-entry.ts";
+import type { ProjectedSessionEntry } from "../../../persistence/session-projection.ts";
 import type { SourceInfo } from "../../../shared/view/source-info.ts";
 import type { NormalizedBuildSystemPromptOptions } from "../../../resources/system-prompt.ts";
 import type { BashOperations } from "../../../tools/bash/bash.ts";

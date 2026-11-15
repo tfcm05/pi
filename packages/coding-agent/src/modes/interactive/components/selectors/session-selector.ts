@@ -18,7 +18,7 @@ import {
 	visibleWidth,
 } from "pi-tui";
 import { KeybindingsManager } from "../../../../settings/keybindings.ts";
-import type { SessionInfo, SessionListProgress } from "../../../../persistence/session-manager.ts";
+import type { SessionInfo, SessionListProgress } from "../../../../persistence/session-discovery.ts";
 import { canonicalizePath as _canonicalizePath } from "../../../../utils/storage/paths.ts";
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";

@@ -9,12 +9,14 @@ import { test } from "node:test";
 import type { AgentMessage } from "pi-agent-core";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
+	estimateProjectedContextTokens,
 	findCutPoint,
 	findTurnStartIndex,
 	prepareCompaction,
 	shouldCompact,
 } from "../src/session/compaction/compaction.ts";
-import type { SessionEntry } from "../src/persistence/session-manager.ts";
+import { buildSessionProjection } from "../src/persistence/session-projection.ts";
+import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
 import type { ResolvedCompactionSettings } from "../src/shared/schema/compaction-types.ts";
 
 const SETTINGS: ResolvedCompactionSettings = {
@@ -174,4 +176,162 @@ test("cut point: a budget larger than the session leaves nothing to compact", ()
 		skipCustomTypes: [],
 		trackCommands: [],
 	});
+});
+
+function projectPath(entries: SessionEntry[]) {
+	return buildSessionProjection(entries.at(-1)?.id ?? null, new Map(entries.map((entry) => [entry.id, entry])));
+}
+
+test("prepareCompaction: an aligned projection matches a path-only build", () => {
+	const messages: { id: string; message: AgentMessage }[] = [];
+	for (let i = 0; i < 12; i++) {
+		messages.push(user(`u${i}`), assistant(`a${i}`));
+	}
+	const entries = chain(messages);
+	const settings = { ...SETTINGS, keepRecentTokens: 100 };
+	const fromPath = prepareCompaction(entries, settings);
+	const fromProjection = prepareCompaction(entries, settings, projectPath(entries));
+	assert.ok(fromPath);
+	assert.deepEqual(fromProjection, fromPath);
+});
+
+test("prepareCompaction: a stale or missing projection falls back to the path", () => {
+	const messages: { id: string; message: AgentMessage }[] = [];
+	for (let i = 0; i < 12; i++) {
+		messages.push(user(`u${i}`), assistant(`a${i}`));
+	}
+	const entries = chain(messages);
+	const settings = { ...SETTINGS, keepRecentTokens: 100 };
+	const expected = prepareCompaction(entries, settings);
+	assert.ok(expected);
+
+	assert.deepEqual(prepareCompaction(entries, settings, undefined), expected);
+
+	const staleHead = entries.slice(0, 4);
+	const staleProjection = projectPath(staleHead);
+	const fromStale = prepareCompaction(entries, settings, staleProjection);
+	assert.deepEqual(fromStale, expected);
+	const staleResult = prepareCompaction(staleHead, settings);
+	assert.notEqual(staleResult?.firstKeptEntryId, expected.firstKeptEntryId);
+
+	const dirty = projectPath(entries);
+	dirty.messages.push({
+		role: "user",
+		content: [{ type: "text", text: "x".repeat(20_000) }],
+		timestamp: 0,
+	});
+	// Valid assistant usage would hide a dirty trailing message, so drop it.
+	for (const entry of entries) {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			entry.message.usage = {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+			entry.message.stopReason = "error";
+		}
+	}
+	const expectedWithoutUsage = prepareCompaction(entries, settings);
+	assert.ok(expectedWithoutUsage);
+	const fromDirty = prepareCompaction(entries, settings, dirty);
+	assert.deepEqual(fromDirty, expectedWithoutUsage);
+	assert.notEqual(estimateProjectedContextTokens(dirty, entries).tokens, expectedWithoutUsage.tokensBefore);
+});
+
+test("prepareCompaction: same-length projection with different sourceEntry falls back", () => {
+	const messages: { id: string; message: AgentMessage }[] = [];
+	for (let i = 0; i < 12; i++) {
+		messages.push(user(`u${i}`), assistant(`a${i}`));
+	}
+	const entries = chain(messages);
+	const settings = { ...SETTINGS, keepRecentTokens: 100 };
+	const expected = prepareCompaction(entries, settings);
+	assert.ok(expected);
+
+	// Same ids and message count, different objects and much larger text.
+	const impostors = chain(
+		messages.map(({ id, message }) => {
+			if (message.role !== "user") return { id, message };
+			const text = "u".repeat(20_000);
+			return {
+				id,
+				message: { ...message, content: [{ type: "text", text }] } as AgentMessage,
+			};
+		}),
+	);
+	const impostorProjection = projectPath(impostors);
+	assert.equal(impostorProjection.messages.length, projectPath(entries).messages.length);
+
+	for (const entry of entries) {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			entry.message.usage = {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+			entry.message.stopReason = "error";
+		}
+	}
+	for (const entry of impostors) {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			entry.message.usage = {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+			entry.message.stopReason = "error";
+		}
+	}
+	const expectedWithoutUsage = prepareCompaction(entries, settings);
+	assert.ok(expectedWithoutUsage);
+	const fromImpostor = prepareCompaction(entries, settings, impostorProjection);
+	assert.deepEqual(fromImpostor, expectedWithoutUsage);
+	assert.notEqual(
+		estimateProjectedContextTokens(impostorProjection, impostors).tokens,
+		expectedWithoutUsage.tokensBefore,
+	);
+});
+
+test("prepareCompaction: same-length replacement of messages[i] falls back", () => {
+	const messages: { id: string; message: AgentMessage }[] = [];
+	for (let i = 0; i < 12; i++) {
+		messages.push(user(`u${i}`), assistant(`a${i}`));
+	}
+	const entries = chain(messages);
+	const settings = { ...SETTINGS, keepRecentTokens: 100 };
+	const dirty = projectPath(entries);
+	dirty.messages[0] = {
+		role: "user",
+		content: [{ type: "text", text: "x".repeat(20_000) }],
+		timestamp: 0,
+	};
+	assert.equal(dirty.messages.length, dirty.entries.reduce((sum, entry) => sum + entry.messages.length, 0));
+
+	for (const entry of entries) {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			entry.message.usage = {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+			entry.message.stopReason = "error";
+		}
+	}
+	const expectedWithoutUsage = prepareCompaction(entries, settings);
+	assert.ok(expectedWithoutUsage);
+	const fromDirty = prepareCompaction(entries, settings, dirty);
+	assert.deepEqual(fromDirty, expectedWithoutUsage);
+	assert.notEqual(estimateProjectedContextTokens(dirty, entries).tokens, expectedWithoutUsage.tokensBefore);
 });

@@ -21,7 +21,8 @@ import type {
 } from "../../core/extensions/index.ts";
 import type { ModelRuntime } from "../../models/routing/model-runtime.ts";
 import type { ResourceLoader } from "../../resources/resource-loader.ts";
-import type { SessionEntry, SessionManager } from "../../persistence/session-manager.ts";
+import type { SessionManager } from "../../persistence/session-manager.ts";
+import type { SessionEntry } from "../../shared/schema/session-entry.ts";
 import type { SettingsManager } from "../../settings/settings-manager.ts";
 import type { SourceInfo } from "../../shared/view/source-info.ts";
 

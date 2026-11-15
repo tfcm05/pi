@@ -7,12 +7,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentMessage } from "pi-agent-core";
+import { toBriefInput } from "../src/session/compaction/brief/adapter.ts";
+import { filterNoise } from "../src/session/compaction/brief/filter-noise.ts";
+import { normalize } from "../src/session/compaction/brief/normalize.ts";
+import { compileRanked } from "../src/session/compaction/brief/summarize.ts";
 import { buildEntryIndexById } from "../src/session/compaction/global-indices.ts";
 import { compact, prepareCompaction } from "../src/session/compaction/compaction.ts";
 import { buildCorpus } from "../src/tools/recall-entries.ts";
 import { normalizeToolParams, parseToolRequest } from "../src/tools/recall-request.ts";
 import { runRecall, type RecallContext } from "../src/tools/recall-run.ts";
-import type { SessionEntry } from "../src/persistence/session-manager.ts";
+import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
 import type { ResolvedCompactionSettings } from "../src/shared/schema/compaction-types.ts";
 
 const SETTINGS: ResolvedCompactionSettings = {
@@ -178,6 +182,35 @@ test("a printed reference reads back the entry it names", () => {
 	assert.match(readBack, new RegExp(`^#${ref[1]} \\[(user|assistant)\\] `), `#${ref[1]} must resolve:\n${readBack}`);
 });
 
+test("filterNoise keeps sourceIndex on a cleaned user block", () => {
+	const blocks = normalize(
+		[{ role: "user", content: "<system-reminder>ignore this</system-reminder>\nkeep this request visible", timestamp: 0 }],
+		[7],
+	);
+	const kept = filterNoise(blocks);
+	assert.equal(kept.length, 1);
+	assert.equal(kept[0]?.kind, "user");
+	assert.equal(kept[0]?.text, "keep this request visible");
+	assert.equal(kept[0]?.kind === "user" ? kept[0].sourceIndex : undefined, 7);
+});
+
+test("a kept user block still prints its entry pointer in the brief", () => {
+	const entries = session([
+		user("u0", "<system-reminder>ignore this</system-reminder>\nunique user request for the pointer"),
+		assistant("a0", "on it"),
+		filler("u1"),
+		filler("u2"),
+		filler("u3"),
+		filler("u4"),
+		user("u9", "now write the tests"),
+	]);
+	const { summary } = compile(entries);
+	assert.match(summary, /unique user request for the pointer \(#0\)/, summary);
+	const readBack = recall(entries, { expand: [0] });
+	assert.match(readBack, /^#0 \[user\] /, readBack);
+	assert.match(readBack, /unique user request for the pointer/, readBack);
+});
+
 test("a cut inside a turn indexes that turn's prefix as well", () => {
 	// The last turn is long enough that the cut lands on its assistant message, so the
 	// turn's own request sits above the cut: it leaves the context and must be indexed.
@@ -234,6 +267,40 @@ test("a second compaction merges into the previous one instead of replacing it",
 	assert.ok(second.startsWith("[Early Session Requests]"), "header sections stay at the top");
 	assert.ok(second.includes("the original goal stands"), second);
 	assert.match(second, /recall/, "the closing line names the tool that resolves the refs");
+});
+
+
+test("compileRanked caps only the transcript, not headers or the recall note", () => {
+	const messages: AgentMessage[] = [];
+	for (let i = 0; i < 80; i++) {
+		messages.push(userMessage(`request number ${i} please handle this`));
+		messages.push(assistantMessage(`working on request number ${i}`));
+	}
+	const { messages: llmMessages, sourceIndices } = toBriefInput(
+		messages,
+		messages.map((_, index) => index),
+	);
+	const summary = compileRanked({
+		messages: llmMessages,
+		sourceIndices,
+		maxLines: 20,
+		fileOps: { createdFiles: ["src/new-file.ts"], modifiedFiles: ["src/old-file.ts"] },
+	});
+
+	assert.match(summary, /\[Early Session Requests\]/, summary);
+	assert.match(summary, /\[User Messages\]/, summary);
+	assert.match(summary, /\[Files And Changes\]/, summary);
+	assert.match(summary, /src\/new-file\.ts/, summary);
+	assert.match(summary, /earlier lines omitted/, summary);
+	assert.ok(
+		summary.indexOf("[User Messages]") < summary.indexOf("earlier lines omitted"),
+		`headers must stay above the transcript cap:\n${summary}`,
+	);
+	assert.match(summary, /recall tool/, summary);
+	assert.ok(
+		summary.search(/recall tool/) > summary.indexOf("earlier lines omitted"),
+		`the recall note must remain after the capped transcript:\n${summary}`,
+	);
 });
 
 const HINTS = { outOfRange: (pages: number) => `Use a page from 1 to ${pages}.`, nextPage: (page: number) => `\npage:${page}` };

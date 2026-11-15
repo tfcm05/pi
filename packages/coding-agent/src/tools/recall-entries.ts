@@ -8,7 +8,7 @@
  */
 
 import type { AgentMessage } from "pi-agent-core";
-import type { SessionEntry } from "../persistence/session-manager.ts";
+import type { SessionEntry } from "../shared/schema/session-entry.ts";
 import { clip, extractToolCallArgsText, isContentBearing, textOf } from "../shared/text-content.ts";
 import { extractPath, extractPaths, summarizeToolArgs } from "../shared/tool-args.ts";
 

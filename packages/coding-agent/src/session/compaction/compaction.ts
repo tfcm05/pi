@@ -22,14 +22,14 @@ import type {
 } from "../../shared/schema/compaction-types.ts";
 import { convertToLlm } from "../../shared/schema/messages.ts";
 import { SETTINGS_DEFAULTS } from "../../shared/settings/settings-defaults.ts";
+import { selectContextEntries } from "../../persistence/session-context-entries.ts";
+import type { CompactionEntry, SessionEntry } from "../../shared/schema/session-entry.ts";
 import {
 	buildSessionProjection,
-	type CompactionEntry,
 	type ProjectedSessionEntry,
-	type SessionEntry,
 	type SessionProjection,
 	sessionEntryToContextMessages,
-} from "../../persistence/session-manager.ts";
+} from "../../persistence/session-projection.ts";
 import { computeFileLists, createFileOps, extractFileOpsFromMessage, type FileOperations } from "./utils.ts";
 import { toBriefInput } from "./brief/adapter.ts";
 import { compileRanked } from "./brief/summarize.ts";
@@ -400,16 +400,51 @@ function findProjectedCutIndex(
 	return cutIndex;
 }
 
+
+/** True when `projection` is the current view of `pathEntries` and its messages array was not mutated. */
+function isReusableSessionProjection(projection: SessionProjection, pathEntries: SessionEntry[]): boolean {
+	const selected = selectContextEntries(pathEntries);
+	if (projection.entries.length !== selected.length) return false;
+	const projectedMessageCount = projection.entries.reduce((sum, entry) => sum + entry.messages.length, 0);
+	if (projection.messages.length !== projectedMessageCount) return false;
+	for (let i = 0; i < selected.length; i++) {
+		if (projection.entries[i].sourceEntry !== selected[i]) return false;
+	}
+	// tokensBefore reads the flat array; cut/brief read entry.messages. Require
+	// the same objects in the same order, not just the same length.
+	let offset = 0;
+	for (const entry of projection.entries) {
+		for (let i = 0; i < entry.messages.length; i++) {
+			if (projection.messages[offset + i] !== entry.messages[i]) return false;
+		}
+		offset += entry.messages.length;
+	}
+	return true;
+}
+
+/**
+ * Prepare a compaction cut and brief inputs for `pathEntries`.
+ * `existingProjection` is used only when it is already the projection of this
+ * exact path (same source entries after context selection, and an unmutated
+ * messages array). Otherwise the path is projected here, as when the argument
+ * is omitted.
+ */
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: ResolvedCompactionSettings,
+	existingProjection?: SessionProjection,
 ): CompactionPreparation | undefined {
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
 	}
 
-	const pathById = new Map(pathEntries.map((entry) => [entry.id, entry]));
-	const projection = buildSessionProjection(pathEntries.at(-1)?.id ?? null, pathById);
+	const projection =
+		existingProjection && isReusableSessionProjection(existingProjection, pathEntries)
+			? existingProjection
+			: buildSessionProjection(
+					pathEntries.at(-1)?.id ?? null,
+					new Map(pathEntries.map((entry) => [entry.id, entry])),
+				);
 	const projectedEntries = projection.entries;
 	const sourceEntries = projectedEntries.map((entry) => entry.sourceEntry);
 	// The newest compaction is projected first. Older compaction entries can still

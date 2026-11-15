@@ -16,7 +16,7 @@ export function wrapToolDefinition<TDetails = unknown>(
 	definition: ToolDefinition<any, TDetails, any, any>,
 	ctxFactory?: ToolContextFactory,
 ): AgentTool<any, TDetails> {
-	return {
+	const tool: AgentTool<any, TDetails> = {
 		name: definition.name,
 		label: definition.label,
 		description: definition.description,
@@ -28,6 +28,15 @@ export function wrapToolDefinition<TDetails = unknown>(
 		execute: (toolCallId, params, signal, onUpdate, ctx?: ToolExecutionContext) =>
 			definition.execute(toolCallId, params, signal, onUpdate, ctx ?? ctxFactory?.(toolCallId, signal)),
 	};
+	// promptSnippet / promptGuidelines live on ToolDefinition; copy them so public
+	// AgentTool wrappers (createCodingTools, createBashTool) keep the same metadata.
+	if (definition.promptSnippet !== undefined || definition.promptGuidelines !== undefined) {
+		Object.assign(tool, {
+			...(definition.promptSnippet !== undefined ? { promptSnippet: definition.promptSnippet } : {}),
+			...(definition.promptGuidelines !== undefined ? { promptGuidelines: definition.promptGuidelines } : {}),
+		});
+	}
+	return tool;
 }
 
 
