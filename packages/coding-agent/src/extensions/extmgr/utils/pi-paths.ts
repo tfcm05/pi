@@ -1,14 +1,14 @@
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
-import { CONFIG_DIR_NAME, getAgentDir } from "../../../utils/storage/config.ts";
+import { CONFIG_DIR_NAME, getAgentDir, getCacheDir } from "../../../utils/storage/config.ts";
 
 /** Resolve Pi-owned and extmgr-owned paths at call time so test overrides apply. */
 export function getProjectConfigDir(cwd: string): string {
   return join(cwd, CONFIG_DIR_NAME);
 }
 
-export function getExtmgrCacheDir(): string {
-  return process.env.PI_EXTMGR_CACHE_DIR || join(getAgentDir(), ".extmgr-cache");
+export function getExtmgrStateDir(): string {
+  return join(getCacheDir(), "extmgr");
 }
 
 export function getExtmgrTrashDir(): string {

@@ -57,8 +57,9 @@ class RequestExit extends Error {
 export function loadDaemonAddon(): DaemonAddon {
 	const require = createRequire(import.meta.url);
 	const here = dirname(fileURLToPath(import.meta.url));
-	/* The stub passes the sidecar's path through PI_DAEMON_ADDON; the relative
-	 * candidates below cover an in-repo build and the installed bundle. */
+	/* The supervisor sets PI_DAEMON_ADDON to the sidecar's addon path, and only
+	 * that; without one, the relative candidates cover an in-repo build and the
+	 * installed bundle. */
 	const explicit = process.env.PI_DAEMON_ADDON;
 	const candidates = [
 		explicit && explicit.trim() ? explicit.trim() : "",

@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { getAgentDir } from "../../../utils/storage/config.ts";
+import { getCacheDir } from "../../../utils/storage/config.ts";
 
 /*
  * Extension module cache.
@@ -34,8 +34,7 @@ const MODULE_EXTENSIONS = new Set([...TRANSPILE_EXTENSIONS, ...COPY_EXTENSIONS, 
 const TRANSPILE_EXTENSION = /\.(ts|mts)$/i;
 const STATIC_SPECIFIER = /(\bfrom\s*|\bimport\s*)(["'])([^"'\n]+)\2/g;
 const DYNAMIC_SPECIFIER = /\bimport\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
-/** Matches import() whose specifier is not a string literal. */
-const COMPUTED_IMPORT = /\bimport\s*\(\s*(?!["'][^"'\n]*["']\s*\))/;
+const LOCATION_BINDINGS = new Set(["__piModuleUrl", "__piModuleDirname", "__piModuleFilename", "__piResolve"]);
 const TEST_MODULE = /\.(?:test|spec)\.[cm]?[jt]s$/;
 const DECLARATION = /\.d\.[cm]?ts$/;
 const VIRTUAL_GLOBAL = "__PI_EXTENSION_VIRTUAL_MODULES__";
@@ -80,7 +79,7 @@ export async function importExtensionModuleWithCache(
 			// what keeps extensions sharing the runtime's single pi-tui / pi-ai.
 			(globalThis as Record<string, unknown>)[VIRTUAL_GLOBAL] = host.virtualModules;
 		}
-		const cacheRoot = options.cacheRoot ?? path.join(getAgentDir(), "cache", "extensions");
+		const cacheRoot = options.cacheRoot ?? path.join(getCacheDir(), "extensions");
 		const cacheDir = path.join(cacheRoot, cacheKey(root, entryRel, host, standalone));
 		const cachedEntry = path.join(cacheDir, toCachedPath(entryRel));
 		if (fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) {
@@ -566,11 +565,9 @@ function rewriteModuleSource(root: string, rel: string, source: string, host: Ho
 
 	const importMeta = rewriteImportMeta(code, originalFile);
 	const rewritten = `${importMeta.preamble.join("\n")}${importMeta.preamble.length > 0 ? "\n" : ""}${importMeta.code}`;
-	// A computed specifier derived from this module's own location still resolves
-	// against the installed package, because import.meta.* is rewritten to point
-	// there; any other computed specifier cannot be reproduced faithfully.
-	const fromOwnLocation = rewritten.includes("__piModuleUrl") || rewritten.includes("__piModuleDirname");
-	if (COMPUTED_IMPORT.test(rewritten) && !fromOwnLocation) {
+	// A computed specifier is cacheable only when that import()'s argument is
+	// rooted at this module's rewritten location bindings.
+	if (hasUnsupportedComputedImport(rewritten)) {
 		throw new CacheUnsupported(`${rel} imports a specifier computed at runtime`);
 	}
 	return {
@@ -578,6 +575,724 @@ function rewriteModuleSource(root: string, rel: string, source: string, host: Ho
 		dependencies,
 		bare,
 	};
+}
+
+/**
+ * True when some computed import() argument is not a string literal and is not
+ * rooted at this module's rewritten location bindings. `import` and `(` may be
+ * separated by ECMAScript whitespace or comments. Import calls inside strings,
+ * templates, and comments are ignored; calls inside template interpolations
+ * are not.
+ */
+function hasUnsupportedComputedImport(code: string): boolean {
+	return hasUnsupportedComputedImportIn(code, 0, code.length);
+}
+
+function hasUnsupportedComputedImportIn(code: string, start: number, end: number): boolean {
+	let i = start;
+	while (i < end) {
+		const c = code[i];
+		if (c === "'" || c === '"') {
+			i = skipQuoted(code, i);
+			continue;
+		}
+		if (c === "`") {
+			if (hasUnsupportedComputedImportInTemplate(code, i, end)) return true;
+			i = skipTemplate(code, i);
+			continue;
+		}
+		if (c === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			i = skipComment(code, i);
+			continue;
+		}
+		if (isIdentifierStart(c)) {
+			const identStart = i;
+			i++;
+			while (i < end && isIdentifierPart(code[i])) i++;
+			if (code.slice(identStart, i) !== "import") continue;
+			const open = skipTrivia(code, i, end);
+			if (open >= end || code[open] !== "(") continue;
+			const close = indexOfMatchingParen(code, open);
+			if (close < 0 || close > end) return true;
+			const argument = code.slice(open + 1, close);
+			if (!isLiteralImportArgument(argument) && !argumentIsLocationRooted(argument)) return true;
+			i = open + 1;
+			continue;
+		}
+		i++;
+	}
+	return false;
+}
+
+function hasUnsupportedComputedImportInTemplate(code: string, start: number, end: number): boolean {
+	let i = start + 1;
+	while (i < end) {
+		if (code[i] === "\\") {
+			i += 2;
+			continue;
+		}
+		if (code[i] === "`") return false;
+		if (code[i] === "$" && code[i + 1] === "{") {
+			const exprEnd = skipTemplateExpression(code, i + 2);
+			if (hasUnsupportedComputedImportIn(code, i + 2, Math.min(exprEnd - 1, end))) return true;
+			i = exprEnd;
+			continue;
+		}
+		i++;
+	}
+	return false;
+}
+
+/** True when the argument is a single string literal, possibly surrounded by comments or whitespace. */
+function isLiteralImportArgument(argument: string): boolean {
+	let i = skipTrivia(argument, 0);
+	if (argument[i] !== "'" && argument[i] !== '"') return false;
+	i = skipQuoted(argument, i);
+	i = skipTrivia(argument, i);
+	return i === argument.length;
+}
+
+/**
+ * True when the argument is a single expression rooted at a rewritten location
+ * binding. A binding identifier, concatenation or a template that starts at
+ * such a binding, `__piResolve(...)`, and `new URL(...)` with a location-rooted
+ * argument (including `.href` / `.pathname` and `.toString()` / `.toJSON()` on
+ * that URL) are rooted. Other property access and method calls are not.
+ * Mentioning a binding elsewhere is not.
+ */
+function argumentIsLocationRooted(argument: string): boolean {
+	const parsed = parseExpr(argument, 0, argument.length);
+	if (!parsed) return false;
+	return isLocationRooted(parsed.kind) && skipTrivia(argument, parsed.next) === argument.length;
+}
+
+/** Path or URL location, the `__piResolve` function, or a URL stringifier method. */
+type LocationKind = "none" | "path" | "url" | "resolve" | "urlStringify";
+
+interface ParsedExpr {
+	next: number;
+	kind: LocationKind;
+}
+
+/** URL instance members that themselves denote a location. */
+const URL_LOCATION_PROPS = new Set(["href", "pathname"]);
+
+/** URL instance methods whose call result denotes a location. */
+const URL_LOCATION_METHODS = new Set(["toString", "toJSON"]);
+
+function isLocationRooted(kind: LocationKind): boolean {
+	return kind === "path" || kind === "url";
+}
+
+function kindOfBinding(name: string): LocationKind {
+	if (name === "__piResolve") return "resolve";
+	if (LOCATION_BINDINGS.has(name)) return "path";
+	return "none";
+}
+
+function kindAfterProperty(kind: LocationKind, name: string): LocationKind {
+	if (kind !== "url") return "none";
+	if (URL_LOCATION_PROPS.has(name)) return "path";
+	if (URL_LOCATION_METHODS.has(name)) return "urlStringify";
+	return "none";
+}
+
+function kindAfterCall(kind: LocationKind): LocationKind {
+	if (kind === "resolve" || kind === "urlStringify") return "path";
+	return "none";
+}
+
+function parseExpr(code: string, start: number, end: number): ParsedExpr | undefined {
+	return parseComma(code, start, end);
+}
+
+function parseComma(code: string, start: number, end: number): ParsedExpr | undefined {
+	const first = parseCond(code, start, end);
+	if (!first) return undefined;
+	let next = first.next;
+	let kind = first.kind;
+	while (true) {
+		const i = skipTrivia(code, next, end);
+		if (i >= end || code[i] !== ",") break;
+		const right = parseCond(code, i + 1, end);
+		if (!right) return undefined;
+		kind = "none";
+		next = right.next;
+	}
+	return { next, kind };
+}
+
+function parseCond(code: string, start: number, end: number): ParsedExpr | undefined {
+	const test = parseBin(code, start, end, 1);
+	if (!test) return undefined;
+	const i = skipTrivia(code, test.next, end);
+	if (i >= end || code[i] !== "?" || code[i + 1] === "?" || code[i + 1] === ".") return test;
+	const consequent = parseCond(code, i + 1, end);
+	if (!consequent) return undefined;
+	const colon = skipTrivia(code, consequent.next, end);
+	if (colon >= end || code[colon] !== ":") return undefined;
+	const alternate = parseCond(code, colon + 1, end);
+	if (!alternate) return undefined;
+	return { next: alternate.next, kind: "none" };
+}
+
+const BIN_OPS: Array<[string, number]> = [
+	["??", 1],
+	["||", 1],
+	["&&", 2],
+	["|", 3],
+	["^", 4],
+	["&", 5],
+	["===", 6],
+	["!==", 6],
+	["==", 6],
+	["!=", 6],
+	["<<=", 8],
+	[">>=", 8],
+	["<=", 7],
+	[">=", 7],
+	["<<", 8],
+	[">>>", 8],
+	[">>", 8],
+	["<", 7],
+	[">", 7],
+	["+", 9],
+	["-", 9],
+	["**", 11],
+	["*", 10],
+	["/", 10],
+	["%", 10],
+];
+
+function peekBinOp(code: string, start: number, end: number): { op: string; next: number; prec: number } | undefined {
+	const i = skipTrivia(code, start, end);
+	if (i >= end) return undefined;
+	if (isIdentifierStart(code[i])) {
+		let j = i + 1;
+		while (j < end && isIdentifierPart(code[j])) j++;
+		const word = code.slice(i, j);
+		if ((word === "in" || word === "instanceof") && (j >= end || !isIdentifierPart(code[j]))) {
+			return { op: word, next: j, prec: 7 };
+		}
+		return undefined;
+	}
+	for (const [op, prec] of BIN_OPS) {
+		if (i + op.length > end || !code.startsWith(op, i)) continue;
+		const after = code[i + op.length];
+		if (op === "+" || op === "-" || op === "*" || op === "/" || op === "%" || op === "&" || op === "|" || op === "^") {
+			if (after === "=") return undefined;
+			if (op.length === 1 && after === op) continue;
+		}
+		if (op === "**" && after === "=") return undefined;
+		if ((op === "<<" || op === ">>" || op === ">>>") && after === "=") return undefined;
+		return { op, next: i + op.length, prec };
+	}
+	return undefined;
+}
+
+function parseBin(code: string, start: number, end: number, minPrec: number): ParsedExpr | undefined {
+	let left = parseUnary(code, start, end);
+	if (!left) return undefined;
+	while (true) {
+		const op = peekBinOp(code, left.next, end);
+		if (!op || op.prec < minPrec) break;
+		const nextMin = op.op === "**" ? op.prec : op.prec + 1;
+		const right = parseBin(code, op.next, end, nextMin);
+		if (!right) return undefined;
+		left = {
+			next: right.next,
+			kind: op.op === "+" && isLocationRooted(left.kind) ? "path" : "none",
+		};
+	}
+	return left;
+}
+
+const UNARY_WORDS = new Set(["void", "typeof", "delete", "await"]);
+
+function parseUnary(code: string, start: number, end: number): ParsedExpr | undefined {
+	const i = skipTrivia(code, start, end);
+	if (i >= end) return undefined;
+	if (code.startsWith("++", i) || code.startsWith("--", i)) {
+		const inner = parseUnary(code, i + 2, end);
+		return inner ? { next: inner.next, kind: "none" } : undefined;
+	}
+	const ch = code[i];
+	if (ch === "+" || ch === "-" || ch === "!" || ch === "~") {
+		const inner = parseUnary(code, i + 1, end);
+		return inner ? { next: inner.next, kind: "none" } : undefined;
+	}
+	if (isIdentifierStart(ch)) {
+		let j = i + 1;
+		while (j < end && isIdentifierPart(code[j])) j++;
+		const word = code.slice(i, j);
+		if (UNARY_WORDS.has(word) && (j >= end || !isIdentifierPart(code[j]))) {
+			const inner = parseUnary(code, j, end);
+			return inner ? { next: inner.next, kind: "none" } : undefined;
+		}
+	}
+	return parsePostfix(code, i, end);
+}
+
+function parsePostfix(code: string, start: number, end: number): ParsedExpr | undefined {
+	let expr = parsePrimary(code, start, end);
+	if (!expr) return undefined;
+	while (true) {
+		const i = skipTrivia(code, expr.next, end);
+		if (i >= end) return expr;
+		if (code.startsWith("?.", i)) {
+			const after = skipTrivia(code, i + 2, end);
+			if (after < end && code[after] === "(") {
+				const args = parseArgList(code, after + 1, end);
+				if (!args) return undefined;
+				expr = { next: args.next, kind: kindAfterCall(expr.kind) };
+				continue;
+			}
+			if (after < end && code[after] === "[") {
+				const index = parseExpr(code, after + 1, end);
+				if (!index) return undefined;
+				const close = skipTrivia(code, index.next, end);
+				if (close >= end || code[close] !== "]") return undefined;
+				expr = { next: close + 1, kind: "none" };
+				continue;
+			}
+			const ident = readIdentifier(code, after, end);
+			if (!ident) return undefined;
+			expr = { next: ident.next, kind: kindAfterProperty(expr.kind, ident.name) };
+			continue;
+		}
+		if (code[i] === "." && code[i + 1] !== ".") {
+			const ident = readIdentifier(code, skipTrivia(code, i + 1, end), end);
+			if (!ident) return undefined;
+			expr = { next: ident.next, kind: kindAfterProperty(expr.kind, ident.name) };
+			continue;
+		}
+		if (code[i] === "[") {
+			const index = parseExpr(code, i + 1, end);
+			if (!index) return undefined;
+			const close = skipTrivia(code, index.next, end);
+			if (close >= end || code[close] !== "]") return undefined;
+			expr = { next: close + 1, kind: "none" };
+			continue;
+		}
+		if (code[i] === "(") {
+			const args = parseArgList(code, i + 1, end);
+			if (!args) return undefined;
+			expr = { next: args.next, kind: kindAfterCall(expr.kind) };
+			continue;
+		}
+		if (code[i] === "`") {
+			const tagged = skipTemplateUntil(code, i, end);
+			if (tagged < 0) return undefined;
+			expr = { next: tagged, kind: "none" };
+			continue;
+		}
+		if (code.startsWith("++", i) || code.startsWith("--", i)) {
+			expr = { next: i + 2, kind: "none" };
+			continue;
+		}
+		return expr;
+	}
+}
+
+function parsePrimary(code: string, start: number, end: number): ParsedExpr | undefined {
+	const i = skipTrivia(code, start, end);
+	if (i >= end) return undefined;
+	const c = code[i];
+	if (c === "'" || c === '"') {
+		const next = skipQuotedUntil(code, i, end);
+		return next < 0 ? undefined : { next, kind: "none" };
+	}
+	if (c === "`") return parseTemplate(code, i, end);
+	if (c === "(") {
+		const inner = parseExpr(code, i + 1, end);
+		if (!inner) return undefined;
+		const close = skipTrivia(code, inner.next, end);
+		if (close >= end || code[close] !== ")") return undefined;
+		return { next: close + 1, kind: inner.kind };
+	}
+	if (c === "[" || c === "{") {
+		const next = skipBalancedUntil(code, i, end);
+		return next < 0 ? undefined : { next, kind: "none" };
+	}
+	if (c === "/" && code[i + 1] !== "/" && code[i + 1] !== "*") {
+		const next = skipRegexUntil(code, i, end);
+		return next < 0 ? undefined : { next, kind: "none" };
+	}
+	if (c !== undefined && ((c >= "0" && c <= "9") || (c === "." && i + 1 < end && code[i + 1] >= "0" && code[i + 1] <= "9"))) {
+		return { next: skipNumber(code, i, end), kind: "none" };
+	}
+	const ident = readIdentifier(code, i, end);
+	if (!ident) return undefined;
+	if (ident.name === "new") return parseNew(code, ident.next, end);
+	return { next: ident.next, kind: kindOfBinding(ident.name) };
+}
+
+function parseNew(code: string, start: number, end: number): ParsedExpr | undefined {
+	const ctorStart = skipTrivia(code, start, end);
+	const ident = readIdentifier(code, ctorStart, end);
+	if (ident?.name === "URL") {
+		const open = skipTrivia(code, ident.next, end);
+		if (open < end && code[open] === "(") {
+			const args = parseArgList(code, open + 1, end);
+			if (!args) return undefined;
+			return { next: args.next, kind: args.hasLocation ? "url" : "none" };
+		}
+	}
+	const ctor = parsePostfix(code, ctorStart, end);
+	if (!ctor) return undefined;
+	const after = skipTrivia(code, ctor.next, end);
+	if (after < end && code[after] === "(") {
+		const args = parseArgList(code, after + 1, end);
+		if (!args) return undefined;
+		return { next: args.next, kind: "none" };
+	}
+	return { next: ctor.next, kind: "none" };
+}
+
+function parseArgList(code: string, start: number, end: number): { next: number; hasLocation: boolean } | undefined {
+	let i = skipTrivia(code, start, end);
+	if (i < end && code[i] === ")") return { next: i + 1, hasLocation: false };
+	let hasLocation = false;
+	while (i < end) {
+		const arg = parseCond(code, i, end);
+		if (!arg) return undefined;
+		if (isLocationRooted(arg.kind)) hasLocation = true;
+		i = skipTrivia(code, arg.next, end);
+		if (i < end && code[i] === ",") {
+			i = skipTrivia(code, i + 1, end);
+			if (i < end && code[i] === ")") return { next: i + 1, hasLocation };
+			continue;
+		}
+		if (i < end && code[i] === ")") return { next: i + 1, hasLocation };
+		return undefined;
+	}
+	return undefined;
+}
+
+function parseTemplate(code: string, start: number, end: number): ParsedExpr | undefined {
+	if (start >= end || code[start] !== "`") return undefined;
+	let i = start + 1;
+	let first = true;
+	let kind: LocationKind = "none";
+	let prefixEmpty = true;
+	while (i < end) {
+		if (code[i] === "\\") {
+			if (first) prefixEmpty = false;
+			i += 2;
+			continue;
+		}
+		if (code[i] === "`") {
+			if (first) kind = "none";
+			return { next: i + 1, kind };
+		}
+		if (code[i] === "$" && i + 1 < end && code[i + 1] === "{") {
+			const interp = parseExpr(code, i + 2, end);
+			if (!interp) return undefined;
+			const close = skipTrivia(code, interp.next, end);
+			if (close >= end || code[close] !== "}") return undefined;
+			if (first) kind = prefixEmpty && isLocationRooted(interp.kind) ? "path" : "none";
+			first = false;
+			i = close + 1;
+			continue;
+		}
+		if (first) prefixEmpty = false;
+		i++;
+	}
+	return undefined;
+}
+
+function readIdentifier(code: string, start: number, end: number): { name: string; next: number } | undefined {
+	const i = skipTrivia(code, start, end);
+	if (i >= end || !isIdentifierStart(code[i])) return undefined;
+	let j = i + 1;
+	while (j < end && isIdentifierPart(code[j])) j++;
+	return { name: code.slice(i, j), next: j };
+}
+
+function skipQuotedUntil(code: string, start: number, end: number): number {
+	const next = skipQuoted(code, start);
+	return next > end ? -1 : next;
+}
+
+function skipTemplateUntil(code: string, start: number, end: number): number {
+	const next = skipTemplate(code, start);
+	return next > end ? -1 : next;
+}
+
+function skipBalancedUntil(code: string, start: number, end: number): number {
+	const open = code[start];
+	const close = open === "[" ? "]" : open === "{" ? "}" : open === "(" ? ")" : undefined;
+	if (!close) return -1;
+	let depth = 0;
+	let i = start;
+	while (i < end) {
+		const c = code[i];
+		if (c === open) {
+			depth++;
+			i++;
+			continue;
+		}
+		if (c === close) {
+			depth--;
+			i++;
+			if (depth === 0) return i;
+			continue;
+		}
+		if (c === "'" || c === '"') {
+			i = skipQuoted(code, i);
+			continue;
+		}
+		if (c === "`") {
+			i = skipTemplate(code, i);
+			continue;
+		}
+		if (c === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			i = skipComment(code, i, end);
+			continue;
+		}
+		if (open !== "(" && c === "(") {
+			const next = skipBalancedUntil(code, i, end);
+			if (next < 0) return -1;
+			i = next;
+			continue;
+		}
+		if (open !== "[" && c === "[") {
+			const next = skipBalancedUntil(code, i, end);
+			if (next < 0) return -1;
+			i = next;
+			continue;
+		}
+		if (open !== "{" && c === "{") {
+			const next = skipBalancedUntil(code, i, end);
+			if (next < 0) return -1;
+			i = next;
+			continue;
+		}
+		i++;
+	}
+	return -1;
+}
+
+function skipRegexUntil(code: string, start: number, end: number): number {
+	let i = start + 1;
+	let inClass = false;
+	while (i < end) {
+		const c = code[i];
+		if (c === "\\") {
+			i += 2;
+			continue;
+		}
+		if (c === "[" && !inClass) {
+			inClass = true;
+			i++;
+			continue;
+		}
+		if (c === "]" && inClass) {
+			inClass = false;
+			i++;
+			continue;
+		}
+		if (c === "/" && !inClass) {
+			i++;
+			while (i < end && isIdentifierPart(code[i])) i++;
+			return i;
+		}
+		if (isECMAScriptLineTerminator(c)) return -1;
+		i++;
+	}
+	return -1;
+}
+
+function skipNumber(code: string, start: number, end: number): number {
+	let i = start;
+	if (code[i] === "0" && i + 1 < end) {
+		const x = code[i + 1];
+		if (x === "x" || x === "X" || x === "o" || x === "O" || x === "b" || x === "B") {
+			i += 2;
+			while (i < end && (isIdentifierPart(code[i]) || code[i] === "_")) i++;
+			return i;
+		}
+	}
+	while (i < end && ((code[i] >= "0" && code[i] <= "9") || code[i] === "_")) i++;
+	if (i < end && code[i] === ".") {
+		i++;
+		while (i < end && ((code[i] >= "0" && code[i] <= "9") || code[i] === "_")) i++;
+	}
+	if (i < end && (code[i] === "e" || code[i] === "E")) {
+		i++;
+		if (i < end && (code[i] === "+" || code[i] === "-")) i++;
+		while (i < end && ((code[i] >= "0" && code[i] <= "9") || code[i] === "_")) i++;
+	}
+	if (i < end && code[i] === "n") i++;
+	return i;
+}
+
+function indexOfMatchingParen(code: string, open: number): number {
+	let depth = 0;
+	let i = open;
+	while (i < code.length) {
+		const c = code[i];
+		if (c === "(") {
+			depth++;
+			i++;
+			continue;
+		}
+		if (c === ")") {
+			depth--;
+			if (depth === 0) return i;
+			i++;
+			continue;
+		}
+		if (c === "'" || c === '"') {
+			i = skipQuoted(code, i);
+			continue;
+		}
+		if (c === "`") {
+			i = skipTemplate(code, i);
+			continue;
+		}
+		if (c === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			i = skipComment(code, i);
+			continue;
+		}
+		i++;
+	}
+	return -1;
+}
+
+function skipQuoted(code: string, start: number): number {
+	const quote = code[start];
+	let i = start + 1;
+	while (i < code.length) {
+		if (code[i] === "\\") {
+			i += 2;
+			continue;
+		}
+		if (code[i] === quote) return i + 1;
+		i++;
+	}
+	return i;
+}
+
+function skipTemplate(code: string, start: number): number {
+	let i = start + 1;
+	while (i < code.length) {
+		if (code[i] === "\\") {
+			i += 2;
+			continue;
+		}
+		if (code[i] === "`") return i + 1;
+		if (code[i] === "$" && code[i + 1] === "{") {
+			i = skipTemplateExpression(code, i + 2);
+			continue;
+		}
+		i++;
+	}
+	return i;
+}
+
+function skipTemplateExpression(code: string, start: number): number {
+	let depth = 1;
+	let i = start;
+	while (i < code.length && depth > 0) {
+		const c = code[i];
+		if (c === "'" || c === '"') {
+			i = skipQuoted(code, i);
+			continue;
+		}
+		if (c === "`") {
+			i = skipTemplate(code, i);
+			continue;
+		}
+		if (c === "{") {
+			depth++;
+			i++;
+			continue;
+		}
+		if (c === "}") {
+			depth--;
+			i++;
+			continue;
+		}
+		if (c === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			i = skipComment(code, i);
+			continue;
+		}
+		i++;
+	}
+	return i;
+}
+
+function skipComment(code: string, start: number, end = code.length): number {
+	if (code[start] === "/" && start + 1 < end && code[start + 1] === "/") {
+		let i = start + 2;
+		while (i < end && !isECMAScriptLineTerminator(code[i])) i++;
+		return i;
+	}
+	if (code[start] === "/" && start + 1 < end && code[start + 1] === "*") {
+		const close = code.indexOf("*/", start + 2);
+		if (close < 0 || close + 2 > end) return end;
+		return close + 2;
+	}
+	return start;
+}
+
+/** Skips ECMAScript WhiteSpace, LineTerminator, and comments. */
+function skipTrivia(code: string, start: number, end = code.length): number {
+	let i = start;
+	while (i < end) {
+		if (isECMAScriptWhitespace(code[i])) {
+			i++;
+			continue;
+		}
+		if (code[i] === "/" && i + 1 < end && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			const next = skipComment(code, i, end);
+			if (next === i) break;
+			i = next;
+			continue;
+		}
+		break;
+	}
+	return i;
+}
+
+/** ECMAScript WhiteSpace or LineTerminator. */
+function isECMAScriptWhitespace(ch: string | undefined): boolean {
+	if (ch === undefined) return false;
+	const cp = ch.charCodeAt(0);
+	switch (cp) {
+		case 0x09:
+		case 0x0a:
+		case 0x0b:
+		case 0x0c:
+		case 0x0d:
+		case 0x20:
+		case 0xa0:
+		case 0x1680:
+		case 0x2028:
+		case 0x2029:
+		case 0x202f:
+		case 0x205f:
+		case 0x3000:
+		case 0xfeff:
+			return true;
+		default:
+			return cp >= 0x2000 && cp <= 0x200a;
+	}
+}
+
+function isECMAScriptLineTerminator(ch: string | undefined): boolean {
+	if (ch === undefined) return false;
+	const cp = ch.charCodeAt(0);
+	return cp === 0x0a || cp === 0x0d || cp === 0x2028 || cp === 0x2029;
+}
+
+function isIdentifierStart(ch: string | undefined): boolean {
+	return ch !== undefined && ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$");
+}
+
+function isIdentifierPart(ch: string | undefined): boolean {
+	return isIdentifierStart(ch) || (ch !== undefined && ch >= "0" && ch <= "9");
 }
 
 /**

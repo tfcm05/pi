@@ -73,6 +73,19 @@ export function setExtensionStatus(host: InteractiveExtensionUiHost, key: string
 }
 
 /**
+ * Plain {render, invalidate} shells are not in the component parent map, so
+ * retained cache would keep their first paint after a bare requestRender.
+ * Tree-shaped Containers stay on the normal dirty path.
+ */
+function markPlainExtensionComponentAlwaysDirty(component: Component): void {
+	const treeShaped =
+		typeof (component as Container).addChild === "function" && Array.isArray((component as Container).children);
+	if (!treeShaped) {
+		markAlwaysDirty(component);
+	}
+}
+
+/**
  * Set an extension widget (string array or custom component).
  */
 export function setExtensionWidget(host: InteractiveExtensionUiHost, 
@@ -110,6 +123,7 @@ export function setExtensionWidget(host: InteractiveExtensionUiHost,
 	} else {
 		// Factory function - create component
 		component = content(host.ui, theme);
+		markPlainExtensionComponentAlwaysDirty(component);
 	}
 
 	const targetMap = placement === "belowEditor" ? host.extensionWidgetsBelow : host.extensionWidgetsAbove;
@@ -698,15 +712,7 @@ export async function showExtensionCustom<T>(host: InteractiveExtensionUiHost,
 		Promise.resolve(factory(host.ui, theme, host.keybindings, close))
 			.then((c) => {
 				if (closed) return;
-				// Plain {render,invalidate,handleInput} shells (legacy extension pattern) do not
-				// adopt their inner SelectList/Container into the host parent map. Retained cache
-				// then freezes them after keys unless every paint skips cache. Tree-shaped returns
-				// (Container with children, same as ThemeSelector) stay on the normal dirty path.
-				const treeShaped =
-					typeof (c as Container).addChild === "function" && Array.isArray((c as Container).children);
-				if (!treeShaped) {
-					markAlwaysDirty(c);
-				}
+				markPlainExtensionComponentAlwaysDirty(c);
 				component = c;
 				if (isOverlay) {
 					// Resolve overlay options - can be static or dynamic function

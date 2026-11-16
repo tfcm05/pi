@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { getExtmgrCacheDir } from "./pi-paths.ts";
+import { getExtmgrStateDir } from "./pi-paths.ts";
 
 export interface ReloadRequiredState {
   version: 1;
@@ -18,7 +18,7 @@ const DEFAULT_STATE: ReloadRequiredState = {
 };
 
 function stateDir(): string {
-  return getExtmgrCacheDir();
+  return getExtmgrStateDir();
 }
 
 function stateFile(): string {

@@ -234,6 +234,11 @@ export function getAgentDir(): string {
 	return join(homedir(), CONFIG_DIR_NAME, "agent");
 }
 
+/** Cache directory under the agent dir (e.g., ~/.pi/agent/cache/) */
+export function getCacheDir(): string {
+	return join(getAgentDir(), "cache");
+}
+
 /** Get path to user's custom themes directory */
 export function getCustomThemesDir(): string {
 	return join(getAgentDir(), "themes");

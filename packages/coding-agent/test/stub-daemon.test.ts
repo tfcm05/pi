@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	utimesSync,
@@ -588,6 +589,84 @@ test("a daemon running an outdated build lets the client exec the new CLI", asyn
 		assert.equal(JSON.parse(result.stdout.trim()).argv[0], "two");
 		const status = await runStub(dir, ["daemon", "status"]);
 		assert.match(status.stdout, /未运行/);
+	} finally {
+		await stopDaemon(dir);
+	}
+});
+
+test("replacing the supervisor binary retires the daemon so the next call runs the new build", async () => {
+	const dir = testDir("stale-binary");
+	const binDir = join(dir, "bin");
+	mkdirSync(binDir);
+	const installed = join(binDir, "pi");
+	copyFileSync(stubPath, installed);
+	chmodSync(installed, 0o755);
+	try {
+		await runBinary(installed, dir, ["one"], { env: { PI_DAEMON: "1" } });
+		await waitForDaemon(dir);
+		// Install a new binary the way a rebuild does: a new file renamed over the old path.
+		const staged = join(binDir, "pi.new");
+		copyFileSync(stubPath, staged);
+		chmodSync(staged, 0o755);
+		renameSync(staged, installed);
+		await new Promise((resolve) => setTimeout(resolve, 600));
+		const result = await runBinary(installed, dir, ["two"], { env: { PI_DAEMON: "1" }, timeoutMs: 8000 });
+		assert.equal(result.code, 0, result.stderr);
+		assert.equal(JSON.parse(result.stdout.trim()).argv[0], "two");
+		const status = await runStub(dir, ["daemon", "status"]);
+		assert.match(status.stdout, /未运行/, "the supervisor must retire once its binary is replaced");
+	} finally {
+		await stopDaemon(dir);
+	}
+});
+
+test("a build file the daemon tracks by path disappearing retires the daemon", async () => {
+	const dir = testDir("stale-removed-addon");
+	const binDir = join(dir, "bin");
+	mkdirSync(binDir);
+	const installed = join(binDir, "pi");
+	copyFileSync(stubPath, installed);
+	chmodSync(installed, 0o755);
+	const addon = join(binDir, "pi-daemon-sock.node");
+	copyFileSync(join(pkgDir, "dist", "native", "pi-daemon-sock.node"), addon);
+	writeFileSync(join(binDir, "pi-stub.conf"), `addon=${addon}\n`, { mode: 0o644 });
+	try {
+		await runBinary(installed, dir, ["one"], { env: { PI_DAEMON: "1" } });
+		await waitForDaemon(dir);
+		rmSync(addon);
+		await new Promise((resolve) => setTimeout(resolve, 600));
+		const result = await runBinary(installed, dir, ["two"], { env: { PI_DAEMON: "1" }, timeoutMs: 8000 });
+		assert.equal(result.code, 0, result.stderr);
+		assert.equal(JSON.parse(result.stdout.trim()).argv[0], "two");
+		const status = await runStub(dir, ["daemon", "status"]);
+		assert.match(status.stdout, /未运行/, "a missing build file must count as a build change");
+	} finally {
+		await stopDaemon(dir);
+	}
+});
+
+test("a caller's PI_DAEMON_ADDON does not reach the workers", async () => {
+	const dir = testDir("caller-addon-env");
+	const binDir = join(dir, "bin");
+	mkdirSync(binDir);
+	const installed = join(binDir, "pi");
+	copyFileSync(stubPath, installed);
+	chmodSync(installed, 0o755);
+	const junk = join(dir, "junk.node");
+	writeFileSync(junk, "not an addon\n");
+	const env = { PI_DAEMON: "1", PI_DAEMON_ADDON: junk };
+	try {
+		await runBinary(installed, dir, ["one"], { env });
+		await waitForDaemon(dir);
+		const first = await runBinary(installed, dir, ["two"], { env });
+		assert.equal(first.code, 0, first.stderr);
+		const second = await runBinary(installed, dir, ["three"], { env });
+		assert.equal(second.code, 0, second.stderr);
+		assert.equal(
+			JSON.parse(second.stdout.trim()).pid,
+			JSON.parse(first.stdout.trim()).pid,
+			"both runs must be served by the same warm worker",
+		);
 	} finally {
 		await stopDaemon(dir);
 	}

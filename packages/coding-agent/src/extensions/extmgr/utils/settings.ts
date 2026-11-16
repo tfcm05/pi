@@ -2,7 +2,7 @@
  * Manager preferences, persisted so they survive across pi sessions.
  */
 import { join } from "node:path";
-import { getExtmgrCacheDir } from "./pi-paths.ts";
+import { getExtmgrStateDir } from "./pi-paths.ts";
 import { readJson, writeJson } from "./state-file.ts";
 
 interface Preferences {
@@ -10,7 +10,7 @@ interface Preferences {
 }
 
 function preferencesFile(): string {
-  return join(getExtmgrCacheDir(), "preferences.json");
+  return join(getExtmgrStateDir(), "preferences.json");
 }
 
 async function readPreferences(): Promise<Preferences> {

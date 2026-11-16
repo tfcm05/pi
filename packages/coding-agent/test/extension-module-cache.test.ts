@@ -372,17 +372,27 @@ test("sweeps half-built cache directories left by a killed process", async () =>
 	}
 });
 
-async function assertPackageComputedImportIsNotCached(source: string): Promise<void> {
-	const fixture = createFixture({ pi: { extensions: ["./src/index.ts"] } }, {
-		"src/index.ts": source,
+async function assertPackageComputedImportIsNotCached(source: string, entryRel = "src/index.ts"): Promise<void> {
+	const fixture = createFixture({ pi: { extensions: [`./${entryRel}`] } }, {
+		[entryRel]: source,
 		"src/helper.ts": `export const value = "helper";\n`,
 	});
 	try {
-		assert.equal(await importExtensionModuleWithCache(fixture.entry, { cacheRoot: fixture.cacheRoot }), undefined);
+		const entry = path.join(fixture.root, entryRel);
+		assert.equal(await importExtensionModuleWithCache(entry, { cacheRoot: fixture.cacheRoot }), undefined);
 		assert.equal(fs.existsSync(fixture.cacheRoot), false);
+		assert.equal(cacheHasOkMarker(fixture.cacheRoot), false);
 	} finally {
 		fixture.dispose();
 	}
+}
+
+function cacheHasOkMarker(cacheRoot: string): boolean {
+	if (!fs.existsSync(cacheRoot)) return false;
+	for (const name of fs.readdirSync(cacheRoot)) {
+		if (fs.existsSync(path.join(cacheRoot, name, ".ok"))) return true;
+	}
+	return false;
 }
 
 test("a package with a computed import of a .js path is not cached", async () => {
@@ -465,6 +475,18 @@ test("a dangling import in a file the extension never loads does not disable the
 	}
 });
 
+test("a package with a computed import is not cached when the same file uses import.meta.url", async () => {
+	await assertPackageComputedImportIsNotCached(
+		`const here = import.meta.url;\nexport default async (name: string) => import("./" + name + ".ts");\n`,
+	);
+});
+
+test("a package with a computed import is not cached when a string mentions import.meta.url", async () => {
+	await assertPackageComputedImportIsNotCached(
+		`const mention = "import.meta.url";\nexport default async (name: string) => import("./" + name + ".ts");\n`,
+	);
+});
+
 // import.meta.* is rewritten to the installed package, so a specifier derived from
 // the module's own location resolves to the same file from the mirror.
 test("a specifier computed from the module's own location is cached", async () => {
@@ -479,6 +501,119 @@ test("a specifier computed from the module's own location is cached", async () =
 		assert.equal(namespace ? await namespace.default() : undefined, "helper");
 		const dirs = fs.readdirSync(fixture.cacheRoot);
 		assert.equal(dirs.length, 1);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("a .js computed import with a comment between import and the paren is not cached", async () => {
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import /* skip */ ("./" + name + ".js");\n`,
+		"src/index.js",
+	);
+});
+
+test("a .mjs computed import with a comment between import and the paren is not cached", async () => {
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import /* skip */ ("./" + name + ".js");\n`,
+		"src/index.mjs",
+	);
+});
+
+test("a computed import is not cached when its argument comment mentions a location binding", async () => {
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import(name /* import.meta.url */);\n`,
+		"src/index.js",
+	);
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import(name /* __piModuleUrl */);\n`,
+		"src/index.js",
+	);
+});
+
+test("a computed import is not cached when its argument string mentions a location binding", async () => {
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import(name + "see import.meta.url");\n`,
+		"src/index.js",
+	);
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import(name + "see __piModuleUrl");\n`,
+		"src/index.js",
+	);
+});
+
+test("a computed import is not cached when a location binding is only mentioned in a comma, &&, ternary, or void expression", async () => {
+	const sources = [
+		`export default async (name) => import((import.meta.url, "./" + name + ".js"));\n`,
+		`export default async (name) => import(import.meta.url && ("./" + name + ".js"));\n`,
+		`export default async (name) => import(false ? import.meta.url : "./" + name + ".js");\n`,
+		`export default async (name) => import((void import.meta.url, "./" + name + ".js"));\n`,
+	];
+	for (const source of sources) {
+		await assertPackageComputedImportIsNotCached(source, "src/index.js");
+		await assertPackageComputedImportIsNotCached(source, "src/index.ts");
+	}
+});
+
+test("a computed import is not cached when import and the paren are separated by ECMAScript whitespace", async () => {
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import\u00A0("./" + name + ".js");\n`,
+		"src/index.js",
+	);
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import\u3000("./" + name + ".js");\n`,
+		"src/index.js",
+	);
+	await assertPackageComputedImportIsNotCached(
+		`export default async (name) => import\u00A0("./" + name + ".js");\n`,
+		"src/index.ts",
+	);
+});
+
+test("a computed import is not cached after a method call on a location binding", async () => {
+	const sources = [
+		`export default async (name) => import(import.meta.url.substring(0, 0) + "./" + name + ".js");\n`,
+		`export default async (name) => import(import.meta.dirname.replace(import.meta.dirname, ".") + "/" + name + ".js");\n`,
+		"export default async (name) => import(`${import.meta.url.substring(0,0)}${\"./\" + name + \".js\"}`);\n",
+		`export default async (name) => import(new URL(import.meta.url.substring(0, 0) + "./" + name + ".js").href);\n`,
+	];
+	for (const source of sources) {
+		await assertPackageComputedImportIsNotCached(source, "src/index.js");
+		await assertPackageComputedImportIsNotCached(source, "src/index.ts");
+	}
+});
+
+test("a specifier concatenated from the module's own directory is cached", async () => {
+	const fixture = createFixture({ pi: { extensions: ["./src/index.ts"] } }, {
+		"src/index.ts": `export default async (name: string) => (await import(import.meta.dirname + "/" + name + ".js")).value;\n`,
+		"src/helper.js": `export const value = "helper";\n`,
+	});
+	try {
+		const namespace = (await importExtensionModuleWithCache(fixture.entry, { cacheRoot: fixture.cacheRoot })) as
+			| { default: (name: string) => Promise<string> }
+			| undefined;
+		assert.equal(namespace ? await namespace.default("helper") : undefined, "helper");
+		const dirs = fs.readdirSync(fixture.cacheRoot);
+		assert.equal(dirs.length, 1);
+		assert.equal(fs.existsSync(path.join(fixture.cacheRoot, dirs[0] as string, ".ok")), true);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("a specifier interpolated from the module's own directory is cached", async () => {
+	const fixture = createFixture({ pi: { extensions: ["./src/index.ts"] } }, {
+		"src/index.ts": "export default async (name: string) => (await import(`${import.meta.dirname}/${name}.js`)).value;\n",
+		"src/helper.js": `export const value = "helper";\n`,
+	});
+	try {
+		const namespace = (await importExtensionModuleWithCache(fixture.entry, { cacheRoot: fixture.cacheRoot })) as
+			| { default: (name: string) => Promise<string> }
+			| undefined;
+		assert.equal(namespace ? await namespace.default("helper") : undefined, "helper");
+		const dirs = fs.readdirSync(fixture.cacheRoot);
+		assert.equal(dirs.length, 1);
+		assert.equal(fs.existsSync(path.join(fixture.cacheRoot, dirs[0] as string, ".ok")), true);
 	} finally {
 		fixture.dispose();
 	}

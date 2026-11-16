@@ -132,9 +132,43 @@ static int cap(const char *raw) {
 	return pi_parse_int(raw, PI_WORKER_CAP_DEFAULT, 1, PI_WORKER_CAP_MAX);
 }
 
+/* A missing worker_addon that sorts after an existing worker_bin is hashed, not
+ * skipped, and frees each path once: its absence and its return both change the hash. */
+static void assert_build_hash_missing_later_file(const char *root) {
+	char dir_template[PI_PATH_MAX];
+	int written = snprintf(dir_template, sizeof(dir_template), "%s/pi-build-hash-XXXXXX", root);
+	assert(written > 0 && (size_t)written < sizeof(dir_template));
+	char *dir = mkdtemp(dir_template);
+	assert(dir != NULL);
+	char bin[PI_PATH_MAX];
+	assert(snprintf(bin, sizeof(bin), "%s/aa-worker", dir) > 0);
+	int fd = open(bin, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	assert(fd >= 0);
+	assert(close(fd) == 0);
+	assert(snprintf(worker_bin, sizeof(worker_bin), "%s", bin) > 0);
+	assert(snprintf(worker_addon, sizeof(worker_addon), "%s/zzz-missing", dir) > 0);
+	uint64_t missing = 0;
+	assert(compute_build_hash(&missing) == 0);
+	fd = open(worker_addon, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	assert(fd >= 0);
+	assert(close(fd) == 0);
+	uint64_t present = 0;
+	assert(compute_build_hash(&present) == 0);
+	assert(present != missing);
+	assert(unlink(worker_addon) == 0);
+	uint64_t removed = 0;
+	assert(compute_build_hash(&removed) == 0);
+	assert(removed == missing);
+	worker_bin[0] = '\0';
+	worker_addon[0] = '\0';
+	assert(unlink(bin) == 0);
+	assert(rmdir(dir) == 0);
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	alarm(15);
+	assert_build_hash_missing_later_file(argv[1]);
 	assert(cap(NULL) == 4);
 	assert(cap("") == 4);
 	assert(cap("1") == 1);

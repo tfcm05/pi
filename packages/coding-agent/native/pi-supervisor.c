@@ -62,6 +62,7 @@ static pool_worker workers[PI_WORKER_CAP_MAX];
 static char worker_node[PI_PATH_MAX];
 static char worker_bin[PI_PATH_MAX];
 static char worker_addon[PI_PATH_MAX];
+static char supervisor_exe[PI_PATH_MAX];
 static uint64_t build_hash = 0;
 static int build_hash_ok = 0;
 static int64_t last_build_check_ms = 0;
@@ -206,27 +207,27 @@ static int compute_build_hash(uint64_t *out) {
 		}
 	}
 	if (worker_addon[0]) (void)fp_add(files, &n, PI_FP_MAX_FILES, worker_addon);
-
-	char self[PI_PATH_MAX];
-	ssize_t self_n = readlink("/proc/self/exe", self, sizeof(self) - 1);
-	if (self_n > 0) {
-		self[self_n] = '\0';
-		(void)fp_add(files, &n, PI_FP_MAX_FILES, self);
-	}
+	if (supervisor_exe[0]) (void)fp_add(files, &n, PI_FP_MAX_FILES, supervisor_exe);
 
 	qsort(files, (size_t)n, sizeof(files[0]), cmp_strptr);
 	uint64_t h = 14695981039346656037ULL;
 	for (int i = 0; i < n; i++) {
-		struct stat st;
-		if (stat(files[i], &st) != 0) {
-			for (int j = 0; j < n; j++) free(files[j]);
-			return -1;
-		}
 		h = fnv1a_str(h, files[i]);
 		h = fnv1a(h, ":", 1);
-		h = fnv1a(h, &st.st_mtim.tv_sec, sizeof(st.st_mtim.tv_sec));
-		h = fnv1a(h, &st.st_mtim.tv_nsec, sizeof(st.st_mtim.tv_nsec));
-		h = fnv1a(h, &st.st_size, sizeof(st.st_size));
+		struct stat st;
+		if (stat(files[i], &st) == 0) {
+			h = fnv1a(h, &st.st_dev, sizeof(st.st_dev));
+			h = fnv1a(h, &st.st_ino, sizeof(st.st_ino));
+			h = fnv1a(h, &st.st_mtim.tv_sec, sizeof(st.st_mtim.tv_sec));
+			h = fnv1a(h, &st.st_mtim.tv_nsec, sizeof(st.st_mtim.tv_nsec));
+			h = fnv1a(h, &st.st_size, sizeof(st.st_size));
+		} else {
+			/* A path that cannot be read is part of the fingerprint too, so a file
+			 * that goes away or comes back counts as a change. */
+			int err = errno;
+			h = fnv1a(h, "!", 1);
+			h = fnv1a(h, &err, sizeof(err));
+		}
 		h = fnv1a(h, "\n", 1);
 		free(files[i]);
 	}
@@ -399,7 +400,10 @@ static int spawn_worker(pool_worker *w) {
 		}
 		setenv("PI_DAEMON_WORKER", "1", 1);
 		setenv("PI_DAEMON_WORKER_FD", "3", 1);
+		/* Workers load exactly the addon this supervisor fingerprints; a value
+		 * inherited from the caller's environment never reaches them. */
 		if (worker_addon[0]) setenv("PI_DAEMON_ADDON", worker_addon, 1);
+		else unsetenv("PI_DAEMON_ADDON");
 		if (pi_path_is_elf(worker_bin)) {
 			char *args[] = { worker_bin, NULL };
 			execv(worker_bin, args);
@@ -638,6 +642,11 @@ void pi_supervisor_run(const char *node_path, const char *real_bin, const char *
 		if (strlen(addon_path) >= sizeof(worker_addon)) _exit(127);
 		memcpy(worker_addon, addon_path, strlen(addon_path) + 1);
 	}
+	/* Resolved once: after the binary is replaced on disk, /proc/self/exe names the
+	 * deleted inode, while this path names the file now installed there. */
+	supervisor_exe[0] = '\0';
+	ssize_t exe_len = readlink("/proc/self/exe", supervisor_exe, sizeof(supervisor_exe) - 1);
+	supervisor_exe[exe_len > 0 ? exe_len : 0] = '\0';
 
 	worker_cap = pi_parse_int(getenv("PI_DAEMON_MAX"), PI_WORKER_CAP_DEFAULT, 1, PI_WORKER_CAP_MAX);
 	idle_exit_ms = pi_parse_int(getenv("PI_DAEMON_IDLE_MS"), PI_IDLE_EXIT_MS_DEFAULT, 0, 86400000);

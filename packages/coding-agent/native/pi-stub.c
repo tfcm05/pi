@@ -108,12 +108,16 @@ static int copy_path(char *buf, size_t buflen, const char *src) {
 
 /*
  * Runtime paths, in the order every lookup below applies:
- *   1. an explicit env override (PI_NODE, PI_REAL_BIN, PI_STUB_CONFIG)
- *   2. the sidecar `pi-stub.conf` beside this executable, written at install time
- *   3. the path baked in at compile time
- *   4. PATH (node only)
- * Each step is validated before use, so a stale sidecar entry or an uninstalled
- * Node version falls through instead of leaving the entry point unusable.
+ *   1. PI_NODE / PI_REAL_BIN, used as given: a relative PI_NODE or a missing
+ *      PI_REAL_BIN is an error, not a fall-through
+ *   2. the sidecar `pi-stub.conf` beside this executable (or at PI_STUB_CONFIG),
+ *      written at install time; keys node, real_bin, addon
+ *   3. the path baked in at compile time (node, real_bin)
+ *   4. bundle/cli.js, cli.js, pi-real beside this executable (real_bin only)
+ *   5. PATH (node only)
+ * Steps 2-4 are validated before use, so a stale sidecar entry or an uninstalled
+ * Node version falls through instead of leaving the entry point unusable. The
+ * addon path comes only from the sidecar.
  */
 #define PI_STUB_CONFIG_NAME "pi-stub.conf"
 
@@ -431,11 +435,7 @@ static int spawn_daemon(int *lock_fd, char *err, size_t errlen) {
 		unsetenv("PI_DAEMON");
 		char addon[PI_PATH_MAX];
 		addon[0] = '\0';
-		if (stub_config_lookup("addon", addon, sizeof(addon)) == 0 && access(addon, F_OK) == 0) {
-			setenv("PI_DAEMON_ADDON", addon, 1);
-		} else {
-			addon[0] = '\0';
-		}
+		if (stub_config_lookup("addon", addon, sizeof(addon)) != 0 || access(addon, F_OK) != 0) addon[0] = '\0';
 		char node[PI_PATH_MAX];
 		node[0] = '\0';
 		char node_tried[1024] = "";
