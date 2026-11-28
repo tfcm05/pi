@@ -84,7 +84,12 @@ function makeHost() {
 			getShowTerminalProgress: () => false,
 			getShowImages: () => false,
 			getImageWidthCells: () => undefined,
-			getShowCacheMissNotices: () => false,
+			getNotices: () => ({
+				cacheMisses: false,
+				cacheWarming: false,
+				compactionCosts: false,
+				reasoningDrops: false,
+			}),
 			getDoubleEscapeAction: () => "none",
 		},
 		programStatus: { handleEvent: () => {}, setBlocked: () => {} },

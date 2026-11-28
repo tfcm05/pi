@@ -123,7 +123,6 @@ export function showSettingsSelector(host: InteractiveSelectorsHost): void {
 				doubleEscapeAction: host.settingsManager.getDoubleEscapeAction(),
 				treeFilterMode: host.settingsManager.getTreeFilterMode(),
 				showHardwareCursor: host.settingsManager.getShowHardwareCursor(),
-				showCacheMissNotices: host.settingsManager.getShowCacheMissNotices(),
 				defaultProjectTrust: host.settingsManager.getDefaultProjectTrust(),
 				editorPaddingX: host.settingsManager.getEditorPaddingX(),
 				outputPad: host.settingsManager.getOutputPad(),
@@ -137,6 +136,7 @@ export function showSettingsSelector(host: InteractiveSelectorsHost): void {
 				fullscreenCopyOnSelect: host.settingsManager.getFullscreenCopyOnSelect(),
 				fullscreenWheelScrollLines: host.settingsManager.getFullscreenWheelScrollLines(),
 				warnings: host.settingsManager.getWarnings(),
+				notices: host.settingsManager.getNotices(),
 			},
 			{
 				onAutoCompactChange: (enabled) => {
@@ -223,8 +223,9 @@ export function showSettingsSelector(host: InteractiveSelectorsHost): void {
 					host.settingsManager.setMermaidRenderingMode(mode);
 					host.ui.invalidate();
 				},
-				onShowCacheMissNoticesChange: (shown) => {
-					host.settingsManager.setShowCacheMissNotices(shown);
+				onNoticeChange: (key, shown) => {
+					host.settingsManager.setNotice(key, shown);
+					// Cache miss, cache warming and compaction notices are derived when the transcript renders.
 					rebuildChatFromMessages(host);
 				},
 				onQuietStartupChange: (quiet) => {

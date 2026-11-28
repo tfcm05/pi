@@ -201,6 +201,7 @@ export function addMessageToChat(host: InteractiveRenderHost, message: AgentMess
 				message.cancelled,
 				message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
 				message.fullOutputPath,
+				message.fullOutputError,
 			);
 			host.chatContainer.addChild(component);
 			break;
@@ -324,7 +325,7 @@ export function renderSessionItems(host: InteractiveRenderHost,
 	const renderedPendingTools = new Map<string, ToolExecutionComponent>();
 	// Cache misses are not persisted, unlike successful cache-warming usage.
 	// Re-derive them and inject them after the assistant messages that paid for them.
-	const cacheMisses = host.settingsManager.getShowCacheMissNotices()
+	const cacheMisses = host.settingsManager.getNotices().cacheMisses
 		? host.sessionManager.collectCachedCacheMisses(host.session.modelRuntime)
 		: new Map<AssistantMessage, CacheMiss>();
 
@@ -593,7 +594,7 @@ interface CacheWarmingNotice {
 const cacheWarmingNotices = new WeakMap<object, CacheWarmingNotice>();
 
 export function addCacheWarmingUsage(host: InteractiveRenderHost, entry: UsageEntry): void {
-	if (!host.settingsManager.getShowCacheMissNotices()) return;
+	if (!host.settingsManager.getNotices().cacheWarming) return;
 	// Back-to-back warms collapse into one line with the cumulative cost.
 	const previous = cacheWarmingNotices.get(host);
 	if (previous && host.chatContainer.children.at(-1) === previous.component && previous.note === entry.note) {
@@ -613,7 +614,7 @@ export function addCacheWarmingUsage(host: InteractiveRenderHost, entry: UsageEn
  * from persisted summary usage and is not stored as a separate session entry.
  */
 export function addCompactionCostNotice(host: InteractiveRenderHost, notice: CompactionCostNotice): void {
-	if (!host.settingsManager.getShowCacheMissNotices()) return;
+	if (!host.settingsManager.getNotices().compactionCosts) return;
 
 	const { usage } = notice;
 	const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
@@ -642,7 +643,7 @@ export function countDroppedThinkingBlocks(message: AssistantMessage): number {
 }
 
 export function maybeShowThinkingDropNotice(host: InteractiveRenderHost, message: AssistantMessage): void {
-	if (!host.settingsManager.getShowCacheMissNotices()) return;
+	if (!host.settingsManager.getNotices().reasoningDrops) return;
 
 	const droppedCount = countDroppedThinkingBlocks(message);
 	if (droppedCount === 0) return;
@@ -677,7 +678,7 @@ export function maybeShowThinkingDropNotice(host: InteractiveRenderHost, message
  * a model switch, or an idle gap past the cache TTL.
  */
 export function maybeShowCacheMissNotice(host: InteractiveRenderHost, message: AssistantMessage): void {
-	if (!host.settingsManager.getShowCacheMissNotices()) return;
+	if (!host.settingsManager.getNotices().cacheMisses) return;
 
 	// Entries don't contain `message` yet: message_end fires before persistence.
 	const miss = host.sessionManager.detectCacheMissForMessage(message, host.session.modelRuntime);

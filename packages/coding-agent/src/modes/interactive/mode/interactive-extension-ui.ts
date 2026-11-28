@@ -20,7 +20,7 @@ import { ExtensionEditorComponent } from "../components/editors/extension-editor
 import { ExtensionInputComponent } from "../components/editors/extension-input.ts";
 import { ThemedText } from "../components/render/themed-text.ts";
 import { ExtensionSelectorComponent } from "../components/selectors/extension-selector.ts";
-import type { BlockedStatus } from "../program-status-reporter.ts";
+import { type BlockedStatus, dialogBlockedStatus } from "../program-status-reporter.ts";
 import {
 	isExpandable,
 } from "./interactive-shared.ts";
@@ -436,7 +436,7 @@ export function showExtensionSelector(host: InteractiveExtensionUiHost,
 	title: string,
 	options: string[],
 	opts?: ExtensionUIDialogOptions,
-	blocked: BlockedStatus = { kind: "question", message: title },
+	blocked: BlockedStatus = dialogBlockedStatus(opts?.blockedKind ?? "question", title),
 ): Promise<string | undefined> {
 	return new Promise((resolve) => {
 		if (opts?.signal?.aborted) {
@@ -473,10 +473,13 @@ export async function showExtensionConfirm(host: InteractiveExtensionUiHost,
 	message: string,
 	opts?: ExtensionUIDialogOptions,
 ): Promise<boolean> {
-	const result = await showExtensionSelector(host, `${title}\n${message}`, ["Yes", "No"], opts, {
-		kind: "permission",
-		message: title,
-	});
+	const result = await showExtensionSelector(
+		host,
+		`${title}\n${message}`,
+		["Yes", "No"],
+		opts,
+		dialogBlockedStatus(opts?.blockedKind ?? "permission", title),
+	);
 	return result === "Yes";
 }
 
@@ -523,7 +526,7 @@ export function showExtensionInput(host: InteractiveExtensionUiHost,
 			() => finish(undefined),
 			{ tui: host.ui, timeout: opts?.timeout },
 		);
-		pushExtensionDialog(host, input, { kind: "question", message: title });
+		pushExtensionDialog(host, input, dialogBlockedStatus(opts?.blockedKind ?? "question", title));
 	});
 }
 
@@ -546,7 +549,7 @@ export function showExtensionEditor(host: InteractiveExtensionUiHost, title: str
 			undefined,
 			host.settingsManager.getExternalEditorCommand(),
 		);
-		pushExtensionDialog(host, editor, { kind: "question", message: title });
+		pushExtensionDialog(host, editor, dialogBlockedStatus("question", title));
 	});
 }
 

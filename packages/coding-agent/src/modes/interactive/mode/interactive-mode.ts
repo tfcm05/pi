@@ -109,6 +109,7 @@ import { ToolExecutionComponent } from "../components/messages/tool-execution.ts
 
 import { refreshModelCatalogs } from "../view/model-catalog-refresh.ts";
 import { getModelSearchText } from "../view/model-search.ts";
+import { ProgramResumeReporter } from "../program-resume-reporter.ts";
 import { ProgramStatusReporter } from "../program-status-reporter.ts";
 import { StreamingContentCoalescer } from "../view/streaming-content-coalesce.ts";
 import {
@@ -136,6 +137,7 @@ import {
 	formatLoginProviderCompletionDescription,
 	getLoginProviderCompletionOptions,
 	getLoginProviderSearchText,
+	getProgramResumeCommand,
 } from "./interactive-shared.ts";
 
 import * as hostOps from "./interactive-controller.ts";
@@ -284,6 +286,9 @@ export class InteractiveMode {
 		() => this.sessionManager.getSessionName(),
 	);
 
+	/** Reports how to resume the session to terminals that support OSC 7577. Undefined without a token. */
+	readonly programResume: ProgramResumeReporter | undefined;
+
 	installChangeWarningShown = false;
 
 	// Extension UI state
@@ -355,6 +360,14 @@ export class InteractiveMode {
 		});
 		this.ui = createInteractiveTuiReference(() => this.renderer);
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
+		// Only with a terminal token: without one the terminal cannot verify reports and would ignore them.
+		this.programResume = options.programResumeToken
+			? new ProgramResumeReporter(
+					options.programResumeToken,
+					() => this.ui.terminal,
+					() => getProgramResumeCommand(this.sessionManager, options.programResumeFlags ?? []),
+				)
+			: undefined;
 		this.headerContainer = new Container();
 		this.loadedResourcesContainer = new Container();
 		this.chatContainer = new TranscriptContainer();
@@ -744,6 +757,7 @@ export class InteractiveMode {
 		this.ui.start();
 		this.isInitialized = true;
 		this.programStatus.report();
+		this.programResume?.report();
 		hostOps.ensurePngTranscoder(this);
 
 		this.themeController.applyFromSettings();

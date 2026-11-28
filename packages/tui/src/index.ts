@@ -128,6 +128,14 @@ export { getNativeClipboard, type NativeClipboard } from "./terminal/native-plat
 export { oklabToOkhslLightness } from "./render/oklab.ts";
 // Program status reporting (OSC 7501)
 export { formatProgramStatus, type ProgramStatus } from "./terminal/program-status.ts";
+// Program resume reporting (OSC 7577)
+export {
+	formatProgramResume,
+	formatProgramResumeClear,
+	type ProgramResumeCommand,
+	type ProgramResumeSender,
+	takeProgramResumeToken,
+} from "./terminal/program-resume.ts";
 export { componentParent, linkComponentParent } from "./render/component-tree.ts";
 export { markAlwaysDirty, markComponentDirty } from "./render/render-context.ts";
 // Input buffering for batch splitting

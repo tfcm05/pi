@@ -17,6 +17,7 @@ import type {
 	FullscreenExitOutput,
 	MermaidRenderingMode,
 	PackageSource,
+	NoticeSettings,
 	QuietStartup,
 	Settings,
 	ThinkingBudgetsSettings,
@@ -41,6 +42,7 @@ export type {
 	QuietStartup,
 	RetrySettings,
 	Settings,
+	NoticeSettings,
 	TerminalSettings,
 	ThinkingBudgetsSettings,
 	TransportSetting,
@@ -407,6 +409,20 @@ export class SettingsManager {
 			settings.transport = settings.websockets ? "websocket" : "sse";
 			delete settings.websockets;
 		}
+
+		// Migrate showCacheMissNotices -> notices.*; keys already set in notices win
+		if (typeof settings.showCacheMissNotices === "boolean") {
+			const shown = settings.showCacheMissNotices;
+			const notices = typeof settings.notices === "object" && settings.notices !== null ? settings.notices : {};
+			settings.notices = {
+				cacheMisses: shown,
+				cacheWarming: shown,
+				compactionCosts: shown,
+				reasoningDrops: shown,
+				...notices,
+			};
+		}
+		delete settings.showCacheMissNotices;
 
 		// Migrate old skills object format to new array format
 		if (
@@ -916,8 +932,9 @@ export class SettingsManager {
 		return this.settings.hideThinkingBlock ?? SETTINGS_DEFAULTS.hideThinkingBlock;
 	}
 
-	getShowCacheMissNotices(): boolean {
-		return this.settings.showCacheMissNotices ?? SETTINGS_DEFAULTS.showCacheMissNotices;
+	/** Which transcript notices to show, with defaults filled in. */
+	getNotices(): Required<NoticeSettings> {
+		return { ...SETTINGS_DEFAULTS.notices, ...this.settings.notices };
 	}
 
 	getExternalEditorCommand(): string {
@@ -938,9 +955,10 @@ export class SettingsManager {
 		this.save();
 	}
 
-	setShowCacheMissNotices(show: boolean): void {
-		this.globalSettings.showCacheMissNotices = show;
-		this.markModified("showCacheMissNotices");
+	/** Show or hide one transcript notice. Writes only that key, so the other notices keep following their defaults. */
+	setNotice(key: keyof NoticeSettings, shown: boolean): void {
+		this.globalSettings.notices = { ...this.globalSettings.notices, [key]: shown };
+		this.markModified("notices", key);
 		this.save();
 	}
 

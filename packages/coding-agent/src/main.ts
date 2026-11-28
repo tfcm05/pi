@@ -10,7 +10,7 @@ import type { AgentSessionRuntimeDiagnostic } from "./shared/view/diagnostics.ts
 import { isTruthyEnvFlag } from "./utils/process/env.ts";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "pi-ai";
-import { setCapabilityOverrides } from "pi-tui";
+import { setCapabilityOverrides, takeProgramResumeToken } from "pi-tui";
 import chalk from "chalk";
 import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/input/args.ts";
 import {
@@ -583,6 +583,10 @@ export async function main(args: string[], options?: MainOptions) {
 		installPerfProbePrinter();
 	}
 	resetTimings();
+	// Taken before anything starts a child process: host reports its own resume command, and shells, editors
+	// and extension processes it starts must not replace it or register commands that later run with the
+	// user's rights (OSC 7577).
+	const programResumeToken = takeProgramResumeToken();
 	// Commands and startup selectors can load user-authored themes before runtime creation.
 	const themeMod = await ensureThemeApi();
 	const { validateThemeJson } = await import("./ui-kit/theme/theme-schema.ts");
@@ -982,6 +986,8 @@ export async function main(args: string[], options?: MainOptions) {
 			verbose: parsed.verbose,
 			tuiMode: parsed.tuiMode,
 			initialThemeSetting: parsed.useTheme,
+			programResumeToken,
+			programResumeFlags: parsed.resumeFlags,
 		});
 		if (startupBenchmark) {
 			await interactiveMode.init();

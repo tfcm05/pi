@@ -146,6 +146,8 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 			break;
 
 		case "message_start":
+			// The first message may be what gives the session a file to resume.
+			host.programResume?.reportIfNone();
 			if (event.message.role === "custom") {
 				addMessageToChat(host, event.message);
 				host.ui.requestRender();
@@ -322,6 +324,7 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 			break;
 
 		case "agent_settled":
+			host.programResume?.reportIfNone();
 			await checkShutdownRequested(host);
 			break;
 

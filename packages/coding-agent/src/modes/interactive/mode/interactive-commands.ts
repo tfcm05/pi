@@ -461,6 +461,7 @@ export async function handleBashCommand(host: InteractiveCommandsHost, command: 
 			result.cancelled,
 			result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
 			result.fullOutputPath,
+			result.fullOutputError,
 		);
 
 		// Record the result in session
@@ -501,6 +502,7 @@ export async function handleBashCommand(host: InteractiveCommandsHost, command: 
 				result.cancelled,
 				result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
 				result.fullOutputPath,
+				result.fullOutputError,
 			);
 		}
 	} catch (error) {
@@ -794,6 +796,7 @@ export async function rebindCurrentSession(host: InteractiveCommandsHost, option
 	host.unsubscribe?.();
 	host.unsubscribe = undefined;
 	host.programStatus.reset();
+	host.programResume?.report();
 	applyRuntimeSettings(host);
 
 	if (options.renderBeforeBind) {

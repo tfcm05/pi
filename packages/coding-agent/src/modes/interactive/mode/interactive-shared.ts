@@ -2,7 +2,7 @@ import type { AgentSessionRuntimeDiagnostic } from "../../../shared/view/diagnos
 import * as fs from "node:fs";
 import type { AgentMessage } from "pi-agent-core";
 import type { ImageContent, Model, Usage } from "pi-ai";
-import { fuzzyFilter } from "pi-tui";
+import { fuzzyFilter, type ProgramResumeCommand } from "pi-tui";
 import type { AutocompleteItem, Component, EditorComponent, TUI, Terminal } from "pi-tui";
 import { defaultModelPerProvider } from "../../../models/catalog/model-resolver.ts";
 import { SessionManager } from "../../../persistence/session-manager.ts";
@@ -11,6 +11,7 @@ import type { AgentSession } from "../../../session/agent/agent-session.ts";
 import type { TuiMode } from "../../../settings/settings-manager.ts";
 import { theme } from "../../../ui-kit/theme/theme.ts";
 import { APP_NAME } from "../../../utils/storage/config.ts";
+import { canonicalizePath } from "../../../utils/storage/paths.ts";
 import type { StatusIndicator } from "../components/chrome/status-indicator.ts";
 import { ThemedText } from "../components/render/themed-text.ts";
 import { formatAuthSelectorProviderType } from "../components/selectors/oauth-selector.ts";
@@ -160,8 +161,11 @@ export function quoteIfNeeded(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-export function formatResumeCommand(sessionManager: SessionManager): string | undefined {
-	if (!process.stdout.isTTY) return undefined;
+/**
+ * Arguments that open the session in a new process, or undefined while the session has no file to open.
+ * Both the copyable resume command and the OSC 7577 report are built from these.
+ */
+export function getResumeArgs(sessionManager: SessionManager): string[] | undefined {
 	if (!sessionManager.isPersisted()) return undefined;
 
 	const sessionFile = sessionManager.getSessionFile();
@@ -169,10 +173,34 @@ export function formatResumeCommand(sessionManager: SessionManager): string | un
 
 	const args = [APP_NAME];
 	if (!sessionManager.usesDefaultSessionDir()) {
-		args.push("--session-dir", quoteIfNeeded(sessionManager.getSessionDir()));
+		args.push("--session-dir", sessionManager.getSessionDir());
 	}
 	args.push("--session", sessionManager.getSessionId());
-	return args.join(" ");
+	return args;
+}
+
+export function formatResumeCommand(sessionManager: SessionManager): string | undefined {
+	if (!process.stdout.isTTY) return undefined;
+	return getResumeArgs(sessionManager)?.map(quoteIfNeeded).join(" ");
+}
+
+/**
+ * The command a terminal runs to bring this session back (OSC 7577): the command printed on exit plus the
+ * restriction and resource flags the host session was started with, run in the session's directory. Undefined,
+ * so the terminal clears it, when there is no session file, or when flags were typed in another directory than
+ * the session's: a relative path in them would point elsewhere, and a session without its restrictions must not
+ * come back.
+ */
+export function getProgramResumeCommand(
+	sessionManager: SessionManager,
+	resumeFlags: readonly string[],
+): ProgramResumeCommand | undefined {
+	const argv = getResumeArgs(sessionManager);
+	if (!argv) return undefined;
+	const cwd = sessionManager.getCwd();
+	// host never changes its working directory, so it is still the one the flags were typed in.
+	if (resumeFlags.length > 0 && canonicalizePath(cwd) !== canonicalizePath(process.cwd())) return undefined;
+	return { argv: [...argv, ...resumeFlags], cwd };
 }
 
 export function hasDefaultModelProvider(providerId: string): providerId is keyof typeof defaultModelPerProvider {
@@ -262,5 +290,12 @@ export interface InteractiveModeOptions {
 	initialThemeSetting?: string;
 	/** Terminal implementation. Defaults to the current process terminal. */
 	terminal?: Terminal;
+	/**
+	 * Token the terminal set in `OSC7577_TOKEN`, taken out of the environment before any child process starts.
+	 * When set, host tells the terminal how to resume the session after the terminal restarts.
+	 */
+	programResumeToken?: string;
+	/** Restriction and resource flags as typed (`Args.resumeFlags`), repeated in the OSC 7577 resume command. */
+	programResumeFlags?: readonly string[];
 }
 

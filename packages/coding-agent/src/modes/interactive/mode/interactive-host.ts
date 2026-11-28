@@ -26,6 +26,7 @@ import type { AssistantMessageComponent } from "../components/messages/assistant
 import type { BashExecutionComponent } from "../components/messages/bash-execution.ts";
 import type { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
 import type { ThemedText } from "../components/render/themed-text.ts";
+import type { ProgramResumeReporter } from "../program-resume-reporter.ts";
 import type { ProgramStatusReporter } from "../program-status-reporter.ts";
 import type { InteractiveThemeController } from "../theme-controller.ts";
 import type { StreamingContentCoalescer } from "../view/streaming-content-coalesce.ts";
@@ -199,6 +200,9 @@ readonly agent: Agent;
 	pendingUserInputs: string[];
 
 	prefixAutocompleteDescription(description: string | undefined, sourceInfo?: SourceInfo): string | undefined;
+
+	/** Reports how to resume the session to terminals that support OSC 7577. Undefined without a token. */
+	readonly programResume: ProgramResumeReporter | undefined;
 
 	/** Reports working, blocked, done, and error states to terminals that support OSC 7501. */
 	readonly programStatus: ProgramStatusReporter;
@@ -510,6 +514,7 @@ export type InteractiveLifecycleHost = Pick<
 	| "pendingMessagesContainer"
 	| "pendingTools"
 	| "pendingUserInputs"
+	| "programResume"
 	| "programStatus"
 	| "renderer"
 	| "runtimeHost"
@@ -597,6 +602,7 @@ export type InteractiveSelectorsHost = Pick<
 	| "pendingMessagesContainer"
 	| "pendingTools"
 	| "pendingUserInputs"
+	| "programResume"
 	| "programStatus"
 	| "renderer"
 	| "runtimeHost"
@@ -686,6 +692,7 @@ export type InteractiveEventHost = Pick<
 	| "pendingMessagesContainer"
 	| "pendingTools"
 	| "pendingUserInputs"
+	| "programResume"
 	| "programStatus"
 	| "renderer"
 	| "retryEscapeHandler"
@@ -778,6 +785,7 @@ export type InteractiveCommandsHost = Pick<
 	| "pendingMessagesContainer"
 	| "pendingTools"
 	| "pendingUserInputs"
+	| "programResume"
 	| "programStatus"
 	| "renderer"
 	| "retryEscapeHandler"
@@ -872,6 +880,7 @@ export type InteractiveEditorHost = Pick<
 	| "pendingMessagesContainer"
 	| "pendingTools"
 	| "pendingUserInputs"
+	| "programResume"
 	| "programStatus"
 	| "renderer"
 	| "retryEscapeHandler"

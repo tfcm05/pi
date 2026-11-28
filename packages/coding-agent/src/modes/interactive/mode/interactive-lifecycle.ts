@@ -156,6 +156,8 @@ export async function shutdown(host: InteractiveLifecycleHost, options?: { fromS
 	// This prevents escape sequences from leaking to the parent shell over slow SSH.
 	host.themeController.disableAutoSync();
 	await host.ui.terminal.drainInput(1000);
+	// The user ended host, so the terminal must not bring it back. Signal shutdowns above keep the command.
+	host.programResume?.clear();
 
 	stop(host);
 	// Key handlers start this function without awaiting it; the interactive loop waits
@@ -290,6 +292,7 @@ export function handleCtrlZ(host: InteractiveLifecycleHost): void {
 		clearInterval(suspendKeepAlive);
 		process.removeListener("SIGINT", ignoreSigint);
 		host.ui.start();
+		host.programResume?.reportAgain();
 		host.ui.requestRender(true);
 	});
 
