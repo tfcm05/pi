@@ -30,6 +30,8 @@ const nodeStrip = join(here, "fixtures", "node-strip.sh");
 const frameTestPath = join(pkgDir, "dist", "pi-protocol-frame-test");
 const lifecycleTestPath = join(pkgDir, "dist", "pi-supervisor-lifecycle-test");
 const confStubPath = join(pkgDir, "dist", "pi-stub-noconf");
+/** The version baked into the stub at compile time; build:offline passes package.json's value. */
+const pkgVersion = (JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as { version: string }).version;
 // Tests drive dist/pi-stub with test/fixtures/stub-daemon-cli.ts via PI_REAL_BIN
 // and PI_NODE (test/fixtures/node-strip.sh), not dist/cli.js or the official bundle.
 
@@ -159,7 +161,7 @@ before(async () => {
 		"-Wextra",
 		"-Werror",
 		"-O2",
-		`-DPI_VERSION=${JSON.stringify("1.5.0")}`,
+		`-DPI_VERSION=${JSON.stringify(pkgVersion)}`,
 		`-DPI_REAL_BIN_DEFAULT=${JSON.stringify("")}`,
 		`-DPI_NODE_DEFAULT=${JSON.stringify("")}`,
 		"-o",
@@ -193,18 +195,18 @@ test("stub answers --version and -v without execing the JS CLI", async () => {
 	const marker = join(dir, "marker.txt");
 	const version = await runStub(dir, ["--version"], { env: { PI_TEST_MARKER: marker } });
 	assert.equal(version.code, 0);
-	assert.equal(version.stdout, "1.5.0\n");
+	assert.equal(version.stdout, `${pkgVersion}\n`);
 	assert.equal(version.stderr, "");
 	assert.equal(existsSync(marker), false);
 
 	const short = await runStub(dir, ["-v"], { env: { PI_TEST_MARKER: marker } });
 	assert.equal(short.code, 0);
-	assert.equal(short.stdout, "1.5.0\n");
+	assert.equal(short.stdout, `${pkgVersion}\n`);
 	assert.equal(existsSync(marker), false);
 
 	const both = await runStub(dir, ["--version", "-v"], { env: { PI_TEST_MARKER: marker } });
 	assert.equal(both.code, 0);
-	assert.equal(both.stdout, "1.5.0\n");
+	assert.equal(both.stdout, `${pkgVersion}\n`);
 	assert.equal(existsSync(marker), false);
 });
 
@@ -1050,7 +1052,7 @@ test("stub forwards --version when cwd is deleted", async () => {
 	});
 	assert.equal(result.code, 0, result.stderr);
 	assert.equal(existsSync(marker), true);
-	assert.notEqual(result.stdout, "1.5.0\n");
+	assert.notEqual(result.stdout, `${pkgVersion}\n`);
 	const payload = JSON.parse(result.stdout.trim()) as { argv: string[] };
 	assert.deepEqual(payload.argv, ["--version"]);
 });
