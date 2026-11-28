@@ -8,6 +8,8 @@ import type { TruncationResult } from "../truncate.ts";
 export interface BashToolDetails {
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
+	/** Why the full output could not be saved to a temp file, when it could not. */
+	fullOutputError?: string;
 }
 
 /** Details of a completed edit call. */
