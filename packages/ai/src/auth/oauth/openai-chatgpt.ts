@@ -50,18 +50,33 @@ function randomValue(): string {
 	return randomBytes(32).toString("base64url");
 }
 
-function authorizationResultFromCallback(url: URL, expectedState: string): AuthorizationResult {
+function authorizationResultFromCallback(
+	url: URL,
+	expectedState: string,
+	fallbackClientId: string | undefined,
+): AuthorizationResult {
 	const code = url.searchParams.get("code");
 	if (!code) throw new Error("Missing authorization code");
 	const state = url.searchParams.get("state");
 	if (!state) throw new Error("Missing OAuth state");
 	if (state !== expectedState) throw new Error("OAuth state mismatch");
-	const clientId = url.searchParams.get("client_id")?.trim();
+	// Only a new registration reports the issued client ID. A returning sign-in may omit it,
+	// in which case the ID saved with this account's registration is the one to exchange with;
+	// a different ID means the browser answered for another registration, which must not replace it.
+	const returned = url.searchParams.get("client_id")?.trim();
+	if (returned && fallbackClientId && returned !== fallbackClientId) {
+		throw new Error("OpenAI OAuth callback returned a different client ID than this account's registration");
+	}
+	const clientId = returned || fallbackClientId;
 	if (!clientId) throw new Error("OpenAI OAuth registration callback did not contain an issued client ID");
 	return { code, clientId };
 }
 
-function authorizationResultFromManualInput(input: string, expectedState: string): AuthorizationResult {
+function authorizationResultFromManualInput(
+	input: string,
+	expectedState: string,
+	fallbackClientId: string | undefined,
+): AuthorizationResult {
 	let url: URL;
 	try {
 		url = new URL(input.trim());
@@ -74,7 +89,7 @@ function authorizationResultFromManualInput(input: string, expectedState: string
 	}
 	const error = url.searchParams.get("error");
 	if (error) throw new Error(`ChatGPT authorization failed: ${error}`);
-	return authorizationResultFromCallback(url, expectedState);
+	return authorizationResultFromCallback(url, expectedState, fallbackClientId);
 }
 
 function sendHtml(response: ServerResponse, status: number, body: string): void {
@@ -82,7 +97,7 @@ function sendHtml(response: ServerResponse, status: number, body: string): void 
 	response.end(body);
 }
 
-function startCallbackServer(expectedState: string): Promise<CallbackServer> {
+function startCallbackServer(expectedState: string, fallbackClientId: string | undefined): Promise<CallbackServer> {
 	return new Promise((resolve, reject) => {
 		let resolveResult!: (result: AuthorizationResult) => void;
 		let rejectResult!: (error: Error) => void;
@@ -108,7 +123,7 @@ function startCallbackServer(expectedState: string): Promise<CallbackServer> {
 
 				let authorizationResult: AuthorizationResult;
 				try {
-					authorizationResult = authorizationResultFromCallback(url, expectedState);
+					authorizationResult = authorizationResultFromCallback(url, expectedState, fallbackClientId);
 				} catch (error) {
 					const message = error instanceof Error ? error.message : "Invalid callback";
 					sendHtml(response, 400, oauthErrorHtml(message));
@@ -240,17 +255,20 @@ async function loginOpenAIChatGPT(
 	const nonce = randomValue();
 	// Without this server, the browser's callback would reach whatever else holds the port (another
 	// pending login or the Codex CLI), which rejects it as a state mismatch. Fail with a clear error instead.
-	const callback = await startCallbackServer(state).catch((error: unknown) => {
+	const issuedClientId = options?.issuedClientId?.trim();
+	const callback = await startCallbackServer(state, issuedClientId).catch((error: unknown) => {
 		if (!(error instanceof Error && "code" in error && error.code === "EADDRINUSE")) throw error;
 		throw new Error(
 			`Port ${CALLBACK_PORT} is in use, probably by an unfinished login in another pi session or by the Codex CLI. Cancel that login and try again.`,
 		);
 	});
 
-	const authorizationUrl = new URL(AUTHORIZE_URL);
-	authorizationUrl.search = new URLSearchParams({
-		client_id: DYNAMIC_CLIENT_ID,
-		agent_name_hint: options?.agentName ?? AGENT_NAME_HINT,
+	// `dynamic_agent_client` registers a new client on every request, so reusing the ID an
+	// earlier sign-in was issued keeps this account's registration instead of piling up new
+	// ones. OpenAI expects `agent_name_hint` only on that first registration, and the name is
+	// already fixed by then.
+	const authorizationParams: Record<string, string> = {
+		client_id: issuedClientId || DYNAMIC_CLIENT_ID,
 		ext_agent_host_id: hostId,
 		response_type: "code",
 		redirect_uri: REDIRECT_URI,
@@ -260,7 +278,10 @@ async function loginOpenAIChatGPT(
 		code_challenge: challenge,
 		code_challenge_method: "S256",
 		nonce,
-	}).toString();
+	};
+	if (!issuedClientId) authorizationParams.agent_name_hint = options?.agentName ?? AGENT_NAME_HINT;
+	const authorizationUrl = new URL(AUTHORIZE_URL);
+	authorizationUrl.search = new URLSearchParams(authorizationParams).toString();
 	interaction.notify({
 		type: "auth_url",
 		url: authorizationUrl.toString(),
@@ -276,7 +297,7 @@ async function loginOpenAIChatGPT(
 			placeholder: REDIRECT_URI,
 			signal: AbortSignal.any([manualAbort.signal, interaction.signal]),
 		})
-		.then((input) => authorizationResultFromManualInput(input, state));
+		.then((input) => authorizationResultFromManualInput(input, state, issuedClientId));
 
 	try {
 		const result = await Promise.race([callback.result, manualCode]);

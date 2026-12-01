@@ -215,6 +215,13 @@ export interface LoginOptions {
 	 * Codex originator. Defaults to pi's own name.
 	 */
 	agentName?: string;
+	/**
+	 * Client ID an earlier sign-in already had issued for this account, recovered from
+	 * the stored credential. OpenAI's dynamic registration treats `dynamic_agent_client`
+	 * as a one-time entrypoint, so a later sign-in must reuse the issued ID and drop
+	 * `agent_name_hint`; without this the flow registers again on every login.
+	 */
+	issuedClientId?: string;
 }
 
 /**
