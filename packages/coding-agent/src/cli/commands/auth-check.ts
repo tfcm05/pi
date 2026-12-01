@@ -1,7 +1,6 @@
 import type { CredentialStore } from "pi-ai";
 import { resolveCliModel } from "../../models/catalog/model-resolver.ts";
 import { ModelRuntime } from "../../models/routing/model-runtime.ts";
-import { InMemoryModelsStore } from "pi-ai";
 import type { Args } from "../input/args.ts";
 import { AuthCommandError, getAuthCredential, validateAuthCommandArgs } from "./auth-command.ts";
 
@@ -66,8 +65,6 @@ export async function getProviderCredential(
 export async function createAuthCheckModelRuntime(credentials: CredentialStore): Promise<ModelRuntime> {
 	return ModelRuntime.create({
 		credentials,
-		modelsStore: new InMemoryModelsStore(),
-		allowModelNetwork: false,
 		refreshOnCreate: false,
 	});
 }

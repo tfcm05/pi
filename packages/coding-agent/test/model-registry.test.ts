@@ -11,7 +11,7 @@ import { ModelRegistry } from "../src/models/catalog/model-registry.ts";
 import { ModelRuntime } from "../src/models/routing/model-runtime.ts";
 
 async function makeRegistry(): Promise<ModelRegistry> {
-	const runtime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
+	const runtime = await ModelRuntime.create({ modelsPath: null });
 	return new ModelRegistry(runtime);
 }
 

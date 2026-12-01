@@ -19,7 +19,6 @@ import type {
 	LoginOptions,
 	ProviderAuth,
 } from "./auth/types.ts";
-import { InMemoryModelsStore, type ModelsStore, type ModelsStoreEntry } from "./models-store.ts";
 import type {
 	AnyModel,
 	Api,
@@ -74,8 +73,6 @@ export { ModelsError, type ModelsErrorCode } from "./auth/resolve.ts";
 export { getModelType, isModelType } from "./utils/catalog/model-operations.ts";
 
 export interface ModelsPublication {
-	/** Provider-selected persisted catalog. Omit to leave storage unchanged; null deletes it. */
-	persist?: ModelsStoreEntry | null;
 	/** Optional synchronous update of provider-private in-memory catalog state. */
 	update?: () => void;
 }
@@ -83,17 +80,13 @@ export interface ModelsPublication {
 export interface RefreshModelsContext {
 	/** Effective configured credential. OAuth credentials are refreshed before network access. */
 	credential?: Credential;
-	/** Immutable provider-scoped catalog snapshot captured before this refresh phase. */
-	stored?: Readonly<ModelsStoreEntry>;
 	/**
-	 * Generation-checked publication. Persistence policy remains provider-owned;
-	 * the update runs synchronously only after the selected persistence mutation.
+	 * Generation-checked publication of provider-private in-memory catalog state.
+	 * Returns false when a newer refresh superseded this one.
 	 */
 	publish(publication: ModelsPublication): Promise<boolean>;
 	/** False during offline/cache-only initialization. */
 	allowNetwork: boolean;
-	/** Bypass provider freshness checks and fetch immediately when network access is allowed. */
-	force?: boolean;
 	/** Always present, including when the public refresh caller omits its optional signal. */
 	signal: AbortSignal;
 	/**
@@ -107,8 +100,6 @@ export interface ModelsRefreshOptions {
 	allowNetwork?: boolean;
 	/** Restrict refresh to these provider IDs. Unknown and static providers are ignored. */
 	providers?: readonly string[];
-	/** Bypass provider freshness checks and fetch immediately when network access is allowed. */
-	force?: boolean;
 	signal?: AbortSignal;
 }
 
@@ -134,11 +125,6 @@ const KNOWN_MODEL_TYPES: Record<ModelType, true> = { chat: true, image: true, cl
 /** Models from stores and remote sources may have types that only newer versions know. */
 function hasKnownModelType(model: AnyModel): boolean {
 	return Object.hasOwn(KNOWN_MODEL_TYPES, getModelType(model));
-}
-
-/** Drops stored models whose type this version does not know. */
-function withKnownModelTypes(entry: ModelsStoreEntry): ModelsStoreEntry {
-	return { ...entry, models: entry.models.filter(hasKnownModelType) };
 }
 
 /** Any model a provider with chat APIs `TApi` can list. */
@@ -188,10 +174,10 @@ export interface Provider<TApi extends Api = Api> {
 	getAllModels?(): readonly ProviderModel<TApi>[];
 
 	/**
-	 * Dynamic providers only: restore `context.stored` and optionally fetch a newer list using
-	 * the effective credential. Implementations retain their previous list on failure, publish
-	 * persistence and synchronous state changes through `context.publish()`, and honor the
-	 * shared abort signal for blocking work.
+	 * Dynamic providers only: optionally fetch a new model list using the effective
+	 * credential. Implementations retain their previous list on failure, publish
+	 * synchronous state changes through `context.publish()`, and honor the shared
+	 * abort signal for blocking work.
 	 */
 	refreshModels?(context: RefreshModelsContext): Promise<void>;
 
@@ -375,7 +361,6 @@ export interface MutableModels extends Models {
 
 export interface CreateModelsOptions {
 	credentials?: CredentialStore;
-	modelsStore?: ModelsStore;
 	authContext?: AuthContext;
 	/** Default identity of every request; a request's `identity` overrides it field by field. */
 	identity?: ClientIdentity;
@@ -384,7 +369,6 @@ export interface CreateModelsOptions {
 class ModelsImpl implements MutableModels {
 	private providers = new Map<string, Provider>();
 	private credentials: CredentialStore;
-	private modelsStore: ModelsStore;
 	private authContext: AuthContext;
 	private identity: ClientIdentity | undefined;
 	private refreshGenerations = new Map<string, number>();
@@ -393,7 +377,6 @@ class ModelsImpl implements MutableModels {
 
 	constructor(options?: CreateModelsOptions) {
 		this.credentials = options?.credentials ?? new InMemoryCredentialStore();
-		this.modelsStore = options?.modelsStore ?? new InMemoryModelsStore();
 		this.authContext = options?.authContext ?? defaultAuthContext();
 		this.identity = options?.identity;
 	}
@@ -507,14 +490,6 @@ class ModelsImpl implements MutableModels {
 		const queued = (async () => {
 			await previous.catch(() => {});
 			if (signal.aborted || this.refreshGenerations.get(providerId) !== generation) return false;
-
-			if (publication.persist === null) {
-				await this.modelsStore.delete(providerId, { signal });
-			} else if (publication.persist !== undefined) {
-				await this.modelsStore.write(providerId, structuredClone(publication.persist), { signal });
-			}
-
-			if (signal.aborted || this.refreshGenerations.get(providerId) !== generation) return false;
 			publication.update?.();
 			return true;
 		})();
@@ -530,17 +505,13 @@ class ModelsImpl implements MutableModels {
 		provider: Provider & Required<Pick<Provider, "refreshModels">>,
 		credential: Credential | undefined,
 		allowNetwork: boolean,
-		force: boolean | undefined,
 		generation: number,
 		signal: AbortSignal,
 	): Promise<void> {
-		const stored = await this.modelsStore.read(provider.id, { signal });
 		await provider.refreshModels({
 			credential,
-			stored: stored ? withKnownModelTypes(structuredClone(stored)) : undefined,
 			publish: (publication) => this.publishProviderModels(provider.id, generation, signal, publication),
 			allowNetwork,
-			force: allowNetwork ? force : undefined,
 			signal,
 			baseUrl: provider.baseUrl,
 		});
@@ -570,14 +541,14 @@ class ModelsImpl implements MutableModels {
 						credentialError = error;
 					}
 
-					// Restore cached provider state before auth resolution or network access.
-					await this.runProviderRefreshPhase(provider, storedCredential, false, undefined, generation, signal);
+					// Restore provider state before auth resolution or network access.
+					await this.runProviderRefreshPhase(provider, storedCredential, false, generation, signal);
 					if (credentialError !== undefined) throw credentialError;
 					if (!allowNetwork || signal.aborted) return;
 
 					const credential = await this.resolveRefreshCredential(provider, storedCredential, signal);
 					if (!credential) return;
-					await this.runProviderRefreshPhase(provider, credential, true, options.force, generation, signal);
+					await this.runProviderRefreshPhase(provider, credential, true, generation, signal);
 				})();
 
 				try {
@@ -755,6 +726,15 @@ class ModelsImpl implements MutableModels {
 			},
 		};
 	}
+	/**
+	 * The client ID a previous sign-in had issued and stored for this provider, if any.
+	 * Only OAuth dynamic-registration flows (OpenAI) keep one; anything else yields undefined.
+	 */
+	private async issuedClientIdFor(providerId: string, signal: AbortSignal): Promise<string | undefined> {
+		const stored = await this.credentials.read(providerId, { signal }).catch(() => undefined);
+		const clientId = stored?.type === "oauth" ? stored.clientId : undefined;
+		return typeof clientId === "string" && clientId.trim().length > 0 ? clientId : undefined;
+	}
 
 	async login(
 		providerId: string,
@@ -770,7 +750,16 @@ class ModelsImpl implements MutableModels {
 		if (!method?.login) {
 			throw new ModelsError("auth", `${provider.name} does not support ${type} login`);
 		}
-		const loginOperation: Promise<Credential> = method.login({ ...interaction, signal }, options);
+		// A stored credential may already carry the client ID this account was issued, so a
+		// later sign-in reuses it instead of registering again. Callers that already know it
+		// win over the stored value.
+		const storedClientId = await this.issuedClientIdFor(providerId, signal);
+		const effectiveOptions = options?.issuedClientId
+			? options
+			: storedClientId
+				? { ...options, issuedClientId: storedClientId }
+				: options;
+		const loginOperation: Promise<Credential> = method.login({ ...interaction, signal }, effectiveOptions);
 		const credential = await raceWithAbortSignal(loginOperation, signal);
 		let mutationStarted = false;
 		let markMutationStarted: (() => void) | undefined;
@@ -1027,8 +1016,8 @@ export interface CreateProviderOptions<TApi extends Api = Api> {
 	 */
 	models: readonly ProviderModel<TApi>[];
 	/**
-	 * Fetch a dynamic model overlay of every type. createProvider restores and
-	 * publishes it transactionally and drops models of unknown types.
+	 * Fetch a dynamic model overlay of every type. createProvider publishes it
+	 * transactionally and drops models of unknown types.
 	 */
 	fetchModels?: (context: RefreshModelsContext) => Promise<readonly ProviderModel<TApi>[]>;
 	/** Credential-specific chat model availability. See `Provider.filterModels`. */
@@ -1117,26 +1106,11 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 		getAllModels: currentModels,
 		refreshModels: fetchModels
 			? async (context) => {
-					if (context.stored) {
-						const restored = context.stored.models
-							.filter((model) => model.provider === input.id)
-							.map((model) => model as ProviderModel<TApi>);
-						if (
-							!(await context.publish({
-								update: () => {
-									dynamicModels = restored;
-								},
-							}))
-						) {
-							return;
-						}
-					}
 					if (!context.allowNetwork || context.signal.aborted) return;
 					const fetched = await fetchModels(context);
 					if (context.signal.aborted) return;
 					const refreshed = fetched.filter(hasKnownModelType);
 					await context.publish({
-						persist: { models: refreshed, checkedAt: Date.now() },
 						update: () => {
 							dynamicModels = refreshed;
 						},

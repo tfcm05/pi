@@ -1,4 +1,4 @@
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
 	type AnyModel,
 	type Api,
@@ -45,7 +45,6 @@ import {
 	type ModelsRefreshResult,
 	type ModelsRequestTransforms,
 	type ModelsSimpleStreamOptions,
-	type ModelsStore,
 	type ModelThinkingLevel,
 	type ModelType,
 	type ModelTypeMap,
@@ -70,8 +69,6 @@ import { getAgentDir } from "../../utils/storage/config.ts";
 import { operationSignal, raceWithAbortSignal } from "../../utils/process/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "../auth/auth-storage.ts";
 import { ModelConfig } from "../catalog/model-config.ts";
-import { InMemoryModelsStore } from "pi-ai";
-import { FileModelsStore } from "../catalog/models-store.ts";
 import {
 	type AuthStatus,
 	type CompatibilityRequestConfig,
@@ -112,13 +109,7 @@ export interface CreateModelRuntimeOptions {
 	credentials?: CredentialStore;
 	authPath?: string;
 	modelsPath?: string | null;
-	modelsStore?: ModelsStore;
-	modelsStorePath?: string;
-	/** Allow create() to refresh model catalogs over the network. Defaults to false. */
-	allowModelNetwork?: boolean;
-	/** Timeout for the create-time network model refresh. */
-	modelRefreshTimeoutMs?: number;
-	/** Optional caller cancellation for initial cache restoration and availability checks. */
+	/** Optional caller cancellation for initial availability checks. */
 	signal?: AbortSignal;
 	/** Skip initial catalog and availability refresh. Static models remain available. */
 	refreshOnCreate?: boolean;
@@ -184,7 +175,6 @@ export class ModelRuntime implements Models {
 		credentials: RuntimeCredentials,
 		config: ModelConfig,
 		modelsPath: string | undefined,
-		modelsStore: ModelsStore,
 		providers: readonly Provider[],
 		modelNetworkEnabled: boolean,
 	) {
@@ -194,7 +184,7 @@ export class ModelRuntime implements Models {
 		this.modelNetworkEnabled = modelNetworkEnabled;
 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
-		this.models = createModels({ credentials, modelsStore });
+		this.models = createModels({ credentials });
 		this.rebuildProviders();
 	}
 
@@ -203,36 +193,17 @@ export class ModelRuntime implements Models {
 		const modelsPath =
 			options.modelsPath === null ? undefined : (options.modelsPath ?? join(getAgentDir(), "models.json"));
 		const config = await ModelConfig.load(modelsPath);
-		const modelsStore =
-			options.modelsStore ??
-			(modelsPath
-				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
-				: new InMemoryModelsStore());
 		const providers = builtinProviderCatalog.builtinProviders();
 		const runtime = new ModelRuntime(
 			credentials,
 			config,
 			modelsPath,
-			modelsStore,
 			providers,
 			process.env.PI_OFFLINE === undefined,
 		);
 		runtime.rebuildProviders();
-		const refreshFromNetwork = runtime.modelNetworkEnabled && options.allowModelNetwork === true;
-		const controller =
-			refreshFromNetwork && options.modelRefreshTimeoutMs !== undefined ? new AbortController() : undefined;
-		const timeout = controller ? setTimeout(() => controller.abort(), options.modelRefreshTimeoutMs) : undefined;
-		const signal = controller
-			? options.signal
-				? AbortSignal.any([options.signal, controller.signal])
-				: controller.signal
-			: options.signal;
-		try {
-			if (options.refreshOnCreate !== false) {
-				await runtime.refresh({ allowNetwork: refreshFromNetwork, signal });
-			}
-		} finally {
-			if (timeout) clearTimeout(timeout);
+		if (options.refreshOnCreate !== false) {
+			await runtime.refresh({ allowNetwork: false, signal: options.signal });
 		}
 		return runtime;
 	}
@@ -842,8 +813,8 @@ export class ModelRuntime implements Models {
 			...options,
 			allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled,
 		};
-		// Published pi-ai builds before ModelsStore returned void and accepted a provider ID.
-		// The fallback keeps source-mode CLI tests working without rebuilding workspace dependencies.
+		// Older published pi-ai builds returned void from refresh(). The fallback keeps
+		// source-mode CLI tests working without rebuilding workspace dependencies.
 		const result = ((await this.models.refresh(refreshOptions)) as ModelsRefreshResult | undefined) ?? {
 			aborted: refreshOptions.signal?.aborted ?? false,
 			errors: new Map(),

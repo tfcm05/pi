@@ -17,7 +17,7 @@ import { stripBom } from "../../utils/render/text.ts";
 
 export type PackageCommand = "install" | "remove" | "update" | "list";
 
-type UpdateTarget = { type: "extensions"; source?: string } | { type: "models" };
+type UpdateTarget = { source?: string };
 
 const MANAGED_INSTALL_MARKER = "managed-install.json";
 
@@ -112,7 +112,7 @@ function getPackageCommandUsage(command: PackageCommand): string {
 		case "remove":
 			return `${APP_NAME} remove <source> [-l] [--approve|--no-approve]`;
 		case "update":
-			return `${APP_NAME} update (--extensions|--models|<source>) [--extension <source>] [--approve|--no-approve]`;
+			return `${APP_NAME} update (--extensions|<source>) [--extension <source>] [--approve|--no-approve]`;
 		case "list":
 			return `${APP_NAME} list [--approve|--no-approve]`;
 	}
@@ -180,18 +180,16 @@ Examples:
 			console.log(`${chalk.bold("Usage:")}
   ${getPackageCommandUsage("update")}
 
-Update installed packages or model catalogs. This build does not update itself.
+Update installed packages. This build does not update itself.
 
 Options:
   --extensions            Update installed packages
-  --models                Refresh model catalogs
   --extension <source>    Update one package
   -a, --approve           Trust project-local files for this command
   -na, --no-approve       Ignore project-local files for this command
 
 Examples:
   ${APP_NAME} update --extensions
-  ${APP_NAME} update --models
   ${APP_NAME} update <source>
 `);
 			return;
@@ -231,7 +229,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	let conflictingOptions: string | undefined;
 	let source: string | undefined;
 	let extensionsFlag = false;
-	let modelsFlag = false;
 	let extensionFlagSource: string | undefined;
 
 	for (let index = 0; index < rest.length; index++) {
@@ -253,15 +250,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 		if (arg === "--extensions") {
 			if (command === "update") {
 				extensionsFlag = true;
-			} else {
-				invalidOption = invalidOption ?? arg;
-			}
-			continue;
-		}
-
-		if (arg === "--models") {
-			if (command === "update") {
-				modelsFlag = true;
 			} else {
 				invalidOption = invalidOption ?? arg;
 			}
@@ -311,29 +299,21 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 
 	let updateTarget: UpdateTarget | undefined;
 	if (command === "update") {
-		if (modelsFlag) {
-			if (extensionsFlag || extensionFlagSource) {
-				conflictingOptions = conflictingOptions ?? "--models cannot be combined with --extensions or --extension";
-			}
-			if (source) {
-				conflictingOptions = conflictingOptions ?? "--models cannot be combined with a positional source";
-			}
-			updateTarget = { type: "models" };
-		} else if (extensionFlagSource) {
+		if (extensionFlagSource) {
 			if (extensionsFlag) {
 				conflictingOptions = conflictingOptions ?? "--extension cannot be combined with --extensions";
 			}
 			if (source) {
 				conflictingOptions = conflictingOptions ?? "--extension cannot be combined with a positional source";
 			}
-			updateTarget = { type: "extensions", source: extensionFlagSource };
+			updateTarget = { source: extensionFlagSource };
 		} else if (source) {
 			if (extensionsFlag) {
 				conflictingOptions = conflictingOptions ?? "positional update targets cannot be combined with --extensions";
 			}
-			updateTarget = { type: "extensions", source };
+			updateTarget = { source };
 		} else if (extensionsFlag) {
-			updateTarget = { type: "extensions" };
+			updateTarget = {};
 		}
 	}
 
@@ -351,33 +331,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	};
 }
 
-async function refreshModelCatalogs(agentDir: string): Promise<void> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), 15_000);
-	try {
-		const modelRuntime = await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
-			allowModelNetwork: false,
-			signal: controller.signal,
-		});
-		const result = await modelRuntime.refresh({
-			allowNetwork: true,
-			force: true,
-			signal: controller.signal,
-		});
-		if (result.aborted) {
-			throw new Error("Model catalog refresh timed out.");
-		}
-		if (result.errors.size > 0) {
-			const details = Array.from(result.errors, ([provider, error]) => `${provider}: ${error.message}`).join("; ");
-			throw new Error(`Could not refresh model catalogs: ${details}`);
-		}
-	} finally {
-		clearTimeout(timeout);
-	}
-	console.log(chalk.green("Model catalogs refreshed"));
-}
 
 export interface PackageCommandRuntimeOptions {
 	extensionFactories?: InlineExtension[];
@@ -566,7 +519,7 @@ export async function handlePackageCommand(
 	}
 
 	if (options.command === "update" && !options.updateTarget) {
-		console.error(chalk.red(`${APP_NAME} update requires --extensions, --models, or <source>.`));
+		console.error(chalk.red(`${APP_NAME} update requires --extensions or <source>.`));
 		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
 		process.exitCode = 1;
 		return true;
@@ -580,16 +533,6 @@ export async function handlePackageCommand(
 		return true;
 	}
 
-	if (options.command === "update" && options.updateTarget?.type === "models") {
-		try {
-			await refreshModelCatalogs(getAgentDir());
-		} catch (error: unknown) {
-			const message = error instanceof Error ? error.message : "Unknown model catalog refresh error";
-			console.error(chalk.red(`Error: ${message}`));
-			process.exitCode = 1;
-		}
-		return true;
-	}
 
 	const cwd = process.cwd();
 	const agentDir = getAgentDir();
@@ -682,7 +625,7 @@ export async function handlePackageCommand(
 
 			case "update": {
 				const target = options.updateTarget;
-				if (target?.type === "extensions") {
+				if (target) {
 					const updateSource = target.source;
 					await packageManager.update(updateSource);
 					if (updatedPackages.length > 0) {
