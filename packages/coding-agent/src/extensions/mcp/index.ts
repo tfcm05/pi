@@ -70,6 +70,7 @@ import type { McpServerConnection, McpServerLog, McpTransportFactory } from "./t
 import { createMcpToolDefinition, createMcpToolRenderers, type McpToolDetails } from "./surface/tools.ts";
 import type { McpMenu, McpUi } from "./surface/ui.ts";
 import { sliceHead } from "../../tools/truncate.ts";
+import { errorMessage } from "../../utils/render/text.ts";
 
 export type { McpTransportFactory } from "./transport/runtime.ts";
 
@@ -126,10 +127,6 @@ const EXPOSURE_DESCRIPTIONS: Record<Exclude<McpExposure, "hidden">, string> = {
 	deferred: "not declared until tool_search loads them, then called directly; no codemode needed",
 	direct: "declared to the model like built-in tools",
 };
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
 
 function firstLine(text: string): string {
 	return text.split("\n", 1)[0] ?? "";

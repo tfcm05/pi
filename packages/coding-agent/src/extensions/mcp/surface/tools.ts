@@ -38,6 +38,7 @@ import { keyHint } from "../../../ui-kit/keybinding-hints.ts";
 import { VisualLinePreview } from "../../../ui-kit/visual-truncate.ts";
 import { writeOutputFile } from "../../../utils/storage/output-files.ts";
 import type { McpExposure } from "../config.ts";
+import { textOf as textOfBlocks } from "../../../shared/text-content.ts";
 
 /**
  * Tool exposure of an MCP exposure. `codemode` and `deferred` both leave tools out of the codemode
@@ -66,13 +67,6 @@ export function saveToTempFile(data: string | Uint8Array, extension: string): Pr
 
 export interface McpToolCaller {
 	callTool(name: string, args: Record<string, unknown>, options: McpRequestOptions): Promise<CallToolResult>;
-}
-
-function textOf(content: readonly (TextContent | ImageContent)[]): string {
-	return content
-		.filter((block): block is TextContent => block.type === "text")
-		.map((block) => block.text)
-		.join("\n");
 }
 
 /**
@@ -221,7 +215,7 @@ export async function convertMcpResult(
 	// Without content blocks, toLlmContent falls back to the structured content as JSON.
 	const converted: (TextContent | ImageContent)[] =
 		result.content.length > 0 ? await toModelContent(server, result.content, options) : toLlmContent(result);
-	if (result.isError && textOf(converted) === "") {
+	if (result.isError && textOfBlocks(converted) === "") {
 		converted.push({ type: "text", text: `MCP tool ${server}/${tool} returned an error` });
 	}
 	const { content, fullOutputPath } = await limitMcpContent(converted, options.saveOutput ?? saveToTempFile);

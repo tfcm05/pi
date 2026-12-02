@@ -37,6 +37,7 @@ import type {
 	ToolDefinition,
 	ToolRendererResolver,
 } from "../contract/types.ts";
+import { STALE_EXTENSION_CTX_MESSAGE } from "../contract/extension-values.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -231,7 +232,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 			if (state.staleMessage) return;
 			state.staleMessage =
 				message ??
-				"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
+				STALE_EXTENSION_CTX_MESSAGE;
 			for (const unsubscribe of eventBusUnsubscribers) unsubscribe();
 			eventBusUnsubscribers.clear();
 		},
@@ -777,15 +778,6 @@ async function loadExtensionsInternal(
 	};
 }
 
-export async function loadExtensions(
-	paths: string[],
-	cwd: string,
-	eventBus?: EventBus,
-	runtime?: ExtensionRuntime,
-): Promise<LoadExtensionsResult> {
-	return loadExtensionsInternal(paths, cwd, eventBus, runtime);
-}
-
 export async function loadExtensionsCached(
 	paths: string[],
 	cwd: string,
@@ -902,5 +894,5 @@ export async function discoverAndLoadExtensions(
 		addPaths([resolved]);
 	}
 
-	return loadExtensions(allPaths, resolvedCwd, eventBus);
+	return loadExtensionsInternal(allPaths, resolvedCwd, eventBus);
 }

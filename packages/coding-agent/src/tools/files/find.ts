@@ -55,12 +55,6 @@ export interface FindOperations {
 	glob: (pattern: string, cwd: string, options: { ignore: string[]; limit: number }) => Promise<string[]> | string[];
 }
 
-const defaultFindOperations: FindOperations = {
-	exists: pathExists,
-	// This is a placeholder. Actual fd execution happens in execute() when no custom glob is provided.
-	glob: () => [],
-};
-
 export interface FindToolOptions {
 	/** Custom operations for find. Default: local filesystem plus fd */
 	operations?: FindOperations;
@@ -110,11 +104,9 @@ export function createFindToolDefinition(
 						const searchPath = resolveToCwd(searchDir || ".", ctx?.cwd || cwd);
 						// fd treats --max-results 0 as unlimited, so a limit below 1 means 1.
 						const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
-						const ops = customOps ?? defaultFindOperations;
-
 						// If custom operations provide glob(), use that instead of fd.
 						if (customOps?.glob) {
-							if (!(await ops.exists(searchPath))) {
+							if (!(await customOps.exists(searchPath))) {
 								settle(() => reject(new Error(`Path not found: ${searchPath}`)));
 								return;
 							}
@@ -123,7 +115,7 @@ export function createFindToolDefinition(
 								return;
 							}
 							// One result past the limit tells "exactly N matches" apart from "more than N".
-							const results = await ops.glob(pattern, searchPath, {
+							const results = await customOps.glob(pattern, searchPath, {
 								ignore: ["**/node_modules/**", "**/.git/**"],
 								limit: effectiveLimit + 1,
 							});

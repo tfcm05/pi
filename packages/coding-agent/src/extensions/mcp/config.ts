@@ -47,6 +47,7 @@ export type {
 	McpServerConfig,
 	McpStdioServerConfig,
 } from "../../shared/view/mcp-servers.ts";
+import { isRecord } from "../../utils/render/text.ts";
 export { getMcpToolExposure } from "../../shared/view/mcp-servers.ts";
 
 export interface McpServerEntry {
@@ -77,10 +78,6 @@ const OVERRIDE_KEYS = ["enabled", "exposure", "toolExposure"];
 /** Whether an entry overrides a server defined elsewhere instead of defining one. */
 function isOverride(value: Record<string, unknown>): boolean {
 	return value.command === undefined && value.url === undefined && value.type === undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 interface McpConfigState {

@@ -8,7 +8,6 @@ export {
 	createExtensionRuntime,
 	discoverAndLoadExtensions,
 	loadExtensionFromFactory,
-	loadExtensions,
 } from "./host/loader.ts";
 export type {
 	ExtensionErrorListener,

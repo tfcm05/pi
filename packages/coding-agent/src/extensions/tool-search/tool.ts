@@ -9,7 +9,7 @@
  */
 
 import { resolveSchemaRef } from "pi-codemode/declarations";
-import { type Static, Type } from "typebox";
+import { Type } from "typebox";
 import type {
 	ExtensionAPI,
 	ToolDefinition,
@@ -17,6 +17,7 @@ import type {
 	ToolInfo,
 	ToolNamespace,
 } from "../../core/extensions/contract/types.ts";
+import { isRecord } from "../../utils/render/text.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 export const DEFAULT_TOOL_SEARCH_LIMIT = 8;
@@ -92,26 +93,22 @@ export function tokenize(text: string): string[] {
 		.map((word) => (/^[a-z0-9]+$/.test(word) ? stem(word) : word));
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /**
  * Schema descriptions and property names, recursively, following local `$ref`s into `root`. `seen` holds the
  * subschemas already reached through a reference, so recursive and shared definitions are read once, and
  * definitions no property references are not read.
  */
 function schemaText(schema: unknown, root: unknown, parts: string[], seen: Set<unknown>): void {
-	if (!isObject(schema)) return;
+	if (!isRecord(schema)) return;
 	if (typeof schema.$ref === "string") {
 		const target = resolveSchemaRef(schema.$ref, root);
-		if (isObject(target) && !seen.has(target)) {
+		if (isRecord(target) && !seen.has(target)) {
 			seen.add(target);
 			schemaText(target, root, parts, seen);
 		}
 	}
 	if (typeof schema.description === "string") parts.push(schema.description);
-	if (isObject(schema.properties)) {
+	if (isRecord(schema.properties)) {
 		for (const [name, property] of Object.entries(schema.properties)) {
 			parts.push(name);
 			schemaText(property, root, parts, seen);
@@ -267,8 +264,6 @@ export const toolSearchSchema = Type.Object({
 		Type.Number({ description: `Maximum number of tools to return. Defaults to ${DEFAULT_TOOL_SEARCH_LIMIT}.` }),
 	),
 });
-
-export type ToolSearchInput = Static<typeof toolSearchSchema>;
 
 export interface ToolSearchResultTool {
 	name: string;

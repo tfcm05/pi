@@ -5,6 +5,7 @@ import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getCacheDir } from "../../../utils/storage/config.ts";
+import { escapeRegex } from "../../../utils/render/text.ts";
 
 /*
  * Extension module cache.
@@ -222,10 +223,6 @@ function localSpecifiers(source: string): string[] {
 /** Stable origin id so two packages or loose files that share a slug do not share a cache namespace. */
 function originHash(root: string, entryRel: string): string {
 	return crypto.createHash("sha256").update(`${root}\0${entryRel}`).digest("hex").slice(0, 16);
-}
-
-function escapeRegex(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function readPackageIdentity(root: string, entryRel: string): { slug: string; name: string; version: string } {

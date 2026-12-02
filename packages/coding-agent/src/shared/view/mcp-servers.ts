@@ -13,6 +13,7 @@ import {
 	type McpStdioServerConfig as McpStdioServerFields,
 	validateMcpServerConfig as validateMcpServerFields,
 } from "pi-mcp";
+import { isRecord } from "../../utils/render/text.ts";
 
 export { mcpNamespace } from "pi-mcp";
 
@@ -141,10 +142,6 @@ export interface McpHttpServerConfig extends McpHttpServerFields, McpServerConfi
 }
 
 export type McpServerConfig = McpStdioServerConfig | McpHttpServerConfig;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isExposure(value: unknown): value is McpExposure {
 	return typeof value === "string" && MCP_EXPOSURES.includes(value);

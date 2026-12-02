@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, statSync } from "fs";
-import { basename, dirname, join, resolve, sep } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { readDirEntries } from "../utils/storage/dir.ts";
 import { CONFIG_DIR_NAME } from "../utils/storage/config.ts";
 import { parseFrontmatter } from "../utils/storage/frontmatter.ts";
-import { resolvePath } from "../utils/storage/paths.ts";
+import { isUnderPath, resolvePath } from "../utils/storage/paths.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "../shared/view/source-info.ts";
 
@@ -240,15 +240,6 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): LoadPr
 
 	const globalPromptsDir = join(resolvedAgentDir, "prompts");
 	const projectPromptsDir = resolve(resolvedCwd, CONFIG_DIR_NAME, "prompts");
-
-	const isUnderPath = (target: string, root: string): boolean => {
-		const normalizedRoot = resolve(root);
-		if (target === normalizedRoot) {
-			return true;
-		}
-		const prefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`;
-		return target.startsWith(prefix);
-	};
 
 	const getSourceInfo = (resolvedPath: string): SourceInfo => {
 		if (isUnderPath(resolvedPath, globalPromptsDir)) {

@@ -30,6 +30,7 @@ import {
 } from "../../../shared/view/mcp-servers.ts";
 import type { McpExposure } from "../config.ts";
 import { type McpToolDetails, saveToTempFile, toModelContent, toToolExposure } from "./tools.ts";
+import { errorMessage } from "../../../utils/render/text.ts";
 
 export { LIST_MCP_RESOURCE_TEMPLATES_TOOL, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL };
 
@@ -170,10 +171,6 @@ function stringArgument(params: unknown, key: string): string | undefined {
 	if (value === undefined || value === null) return undefined;
 	if (typeof value !== "string") throw new Error(`${key} must be a string`);
 	return value.trim() || undefined;
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 async function jsonResult(

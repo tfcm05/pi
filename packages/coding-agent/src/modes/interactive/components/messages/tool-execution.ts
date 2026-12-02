@@ -25,7 +25,6 @@ import {
 import { ensurePngTranscoder } from "../../../../utils/image/image-convert.ts";
 import { DeferredDisplay } from "../../view/streaming-content-coalesce.ts";
 import { theme } from "../../../../ui-kit/theme/theme.ts";
-import { keyHint } from "../../../../ui-kit/keybinding-hints.ts";
 
 const FALLBACK_PREVIEW_LINES = 10;
 

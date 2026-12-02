@@ -17,6 +17,7 @@ import type {
 } from "pi-agent-core";
 import type { JsonObject, NestedToolCallRecord, NestedToolCalls, TextContent, Usage } from "pi-ai";
 import { combineUsage } from "./usage-totals.ts";
+import { textOf as textOfContent } from "../shared/text-content.ts";
 
 /**
  * Limits of the nested-call record on a tool result: arguments
@@ -151,13 +152,6 @@ interface CallScope {
 	holdsQueue: boolean;
 }
 
-function textOf(result: AgentToolResult<unknown>): string {
-	return (result.content ?? [])
-		.filter((block): block is TextContent => block.type === "text")
-		.map((block) => block.text)
-		.join("\n");
-}
-
 export class NestedToolCallRunner {
 	private readonly host: NestedToolCallHost;
 	/** Scopes by the id of the calling tool call. */
@@ -234,7 +228,7 @@ export class NestedToolCallRunner {
 			release?.();
 		}
 
-		scope.recorder.finish(record, outcome.isError, textOf(outcome.result));
+		scope.recorder.finish(record, outcome.isError, textOfContent(outcome.result.content ?? []));
 		// Nested results are not persisted, so their usage is only counted through the recorder.
 		if (outcome.result.usage) scope.recorder.addUsage(outcome.result.usage);
 		await this.host.emit({

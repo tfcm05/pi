@@ -115,6 +115,14 @@ export function toPosixPath(p: string): string {
 	return p.split(sep).join("/");
 }
 
+/** Whether `target` is `root` itself or sits inside it, comparing resolved absolute paths. */
+export function isUnderPath(target: string, root: string): boolean {
+	const normalizedRoot = nodeResolvePath(root);
+	if (target === normalizedRoot) return true;
+	const prefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`;
+	return target.startsWith(prefix);
+}
+
 export function markPathIgnoredByCloudSync(path: string): void {
 	if (process.platform !== "linux") return;
 	spawnSync("setfattr", ["-n", "user.com.dropbox.ignored", "-v", "1", path], {

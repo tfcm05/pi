@@ -17,17 +17,6 @@ import { readRenderers } from "./read.ts";
 import { writeRenderers } from "./write.ts";
 
 export type { ToolRenderers };
-
-export {
-	createShellRenderers,
-	editRenderers,
-	findRenderers,
-	grepRenderers,
-	lsRenderers,
-	readRenderers,
-	writeRenderers,
-};
-
 /** Renderers for every built-in tool, keyed by tool name. */
 export function createAllToolRenderers(): Record<ToolName, ToolRenderers> {
 	return {

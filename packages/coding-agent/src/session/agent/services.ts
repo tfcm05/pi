@@ -1,9 +1,6 @@
 import { join } from "node:path";
-import type { ThinkingLevel } from "pi-agent-core";
-import type { Model } from "pi-ai";
 import { getAgentDir } from "../../utils/storage/config.ts";
 import { resolvePath } from "../../utils/storage/paths.ts";
-import type { SessionStartEvent, ToolDefinition } from "../../core/extensions/index.ts";
 import { ModelRuntime } from "../../models/routing/model-runtime.ts";
 import {
 	DefaultResourceLoader,
@@ -11,8 +8,6 @@ import {
 	type ResourceLoader,
 	type ResourceLoaderReloadOptions,
 } from "../../resources/resource-loader.ts";
-import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "../sdk.ts";
-import type { SessionManager } from "../../persistence/session-manager.ts";
 import { SettingsManager } from "../../settings/settings-manager.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../shared/view/diagnostics.ts";
 export type { AgentSessionRuntimeDiagnostic };
@@ -40,25 +35,6 @@ export interface CreateAgentSessionServicesOptions {
 	extensionFlagValues?: Map<string, boolean | string>;
 	resourceLoaderOptions?: Omit<DefaultResourceLoaderOptions, "cwd" | "agentDir" | "settingsManager">;
 	resourceLoaderReloadOptions?: ResourceLoaderReloadOptions;
-}
-
-/**
- * Inputs for creating an AgentSession from already-created services.
- *
- * Use this after services exist and any cwd-bound model/tool/session options
- * have been resolved against those services.
- */
-export interface CreateAgentSessionFromServicesOptions {
-	services: AgentSessionServices;
-	sessionManager: SessionManager;
-	sessionStartEvent?: SessionStartEvent;
-	model?: Model<any>;
-	thinkingLevel?: ThinkingLevel;
-	scopedModels?: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
-	tools?: string[];
-	excludeTools?: CreateAgentSessionOptions["excludeTools"];
-	noTools?: CreateAgentSessionOptions["noTools"];
-	customTools?: ToolDefinition[];
 }
 
 /**
@@ -199,29 +175,4 @@ export async function createAgentSessionServices(
 		resourceLoader,
 		diagnostics,
 	};
-}
-
-/**
- * Internal helper: create an AgentSession from previously created services.
- * Prefer createAgentSession at the package boundary.
- */
-export async function createAgentSessionFromServices(
-	options: CreateAgentSessionFromServicesOptions,
-): Promise<CreateAgentSessionResult> {
-	return createAgentSession({
-		cwd: options.services.cwd,
-		agentDir: options.services.agentDir,
-		modelRuntime: options.services.modelRuntime,
-		settingsManager: options.services.settingsManager,
-		resourceLoader: options.services.resourceLoader,
-		sessionManager: options.sessionManager,
-		model: options.model,
-		thinkingLevel: options.thinkingLevel,
-		scopedModels: options.scopedModels,
-		tools: options.tools,
-		excludeTools: options.excludeTools,
-		noTools: options.noTools,
-		customTools: options.customTools,
-		sessionStartEvent: options.sessionStartEvent,
-	});
 }

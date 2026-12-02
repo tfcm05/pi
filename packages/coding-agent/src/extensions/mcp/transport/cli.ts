@@ -30,6 +30,7 @@ import {
 	McpSignInCancelledError,
 	signInMcpServer,
 } from "./runtime.ts";
+import { errorMessage } from "../../../utils/render/text.ts";
 
 const HELP = `${chalk.bold("Usage:")}
   ${APP_NAME} mcp add <server> [options] -- <command> [args...]
@@ -111,10 +112,6 @@ interface ServerReport {
 	/** Whether the server offers resources. They are not listed: listing every one can take long. */
 	resources?: true;
 	error?: string;
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 function describeTransport(entry: McpServerEntry): string {

@@ -7,7 +7,7 @@ import { TextDecoder } from "util";
 import { processImage } from "../../utils/image/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/image/mime.ts";
 import type { ToolDefinition, ToolExecutionContext } from "../tool-protocol.ts";
-import { resolveReadPathAsync } from "./path-utils.ts";
+import { resolveToCwd } from "./path-utils.ts";
 import { readRenderers } from "../renderers/read.ts";
 import { wrapToolDefinition } from "../tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "../truncate.ts";
@@ -262,7 +262,7 @@ export function createReadToolDefinition(
 
 					(async () => {
 						try {
-							const absolutePath = await resolveReadPathAsync(path, ctx?.cwd || cwd);
+							const absolutePath = resolveToCwd(path, ctx?.cwd || cwd);
 							if (aborted) return;
 							// Check if file exists and is readable.
 							await ops.access(absolutePath);

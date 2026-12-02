@@ -36,6 +36,7 @@ import { CODEMODE_STORE_ENTRY_TYPE, getCodemodeCallableTools, toCodemodeDeclarat
 import type { CodemodeModelRuntime, CodemodeStoreEntryData, CodemodeToolOptions } from "./declarations.ts";
 import type { CodemodeNestedCall, CodemodeToolDetails } from "./details.ts";
 import type { CodemodeToolInput } from "./codemode-input.ts";
+import { textOf as textOfContent } from "../../shared/text-content.ts";
 
 const ARGS_PREVIEW_CHARS = 200;
 const ERROR_PREVIEW_CHARS = 500;
@@ -115,13 +116,6 @@ function previewArgs(args: unknown): string {
 	} catch {
 		return "";
 	}
-}
-
-function textOf(result: AgentToolResult<unknown>): string {
-	return (result.content ?? [])
-		.filter((block): block is TextContent => block.type === "text")
-		.map((block) => block.text)
-		.join("\n");
 }
 
 function toModelType(value: unknown): ModelType {
@@ -504,7 +498,7 @@ async function truncateOutput(
 function toScriptValue(tool: AgentTool<any>, outcome: AgentToolCallOutcome): unknown {
 	const { result } = outcome;
 	if (tool.outputSchema && result.structuredContent !== undefined) return result.structuredContent;
-	const text = textOf(result);
+	const text = textOfContent(result.content ?? []);
 	if (outcome.isError) throw new Error(text || `Tool "${tool.name}" failed`);
 	return text;
 }
@@ -566,7 +560,7 @@ export async function executeCodemode(
 			record.durationMs = performance.now() - callStartedAt;
 			if (outcome.isError) {
 				record.status = callSignal.aborted ? "cancelled" : "error";
-				record.error = truncateText(textOf(outcome.result) || `Tool "${tool.name}" failed`, ERROR_PREVIEW_CHARS);
+				record.error = truncateText(textOfContent(outcome.result.content ?? []) || `Tool "${tool.name}" failed`, ERROR_PREVIEW_CHARS);
 			} else {
 				record.status = "ok";
 			}

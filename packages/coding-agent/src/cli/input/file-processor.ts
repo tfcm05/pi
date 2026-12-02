@@ -6,7 +6,7 @@ import { access, readFile, stat } from "node:fs/promises";
 import type { ImageContent } from "pi-ai";
 import chalk from "chalk";
 import { resolve } from "path";
-import { resolveReadPath } from "../../tools/files/path-utils.ts";
+import { resolveToCwd } from "../../tools/files/path-utils.ts";
 import { processImage } from "../../utils/image/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/image/mime.ts";
 import { stripBom } from "../../utils/render/text.ts";
@@ -29,7 +29,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 
 	for (const fileArg of fileArgs) {
 		// Expand and resolve path (handles ~ expansion and unicode spaces)
-		const absolutePath = resolve(resolveReadPath(fileArg, process.cwd()));
+		const absolutePath = resolve(resolveToCwd(fileArg, process.cwd()));
 
 		// Check if file exists
 		try {

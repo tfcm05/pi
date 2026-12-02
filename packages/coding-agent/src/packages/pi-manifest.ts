@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { stripBom } from "../utils/render/text.ts";
+import { isRecord } from "../utils/render/text.ts";
 
 export interface PiManifest {
 	extensions?: string[];
@@ -14,14 +15,10 @@ export type PiManifestResourceField = Exclude<keyof PiManifest, "changelogPath">
 
 const RESOURCE_FIELDS = ["extensions", "skills", "prompts", "themes"] as const;
 
-function isObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function readPiManifest(packageJsonPath: string): PiManifest | null {
 	try {
 		const pkg: unknown = JSON.parse(stripBom(readFileSync(packageJsonPath, "utf-8")));
-		if (!isObject(pkg) || !isObject(pkg.pi)) {
+		if (!isRecord(pkg) || !isRecord(pkg.pi)) {
 			return null;
 		}
 

@@ -10,7 +10,7 @@ import type { ResourceDiagnostic } from "./diagnostics.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 
-import { canonicalizePath, isLocalPath, resolvePath } from "../utils/storage/paths.ts";
+import { canonicalizePath, isLocalPath, isUnderPath, resolvePath } from "../utils/storage/paths.ts";
 import { stripBom } from "../utils/render/text.ts";
 import { createEventBus, type EventBus } from "../utils/event-bus.ts";
 import {
@@ -517,13 +517,14 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 		let preTrustExtensions: LoadExtensionsResult | undefined;
 		if (options?.resolveProjectTrust) {
+			// Reloads settings for the untrusted bootstrap pass, then setProjectTrusted re-reads the
+			// project half for the answer, so settings are already current here.
 			preTrustExtensions = await this.loadProjectTrustExtensions();
 			const projectTrusted = await options.resolveProjectTrust({ extensionsResult: preTrustExtensions });
 			this.settingsManager.setProjectTrusted(projectTrusted);
+		} else {
+			await this.settingsManager.reload();
 		}
-
-		// reload() preserves the store's projectTrusted flag and reloads settings for that trust state.
-		await this.settingsManager.reload();
 		const resolvedPaths = await this.packageManager.resolve();
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
 			temporary: true,
@@ -999,13 +1000,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 		];
 
 		for (const root of agentRoots) {
-			if (this.isUnderPath(normalizedPath, root)) {
+			if (isUnderPath(normalizedPath, root)) {
 				return { path: filePath, source: "local", scope: "user", origin: "top-level", baseDir: root };
 			}
 		}
 
 		for (const root of projectRoots) {
-			if (this.isUnderPath(normalizedPath, root)) {
+			if (isUnderPath(normalizedPath, root)) {
 				return { path: filePath, source: "local", scope: "project", origin: "top-level", baseDir: root };
 			}
 		}
@@ -1220,15 +1221,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 
 		return undefined;
-	}
-
-	private isUnderPath(target: string, root: string): boolean {
-		const normalizedRoot = resolve(root);
-		if (target === normalizedRoot) {
-			return true;
-		}
-		const prefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`;
-		return target.startsWith(prefix);
 	}
 
 	private detectExtensionConflicts(extensions: Extension[]): Array<{ path: string; message: string }> {

@@ -18,11 +18,3 @@ export async function pathExists(filePath: string): Promise<boolean> {
 export function resolveToCwd(filePath: string, cwd: string): string {
 	return resolvePath(filePath, cwd, { normalizeUnicodeSpaces: true, stripAtPrefix: true });
 }
-
-export function resolveReadPath(filePath: string, cwd: string): string {
-	return resolveToCwd(filePath, cwd);
-}
-
-export async function resolveReadPathAsync(filePath: string, cwd: string): Promise<string> {
-	return resolveToCwd(filePath, cwd);
-}

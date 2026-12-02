@@ -42,6 +42,7 @@ import { createMcpAuthProvider, type McpOAuthCredentialStore } from "../surface/
 import type { McpResourceServer } from "../surface/resources.ts";
 import type { McpToolCaller } from "../surface/tools.ts";
 import { sliceTail } from "../../../tools/truncate.ts";
+import { errorMessage } from "../../../utils/render/text.ts";
 
 export { McpSignInCancelledError } from "pi-mcp/oauth";
 export { McpServerLog } from "../log.ts";
@@ -63,10 +64,6 @@ export type McpTransportFactory = (
 	cwd: string,
 	authProvider: AuthProvider | undefined,
 ) => McpTransport;
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
 
 /** Network failures and overloaded or restarting servers, which are worth another attempt. */
 function isTransientError(error: unknown): boolean {

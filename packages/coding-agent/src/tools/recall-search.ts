@@ -9,6 +9,7 @@
 
 import type { RecallCorpus, RecallEntry } from "./recall-entries.ts";
 import { namedFiles } from "./recall-entries.ts";
+import { escapeRegex } from "../utils/render/text.ts";
 
 /** A search hit: the entry plus why it matched. */
 export interface SearchHit extends RecallEntry {
@@ -40,7 +41,6 @@ export interface TouchedFile {
 	entries: FileTouch[];
 }
 
-const escapeRegex = (pattern: string): string => pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Quantifier starting at `i`, if any. Only unbounded forms can backtrack forever. */
 const quantifierAt = (pattern: string, i: number): { len: number; unbounded: boolean } => {

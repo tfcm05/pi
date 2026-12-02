@@ -1,10 +1,10 @@
 import { existsSync, readFileSync, statSync } from "fs";
 import ignore from "ignore";
-import { basename, dirname, join, relative, resolve, sep } from "path";
+import { basename, dirname, join, relative, resolve } from "path";
 import { readDirEntries } from "../utils/storage/dir.ts";
 import { CONFIG_DIR_NAME, getAgentDir } from "../utils/storage/config.ts";
 import { parseFrontmatter } from "../utils/storage/frontmatter.ts";
-import { canonicalizePath, resolvePath, toPosixPath } from "../utils/storage/paths.ts";
+import { canonicalizePath, isUnderPath, resolvePath, toPosixPath } from "../utils/storage/paths.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "../shared/view/source-info.ts";
 import { addIgnoreRules, type IgnoreMatcher } from "../utils/storage/ignore-rules.ts";
@@ -369,15 +369,6 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 
 	const userSkillsDir = join(resolvedAgentDir, "skills");
 	const projectSkillsDir = resolve(resolvedCwd, CONFIG_DIR_NAME, "skills");
-
-	const isUnderPath = (target: string, root: string): boolean => {
-		const normalizedRoot = resolve(root);
-		if (target === normalizedRoot) {
-			return true;
-		}
-		const prefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`;
-		return target.startsWith(prefix);
-	};
 
 	const getSource = (resolvedPath: string): "user" | "project" | "path" => {
 		if (!includeDefaults) {

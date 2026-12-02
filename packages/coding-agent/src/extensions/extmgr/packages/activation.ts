@@ -10,6 +10,7 @@ import {
   findConfiguredPackageIndex,
   getScopedPackages,
 } from "./package-settings.ts";
+import { isRecord } from "../../../utils/render/text.ts";
 
 const RESOURCE_FIELDS = ["extensions", "skills", "prompts", "themes"] as const;
 const CONTROLLED_FIELDS = [...RESOURCE_FIELDS, "autoload"] as const;
@@ -28,10 +29,6 @@ export type PackageStateChangeResult =
 
 /** The disabled filters were edited after the snapshot was saved. */
 class SnapshotConflictError extends Error {}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 function loadsNothing(entry: Record<string, unknown>): boolean {
   return RESOURCE_FIELDS.every((key) => {

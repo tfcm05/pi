@@ -14,27 +14,6 @@ export const clip = (text: string, max = 200): string => {
   return text.slice(0, end);
 };
 
-/**
- * Clip text to last sentence boundary at or before `max` chars.
- * Falls back to word boundary (clip()) if no sentence end is found in the
- * acceptable range. Trailing whitespace stripped.
- */
-export const clipSentence = (text: string, max = 200): string => {
-  if (text.length <= max) return text;
-  // Look for sentence terminators followed by space/newline within [max*0.5, max]
-  const window = text.slice(0, max);
-  const matches = [...window.matchAll(/[.!?](?:\s|$)/g)];
-  if (matches.length > 0) {
-    const last = matches[matches.length - 1];
-    const end = (last.index ?? 0) + 1; // include the punctuation
-    if (end >= max * 0.5) return text.slice(0, end);
-  }
-  return clip(text, max);
-};
-
-export const nonEmptyLines = (text: string): string[] =>
-  text.split("\n").map((line) => line.trim()).filter(Boolean);
-
 export const firstLine = (text: string, max = 200): string =>
   clip(text.split("\n")[0] ?? "", max);
 
@@ -87,31 +66,6 @@ export const isContentBearing = (args: Record<string, unknown>): boolean => {
   )
     return true;
   return false;
-};
-
-/**
- * Extract textual content from tool call arguments (content, edits,
- * oldText, newText). Used for counting touched-file lines and search.
- *
- * Ported from pi-blackhole (https://github.com/k0valik/pi-blackhole, MIT) by
- * k0valik — a pi-vcc derivative.
- */
-export const extractToolCallText = (args: Record<string, unknown>): string => {
-  let text = "";
-  if (typeof args.content === "string") text += args.content + "\n";
-  if (Array.isArray(args.edits)) {
-    for (const edit of args.edits) {
-      if (edit && typeof edit === "object") {
-        if (typeof edit.oldText === "string") text += edit.oldText + "\n";
-        if (typeof edit.newText === "string") text += edit.newText + "\n";
-      }
-    }
-  }
-  if (typeof args.oldText === "string" && !Array.isArray(args.edits))
-    text += args.oldText + "\n";
-  if (typeof args.newText === "string" && !Array.isArray(args.edits))
-    text += args.newText + "\n";
-  return text;
 };
 
 /**

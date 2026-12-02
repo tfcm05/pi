@@ -272,6 +272,7 @@ import {
 } from "./queue.ts";
 import type { SessionQueueAccess } from "./queue.ts";
 import { createAgentSessionState } from "./state.ts";
+import { STALE_EXTENSION_CTX_MESSAGE } from "../../core/extensions/contract/extension-values.ts";
 
 /** Next index in a cyclic model list. `undefined` means nothing to switch to. */
 function getNextCycleIndex(
@@ -1354,7 +1355,7 @@ export class AgentSession {
 		this.sessionManager.flushSessionIndex();
 
 		this._extensionRunner.invalidate(
-			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
+			STALE_EXTENSION_CTX_MESSAGE,
 		);
 		this._disconnectFromAgent();
 		this._eventListeners = [];

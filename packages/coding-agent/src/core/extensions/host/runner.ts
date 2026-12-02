@@ -93,6 +93,7 @@ import type {
 	UserBashEvent,
 	UserBashEventResult,
 } from "../contract/types.ts";
+import { STALE_EXTENSION_CTX_MESSAGE } from "../contract/extension-values.ts";
 
 // Extension shortcuts compete with canonical keybinding ids from keybindings.json.
 // Only editor-global shortcuts are reserved here. Picker-specific bindings are not.
@@ -730,7 +731,7 @@ export class ExtensionRunner {
 	}
 
 	invalidate(
-		message = "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
+		message = STALE_EXTENSION_CTX_MESSAGE,
 	): void {
 		if (!this.staleMessage) {
 			this.staleMessage = message;

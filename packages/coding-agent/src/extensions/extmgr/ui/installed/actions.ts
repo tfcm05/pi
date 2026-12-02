@@ -126,17 +126,3 @@ export async function handleUnifiedAction(
     }
   }
 }
-
-/** Details-only entry point, used where the manager is not interactive. */
-export async function showItemDetails(
-  items: UnifiedItem[],
-  itemId: string,
-  ctx: ExtensionCommandContext,
-): Promise<void> {
-  const item = items.find((candidate) => candidate.id === itemId);
-  if (!item) {
-    await showReport(ctx, { title: "Extension", lines: ["Not found."] });
-    return;
-  }
-  await handleItemAction(item, "details", ctx);
-}

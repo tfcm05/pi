@@ -7,7 +7,7 @@ import { Spacer } from "pi-tui";
 import type { AgentSessionEvent } from "../../../session/agent/agent-session.ts";
 import { createCompactionSummaryMessage, createCustomMessage } from "../../../shared/schema/messages.ts";
 import { theme } from "../../../ui-kit/theme/theme.ts";
-import { BranchSummaryStatusIndicator, CompactionStatusIndicator, RetryStatusIndicator } from "../components/chrome/status-indicator.ts";
+import { CompactionStatusIndicator, RetryStatusIndicator } from "../components/chrome/status-indicator.ts";
 import { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
 import { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
 import { ThemedText } from "../components/render/themed-text.ts";

@@ -65,7 +65,6 @@ export function splitPatterns(entries: string[]): { plain: string[]; patterns: s
 function collectFiles(
 	dir: string,
 	filePattern: RegExp,
-	skipNodeModules = true,
 	ignoreMatcher?: IgnoreMatcher,
 	rootDir?: string,
 ): string[] {
@@ -79,13 +78,13 @@ function collectFiles(
 	try {
 		for (const entry of readDirEntries(dir)) {
 			if (entry.name.startsWith(".")) continue;
-			if (skipNodeModules && entry.name === "node_modules") continue;
+			if (entry.name === "node_modules") continue;
 
 			const relPath = toPosixPath(relative(root, entry.path));
 			if (ig.ignores(entry.isDirectory ? `${relPath}/` : relPath)) continue;
 
 			if (entry.isDirectory) {
-				files.push(...collectFiles(entry.path, filePattern, skipNodeModules, ig, root));
+				files.push(...collectFiles(entry.path, filePattern, ig, root));
 			} else if (entry.isFile && filePattern.test(entry.name)) {
 				files.push(entry.path);
 			}
@@ -207,18 +206,11 @@ function collectFlatResourceEntries(dir: string, includeFile: (name: string) => 
 				entries.push(entry.path);
 			}
 		}
-	} catch (err) {
-		if (isEnoent(err)) {
-			return entries;
-		}
+	} catch {
 		return entries;
 	}
 
 	return entries;
-}
-
-function isEnoent(err: unknown): boolean {
-	return typeof err === "object" && err !== null && "code" in err && (err as { code?: string }).code === "ENOENT";
 }
 
 export function collectAutoPromptEntries(dir: string): string[] {
