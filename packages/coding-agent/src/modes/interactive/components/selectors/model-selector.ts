@@ -13,7 +13,7 @@ import {
 } from "pi-tui";
 import type { ModelRuntime } from "../../../../models/routing/model-runtime.ts";
 import { refreshModelCatalogs } from "../../view/model-catalog-refresh.ts";
-import { getModelSelectorSearchText } from "../../view/model-search.ts";
+import { getDistinctModelName, getModelSelectorSearchText } from "../../view/model-search.ts";
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyDisplayText, keyHint } from "../../../../ui-kit/keybinding-hints.ts";
@@ -323,8 +323,10 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
 			const currentMarker = isCurrent ? theme.fg("accent", "✓ ") : "  ";
 			const modelText = isSelected ? theme.fg("accent", item.id) : item.id;
+			const name = getDistinctModelName({ id: item.id, name: item.model.name });
+			const nameText = name ? theme.fg("muted", ` (${name})`) : "";
 			const providerBadge = theme.fg("muted", `[${item.provider}]`);
-			const line = `${cursor}${currentMarker}${modelText} ${providerBadge}${defaultBadge}`;
+			const line = `${cursor}${currentMarker}${modelText}${nameText} ${providerBadge}${defaultBadge}`;
 
 			this.listContainer.addChild(new Text(line, 0, 0));
 		}
