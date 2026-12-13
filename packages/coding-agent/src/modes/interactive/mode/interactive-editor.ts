@@ -410,6 +410,8 @@ export async function handleOpenExternalEditor(host: InteractiveEditorHost): Pro
 		});
 		if (result.status === "complete") {
 			host.editor.setText(result.content);
+		} else {
+			uiHelpers.showError(host, result.message);
 		}
 	} finally {
 		host.ui.start();

@@ -8,7 +8,10 @@ import { chmodSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { editInExternalEditor } from "../src/modes/interactive/external-editor.ts";
 import { bashExecutionToText, bashTruncationNote } from "../src/shared/schema/messages.ts";
+import { executeBashWithOperations } from "../src/tools/bash/bash-executor.ts";
+import { DEFAULT_MAX_BYTES, truncateTail } from "../src/tools/truncate.ts";
 import { OutputAccumulator } from "../src/tools/output-accumulator.ts";
 import { createBashToolDefinition, type BashOperations } from "../src/tools/bash/bash.ts";
 import { createOutputFileStream } from "../src/utils/storage/output-files.ts";
@@ -155,4 +158,52 @@ test("truncation notes name the file, or why there is none", () => {
 		timestamp: 0,
 	});
 	assert.match(text, /\[Output truncated\. Could not save the full output: EACCES/);
+});
+
+test("a huge line followed by blank lines retains its UTF-8 tail", async () => {
+	const output = "previous line\n" + "界".repeat(DEFAULT_MAX_BYTES) + "end of real output\n\n";
+	const clipped = truncateTail(output);
+	assert.equal(clipped.lastLinePartial, true);
+	assert.equal(clipped.truncatedBy, "bytes");
+	assert.equal(clipped.outputLines, 2);
+	assert.ok(clipped.outputBytes <= DEFAULT_MAX_BYTES);
+	assert.doesNotMatch(clipped.content, /\uFFFD/);
+	assert.match(clipped.content, /end of real output\n$/);
+	mkdirSync(scratch, { recursive: true });
+	let file: string | undefined;
+	try {
+		const { text, details } = await runBash(output);
+		file = details?.fullOutputPath;
+		assert.ok(file);
+		assert.equal(readFileSync(file, "utf8"), output);
+		assert.match(text, /end of real output\n+\[Showing the tail from line 2 /);
+		assert.doesNotMatch(text, /\(no output\)|line is 0B/);
+	} finally {
+		if (file) rmSync(file, { force: true });
+		rmSync(scratch, { recursive: true, force: true });
+	}
+});
+
+test("interactive bash keeps sanitized output after spill fails", async () => {
+	await withUnwritableTempDir(async () => {
+		const output = LONG_OUTPUT.replace(/\n/g, "\r\n") + "\x1b[32mfinish\x1b[0m\r\n";
+		const chunks: string[] = [];
+		const result = await executeBashWithOperations("echo long", scratch, printing(output), {
+			onChunk: (chunk) => chunks.push(chunk),
+		});
+		assert.equal(result.truncated, true);
+		assert.equal(result.fullOutputPath, undefined);
+		assert.ok(result.fullOutputError);
+		assert.match(result.output, /line 4000\nfinish$/);
+		assert.doesNotMatch(result.output, /[\r\x1b]/);
+		assert.match(chunks.join(""), /line 4000\nfinish\n$/);
+	});
+});
+
+test("an unwritable temp directory leaves an external-editor draft unchanged", async () => {
+	await withUnwritableTempDir(async () => {
+		const result = await editInExternalEditor({ command: "unused", content: "unsent draft" });
+		assert.equal(result.status, "failed");
+		assert.match(result.message, /External editor failed:.*; prompt unchanged/);
+	});
 });

@@ -122,6 +122,8 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 		child.stderr?.on("data", (chunk: Buffer) => this.lines.readStderr(chunk));
 		child.stderr?.on("error", (error) => this.emitError(error));
 		child.on("close", () => {
+			// Children can outlive the server even when it exits before close() is called.
+			if (USE_PROCESS_GROUPS) killProcessTree(child, "SIGTERM");
 			this.child = undefined;
 			this.lines.end();
 			this.emitClose();
@@ -173,13 +175,18 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 			const timers: ReturnType<typeof setTimeout>[] = [];
 			child.once("close", () => {
 				for (const timer of timers) clearTimeout(timer);
-				// Children of the server that ignored stdin closing would otherwise outlive it.
-				killProcessTree(child, "SIGTERM");
 				resolve();
 			});
 			const grace = Math.min(STDIN_CLOSE_GRACE_MS, closeTimeoutMs);
 			timers.push(setTimeout(() => killProcessTree(child, "SIGTERM"), grace));
-			timers.push(setTimeout(() => killProcessTree(child, "SIGKILL"), grace + closeTimeoutMs));
+			timers.push(
+				setTimeout(() => {
+					killProcessTree(child, "SIGKILL");
+					// An independent helper may still hold the server's output pipes open.
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+				}, grace + closeTimeoutMs),
+			);
 			child.stdin?.end();
 		});
 	}

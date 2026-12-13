@@ -135,7 +135,11 @@ export class OAuthCallbackServer {
 	}
 
 	private handle(rawUrl: string, response: ServerResponse): void {
-		const url = new URL(rawUrl, this.redirectUrl);
+		const url = URL.parse(rawUrl, this.redirectUrl);
+		if (!url) {
+			this.reply(response, 400, { ok: false, message: "Bad request" });
+			return;
+		}
 		if (!this.paths.includes(url.pathname)) {
 			this.reply(response, 404, { ok: false, message: "Not found" });
 			return;

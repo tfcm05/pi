@@ -17,7 +17,7 @@ import type { ToolDefinition, ToolExecutionContext } from "../tool-protocol.ts";
 import { OutputAccumulator, type OutputSnapshot } from "../output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "../renderers/bash.ts";
 import { wrapToolDefinition } from "../tool-definition-wrapper.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "../truncate.ts";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "../truncate.ts";
 import type { BashToolDetails } from "../renderers/tool-details.ts";
 export type { BashToolDetails };
 
@@ -375,8 +375,13 @@ export function createShellToolDefinition(
 					const startLine = truncation.totalLines - truncation.outputLines + 1;
 					const endLine = truncation.totalLines;
 					if (truncation.lastLinePartial) {
-						const lastLineSize = formatSize(output.getLastLineBytes());
-						text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${endLine} (line is ${lastLineSize}). ${fullOutputDescription}]`;
+						const retained = formatSize(truncation.outputBytes);
+						const lineBytes = output.getLastLineBytes();
+						const displayed =
+							lineBytes > 0 && truncation.outputLines === 1
+								? `last ${retained} of line ${startLine} (line is ${formatSize(lineBytes)})`
+								: `the tail from line ${startLine} (${retained})`;
+						text += `\n\n[Showing ${displayed}. ${fullOutputDescription}]`;
 					} else if (truncation.truncatedBy === "lines") {
 						text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. ${fullOutputDescription}]`;
 					} else {

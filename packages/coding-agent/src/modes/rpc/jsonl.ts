@@ -20,32 +20,31 @@ export function serializeJsonLine(value: unknown): string {
  */
 export function attachJsonlLineReader(stream: Readable, onLine: (line: string) => void): () => void {
 	const decoder = new StringDecoder("utf8");
-	let buffer = "";
+	const pending: string[] = [];
 
 	const emitLine = (line: string) => {
+		if (pending.length) {
+			pending.push(line);
+			line = pending.join("");
+			pending.length = 0;
+		}
 		onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
 	};
 
 	const onData = (chunk: string | Buffer) => {
-		buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
-
-		while (true) {
-			const newlineIndex = buffer.indexOf("\n");
-			if (newlineIndex === -1) {
-				return;
-			}
-
-			emitLine(buffer.slice(0, newlineIndex));
-			buffer = buffer.slice(newlineIndex + 1);
+		// Scan only the new chunk. Join a split record once, at the delimiter.
+		const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+		let start = 0;
+		for (let end = text.indexOf("\n"); end !== -1; end = text.indexOf("\n", start)) {
+			emitLine(text.slice(start, end));
+			start = end + 1;
 		}
+		if (start < text.length) pending.push(text.slice(start));
 	};
 
 	const onEnd = () => {
-		buffer += decoder.end();
-		if (buffer.length > 0) {
-			emitLine(buffer);
-			buffer = "";
-		}
+		const tail = decoder.end();
+		if (pending.length || tail) emitLine(tail);
 	};
 
 	stream.on("data", onData);

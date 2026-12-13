@@ -27,7 +27,7 @@ export interface TruncationResult {
 	outputLines: number;
 	/** Number of bytes in the truncated output */
 	outputBytes: number;
-	/** Whether the last line was partially truncated (only for tail truncation edge case) */
+	/** Tail truncation clipped the first retained line, possibly followed by blank lines. */
 	lastLinePartial: boolean;
 	/** Whether the first line exceeded the byte limit (for head truncation) */
 	firstLineExceedsLimit: boolean;
@@ -198,31 +198,23 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 
 	for (let i = lines.length - 1; i >= 0 && outputLinesArr.length < maxLines; i--) {
 		const line = lines[i];
-		const lineBytes = Buffer.byteLength(line, "utf-8") + (outputLinesArr.length > 0 ? 1 : 0); // +1 for newline
-
-		if (outputBytesCount + lineBytes > maxBytes) {
+		const separator = outputLinesArr.length ? 1 : 0;
+		const remaining = maxBytes - outputBytesCount - separator;
+		const bytes = Buffer.byteLength(line);
+		if (bytes > remaining) {
 			truncatedBy = "bytes";
-			// Edge case: if we haven't added ANY lines yet and this line exceeds maxBytes,
-			// take the end of the line (partial)
-			if (outputLinesArr.length === 0) {
-				const truncatedLine = truncateStringToBytesFromEnd(line, maxBytes);
-				outputLinesArr.unshift(truncatedLine);
-				outputBytesCount = Buffer.byteLength(truncatedLine, "utf-8");
+			// Don't let a few trailing blank lines hide the last meaningful output.
+			if (!outputLinesArr.length || (remaining > 0 && line.trim() && outputLinesArr.every((s) => !s.trim()))) {
+				outputLinesArr.push(truncateStringToBytesFromEnd(line, remaining));
 				lastLinePartial = true;
 			}
 			break;
 		}
-
-		outputLinesArr.unshift(line);
-		outputBytesCount += lineBytes;
+		outputLinesArr.push(line);
+		outputBytesCount += separator + bytes;
 	}
 
-	// If we exited due to line limit
-	if (outputLinesArr.length >= maxLines && outputBytesCount <= maxBytes) {
-		truncatedBy = "lines";
-	}
-
-	const outputContent = outputLinesArr.join("\n");
+	const outputContent = outputLinesArr.reverse().join("\n");
 	const finalOutputBytes = Buffer.byteLength(outputContent, "utf-8");
 
 	return {
