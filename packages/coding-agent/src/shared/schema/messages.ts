@@ -7,6 +7,7 @@
 
 import type { AgentMessage } from "pi-agent-core";
 import type { ImageContent, Message, TextContent } from "pi-ai";
+import { perfProbe } from "../../utils/process/perf-probe.ts";
 
 export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
 
@@ -146,135 +147,54 @@ export function createCustomMessage(
 	};
 }
 
-/**
- * Transform AgentMessages (including custom types) to LLM-compatible Messages.
- *
- * This is used by:
- * - Agent's transormToLlm option (for prompt calls and queued messages)
- * - Compaction brief compilation (prepareCompaction → compileCompactionSummary)
- * - Custom extensions and tools
- */
-
-const PERF_PROBE_KEY = Symbol.for("@pi/coding-agent/perf-probe");
-
 /** Cached LLM projection for custom agent messages; null means filtered out of context. */
 const convertToLlmCache = new WeakMap<AgentMessage, Message | null>();
-
-function bumpConvertToLlmProbe(messageCount: number): void {
-	type Probe = {
-		convertCalls: number;
-		convertMessages: number;
-		projectionRebuilds: number;
-		convertCacheHits: number;
-	};
-	const g = globalThis as typeof globalThis & { [PERF_PROBE_KEY]?: Probe };
-	const probe = (g[PERF_PROBE_KEY] ??= {
-		convertCalls: 0,
-		convertMessages: 0,
-		projectionRebuilds: 0,
-		convertCacheHits: 0,
-	});
-	probe.convertCalls++;
-	probe.convertMessages += messageCount;
-}
-
-function bumpConvertCacheHit(): void {
-	type Probe = {
-		convertCalls: number;
-		convertMessages: number;
-		projectionRebuilds: number;
-		convertCacheHits: number;
-	};
-	const g = globalThis as typeof globalThis & { [PERF_PROBE_KEY]?: Probe };
-	const probe = (g[PERF_PROBE_KEY] ??= {
-		convertCalls: 0,
-		convertMessages: 0,
-		projectionRebuilds: 0,
-		convertCacheHits: 0,
-	});
-	probe.convertCacheHits++;
-}
-
-function isCustomConvertRole(role: AgentMessage["role"]): boolean {
-	switch (role) {
-		case "bashExecution":
-		case "custom":
-		case "branchSummary":
-		case "compactionSummary":
-			return true;
-		default:
-			return false;
-	}
-}
 
 /** Drop cached LLM projection when an agent message object is mutated in place. */
 export function invalidateConvertToLlmCacheForMessage(message: AgentMessage): void {
 	convertToLlmCache.delete(message);
 }
 
-function convertAgentMessageToLlmUncached(m: AgentMessage): Message | undefined {
+/** Shared by batch conversion and token estimation. Cached results are read-only. */
+export function convertAgentMessageToLlm(m: AgentMessage): Message | undefined {
+	if (m.role === "user" || m.role === "assistant" || m.role === "toolResult" || m.role === "system") return m;
+	const cached = convertToLlmCache.get(m);
+	if (cached !== undefined) {
+		perfProbe.convertCacheHits++;
+		return cached ?? undefined;
+	}
+
+	let content: (TextContent | ImageContent)[] | undefined;
 	switch (m.role) {
 		case "bashExecution":
-			if (m.excludeFromContext) {
-				return undefined;
-			}
-			return {
-				role: "user",
-				content: [{ type: "text", text: bashExecutionToText(m) }],
-				timestamp: m.timestamp,
-			};
-		case "custom": {
-			const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
-			return {
-				role: "user",
-				content,
-				timestamp: m.timestamp,
-			};
-		}
+			if (!m.excludeFromContext) content = [{ type: "text", text: bashExecutionToText(m) }];
+			break;
+		case "custom":
+			content = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
+			break;
 		case "branchSummary":
-			return {
-				role: "user",
-				content: [{ type: "text" as const, text: BRANCH_SUMMARY_PREFIX + m.summary + BRANCH_SUMMARY_SUFFIX }],
-				timestamp: m.timestamp,
-			};
+			content = [{ type: "text", text: BRANCH_SUMMARY_PREFIX + m.summary + BRANCH_SUMMARY_SUFFIX }];
+			break;
 		case "compactionSummary":
-			return {
-				role: "user",
-				content: [
-					{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
-				],
-				timestamp: m.timestamp,
-			};
-		case "system":
-		case "user":
-		case "assistant":
-		case "toolResult":
-			return m;
-		default: {
-			const _exhaustiveCheck: never = m;
+			content = [{ type: "text", text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX }];
+			break;
+		default:
+			m satisfies never;
 			return undefined;
-		}
 	}
+	const converted: Message | undefined = content && { role: "user", content, timestamp: m.timestamp };
+	convertToLlmCache.set(m, converted ?? null);
+	return converted;
 }
 
-function convertAgentMessageToLlm(m: AgentMessage): Message | undefined {
-	if (isCustomConvertRole(m.role)) {
-		if (convertToLlmCache.has(m)) {
-			bumpConvertCacheHit();
-			const cached = convertToLlmCache.get(m)!;
-			return cached ?? undefined;
-		}
-		const converted = convertAgentMessageToLlmUncached(m);
-		// Cached messages are shared across callers; treat as read-only.
-		convertToLlmCache.set(m, converted ?? null);
-		return converted;
-	}
-	return convertAgentMessageToLlmUncached(m);
-}
-
+/** Convert agent messages for prompts, compaction and extension callers. */
 export function convertToLlm(messages: AgentMessage[]): Message[] {
-	bumpConvertToLlmProbe(messages.length);
-	return messages
-		.map((m): Message | undefined => convertAgentMessageToLlm(m))
-		.filter((m) => m !== undefined);
+	perfProbe.convertCalls++;
+	perfProbe.convertMessages += messages.length;
+	const result: Message[] = [];
+	for (const message of messages) {
+		const converted = convertAgentMessageToLlm(message);
+		if (converted !== undefined) result.push(converted);
+	}
+	return result;
 }

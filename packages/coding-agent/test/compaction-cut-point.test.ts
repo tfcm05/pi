@@ -9,12 +9,14 @@ import { test } from "node:test";
 import type { AgentMessage } from "pi-agent-core";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
+	estimateContextTokens,
 	estimateProjectedContextTokens,
 	findCutPoint,
 	findTurnStartIndex,
 	prepareCompaction,
 	shouldCompact,
 } from "../src/session/compaction/compaction.ts";
+import { selectContextEntries } from "../src/persistence/session-context-entries.ts";
 import { buildSessionProjection } from "../src/persistence/session-projection.ts";
 import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
 import type { ResolvedCompactionSettings } from "../src/shared/schema/compaction-types.ts";
@@ -334,4 +336,33 @@ test("prepareCompaction: same-length replacement of messages[i] falls back", () 
 	const fromDirty = prepareCompaction(entries, settings, dirty);
 	assert.deepEqual(fromDirty, expectedWithoutUsage);
 	assert.notEqual(estimateProjectedContextTokens(dirty, entries).tokens, expectedWithoutUsage.tokensBefore);
+});
+
+test("long restored sessions retain every entry after the latest compaction", () => {
+	const first = chain([user("first")])[0];
+	const old = { type: "compaction", id: "old", timestamp: "", parentId: null, summary: "Old", firstKeptEntryId: "first", tokensBefore: 5 } as const;
+	const recent = { ...old, id: "recent", summary: "Current" };
+	const tail = Array.from({ length: 150_000 }, (_, i) => ({
+		type: "label", id: String(i), timestamp: "", parentId: null, targetId: "first", label: undefined,
+	} as const));
+	const selected = selectContextEntries([first, old, recent, ...tail]);
+	assert.equal(selected.length, tail.length + 3);
+	assert.deepEqual(selected.slice(0, 3), [recent, first, old]);
+	assert.equal(selected.at(-1), tail.at(-1));
+});
+
+test("excluded shell commands do not split compaction turns or invalidate usage", () => {
+	const hidden = { id: "hidden", message: {
+		role: "bashExecution", command: "echo local", output: "x".repeat(25_000), timestamp: 100,
+		excludeFromContext: true, exitCode: 0, cancelled: false, truncated: false,
+	} } as const;
+	const base = [user("u0"), assistant("a0"), user("u1")];
+	const call = toolCall("a1");
+	const prepared = cut(chain([...base, hidden, call, toolResult("t1", 60_000)]), 100);
+	assert.equal(prepared.firstKeptEntryId, "a1");
+	assert.deepEqual(prepared.turnPrefixEntryIds, ["u1"]);
+	const messages = base.map(({ message }) => message);
+	assert.deepEqual(estimateContextTokens([...messages, hidden.message, call.message]), {
+		...estimateContextTokens([...messages, call.message]), lastUsageIndex: 4,
+	});
 });

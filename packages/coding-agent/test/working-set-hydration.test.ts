@@ -21,14 +21,14 @@ const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 const BLOB = "x".repeat(4096);
 
 /** A session shaped like a real long one: large pre-compaction region, small kept window, live tail. */
-function buildFixture(dir: string): string {
+function buildFixture(dir: string, version = 3): string {
 	const path = join(dir, "long.jsonl");
 	const lines: string[] = [];
 	let n = 1;
 	let prev: string | null = null;
 	const nextId = () => (n++).toString(16).padStart(8, "0");
 
-	lines.push(JSON.stringify({ type: "session", version: 3, id: "00000000-0000-7000-8000-000000000001", timestamp: TIMESTAMP, cwd: dir }));
+	lines.push(JSON.stringify({ type: "session", version, id: "00000000-0000-7000-8000-000000000001", timestamp: TIMESTAMP, cwd: dir }));
 	const push = (role: "user" | "assistant", text: string) => {
 		const id = nextId();
 		const message =
@@ -55,10 +55,12 @@ function buildFixture(dir: string): string {
 	}
 	const firstKept = push("user", "kept-user short");
 	push("assistant", "kept-assistant short");
-	lines.push(
-		JSON.stringify({ type: "compaction", id: nextId(), parentId: prev, timestamp: TIMESTAMP, summary: "Earlier work.", firstKeptEntryId: firstKept, tokensBefore: 99999 }),
-	);
-	prev = nextId();
+	const cut = nextId();
+	lines.push(JSON.stringify({
+		type: "compaction", id: cut, parentId: prev, timestamp: TIMESTAMP,
+		summary: "Earlier work.", firstKeptEntryId: firstKept, tokensBefore: 99999,
+	}));
+	prev = cut;
 	push("user", "after-user");
 
 	writeFileSync(path, `${lines.join("\n")}\n`);
@@ -101,8 +103,9 @@ test("opening a long session keeps the resident set small and the context honest
 
 		// Stubbing must not change the rebuilt context.
 		const byId = new Map(fullSession.map((e) => [e.id, e]));
-		const expected = buildContextEntries(fullSession.at(-1)?.id ?? null, byId as never);
-		assert.deepEqual(context.map((e) => e.id), expected.map((e) => e.id));
+		const expected = buildContextEntries(fullSession.at(-1)?.id ?? null, byId);
+		assert.equal(context[0].type, "compaction");
+		assert.deepEqual(context, expected);
 
 		// Nothing the model reads may be a hollow stub.
 		for (const e of context) {
@@ -119,6 +122,75 @@ test("opening a long session keeps the resident set small and the context honest
 	});
 });
 
+test("branching into a compacted prefix restores only the newly active history", () => {
+	inTempDir((dir) => {
+		const fixture = buildFixture(dir);
+		const original = loadEntriesFromFile(fixture).filter((entry) => entry.type !== "session");
+		for (const summary of [false, true]) {
+			const sm = SessionManager.open(fixture, dir);
+			const before = sm.getColdEntryIds().size;
+			if (summary) sm.branchWithSummary(original[3].id, "branch summary");
+			else sm.branch(original[3].id);
+			assert.deepEqual(sm.buildContextEntries().slice(0, 4), original.slice(0, 4));
+			assert.equal(sm.getColdEntryIds().size, before - 4);
+			sm.hydrateAll();
+			assert.deepEqual(sm.getEntries().slice(0, original.length), original);
+		}
+	});
+});
+
+test("an indexed session restores the last model even if all assistant replies were compacted", () => {
+	inTempDir((dir) => {
+		const path = buildFixture(dir);
+		const rows = loadEntriesFromFile(path);
+		const cut = rows.find((row) => row.type === "compaction");
+		assert.ok(cut);
+		cut.firstKeptEntryId = cut.id;
+		writeFileSync(path, rows.map((row) => JSON.stringify(row)).join("\n"));
+		const first = SessionManager.open(path, dir).buildSessionContext();
+		assert.deepEqual(first.model, { provider: "test", modelId: "test" });
+		const indexed = SessionManager.open(path, dir);
+		assert.deepEqual(indexed.buildSessionContext(), first);
+		assert.equal(indexed.getColdEntryIds().size, rows.indexOf(cut) - 1);
+
+		// Move the saved leaf to another branch. The old model source now starts as a bare stub.
+		const other = { type: "model_change", id: "other", parentId: null, timestamp: TIMESTAMP, provider: "x", modelId: "y" };
+		writeFileSync(path, [...rows, other].map((row) => JSON.stringify(row)).join("\n"));
+		loadWorkingSetFromFile(path);
+		const branched = SessionManager.open(path, dir);
+		assert.deepEqual(branched.buildSessionContext().model, { provider: "x", modelId: "y" });
+		branched.branch(rows.at(-1)!.id);
+		assert.deepEqual(branched.buildSessionContext(), first);
+	});
+});
+
+test("v2 migration rewrites original bodies, never cold stubs from a valid index", () => {
+	inTempDir((dir) => {
+		const path = buildFixture(dir, 2);
+		const original = loadWorkingSetFromFile(path).entries;
+		assert.ok(readFileSync(sessionIndexPath(path)).length);
+		assert.equal(SessionManager.open(path, dir).getHeader()?.version, 3);
+		const migrated = loadEntriesFromFile(path);
+		assert.deepEqual(migrated[0], { ...original[0], version: 3 });
+		assert.deepEqual(migrated.slice(1), original.slice(1));
+	});
+});
+
+test("scanning and indexed reads preserve a multi-chunk UTF-8 row and the shorter tail", () => {
+	inTempDir((dir) => {
+		const path = join(dir, "multi.jsonl");
+		const timestamp = TIMESTAMP;
+		const rows = [
+			{ type: "session", version: 3, id: "large", timestamp, cwd: dir },
+			{ type: "message", id: "one", parentId: null, timestamp, message: { role: "user", content: "中a".repeat(530_000), timestamp: 1 } },
+			{ type: "message", id: "two", parentId: "one", timestamp, message: { role: "user", content: "tail", timestamp: 2 } },
+		];
+		writeFileSync(path, rows.map((row) => JSON.stringify(row)).join("\r\n"));
+		assert.deepEqual(loadWorkingSetFromFile(path).entries, rows);
+		assert.deepEqual(loadWorkingSetFromFile(path).entries, rows);
+	});
+});
+
 test("a corrupt index fails closed instead of surfacing empty bodies", () => {
 	inTempDir((dir) => {
 		const fixture = buildFixture(dir);
@@ -130,13 +202,19 @@ test("a corrupt index fails closed instead of surfacing empty bodies", () => {
 		const reference = SessionManager.open(baseline, dir);
 		const expectedIds = JSON.stringify(reference.buildContextEntries().map((e) => e.id));
 
-		// A broken cut point and a dropped role: both must end in ids with real bodies.
+		// Missing and incorrect metadata must both fall back to the original JSONL.
 		for (const [name, mutate] of [
 			["omit-firstKept", (idx: { entries: Array<Record<string, unknown>> }) => {
 				for (const e of idx.entries) if (e.type === "compaction") delete e.firstKeptEntryId;
 			}],
 			["omit-role", (idx: { entries: Array<Record<string, unknown>> }) => {
 				for (const e of idx.entries) if (e.type === "message") delete e.role;
+			}],
+			["wrong-cut", (idx: { entries: Array<Record<string, unknown>> }) => {
+				for (const e of idx.entries) if (e.type === "compaction") e.firstKeptEntryId = "00000001";
+			}],
+			["wrong-leaf-type", (idx: { entries: Array<Record<string, unknown>> }) => {
+				idx.entries[idx.entries.length - 1].type = "label";
 			}],
 		] as const) {
 			const path = join(dir, `${name}.jsonl`);

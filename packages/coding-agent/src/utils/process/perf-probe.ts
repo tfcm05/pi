@@ -1,6 +1,6 @@
 /**
  * Process-wide performance counters for convertToLlm and session projection rebuilds.
- * Zero runtime dependencies; safe to import from tests and main.
+ * Shared across the CLI, SDK and extension module loaders.
  */
 
 import { isTruthyEnvFlag } from "./env.ts";
@@ -13,7 +13,6 @@ export type PerfProbeState = {
 	convertCacheHits: number;
 };
 
-/** Shared with inline bump sites in messages.ts and session-manager.ts (no static import there). */
 export const PERF_PROBE_GLOBAL_KEY = Symbol.for("@pi/coding-agent/perf-probe");
 
 type GlobalWithProbe = typeof globalThis & {
@@ -31,38 +30,7 @@ export function getOrCreatePerfProbe(): PerfProbeState {
 	});
 }
 
-export const perfProbe: PerfProbeState = {
-	get convertCalls() {
-		return getOrCreatePerfProbe().convertCalls;
-	},
-	set convertCalls(value: number) {
-		getOrCreatePerfProbe().convertCalls = value;
-	},
-	get convertMessages() {
-		return getOrCreatePerfProbe().convertMessages;
-	},
-	set convertMessages(value: number) {
-		getOrCreatePerfProbe().convertMessages = value;
-	},
-	get projectionRebuilds() {
-		return getOrCreatePerfProbe().projectionRebuilds;
-	},
-	set projectionRebuilds(value: number) {
-		getOrCreatePerfProbe().projectionRebuilds = value;
-	},
-	get projectionNoteAppends() {
-		return getOrCreatePerfProbe().projectionNoteAppends;
-	},
-	set projectionNoteAppends(value: number) {
-		getOrCreatePerfProbe().projectionNoteAppends = value;
-	},
-	get convertCacheHits() {
-		return getOrCreatePerfProbe().convertCacheHits;
-	},
-	set convertCacheHits(value: number) {
-		getOrCreatePerfProbe().convertCacheHits = value;
-	},
-};
+export const perfProbe = getOrCreatePerfProbe();
 
 export function resetPerfProbe(): void {
 	const state = getOrCreatePerfProbe();

@@ -1,38 +1,16 @@
-import type { AgentMessage } from "pi-agent-core";
 import {
 	type AssistantMessage,
 	getCurrentSystemMessage,
 	type ImageContent,
 	type Message,
-	type SystemMessage,
 	type TextContent,
-	type ToolResultMessage,
 	type Usage,
-	type UserMessage,
-	uuidv7,
 } from "pi-ai";
-import { randomUUID } from "crypto";
-import {
-	appendFileSync,
-	closeSync,
-	createReadStream,
-	existsSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	readdirSync,
-	readSync,
-	renameSync,
-	type Stats,
-	statSync,
-	unlinkSync,
-	writeFileSync,
-} from "fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, statSync, writeFileSync } from "fs";
 import { readdir, stat } from "fs/promises";
 import { basename, join, resolve } from "path";
-import { createInterface } from "readline";
-import { StringDecoder } from "string_decoder";
-import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../utils/storage/config.ts";
+import { perfProbe } from "../utils/process/perf-probe.ts";
+import { APP_NAME, getSessionsDir } from "../utils/storage/config.ts";
 import { normalizePath, resolvePath } from "../utils/storage/paths.ts";
 import {
 	advanceCacheScanPrev,
@@ -43,20 +21,14 @@ import {
 	type ModelPriceSource,
 } from "../models/observability/cache-stats.ts";
 import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/view/usage-totals.ts";
-import {
-	type BashExecutionMessage,
-	type CustomMessage,
-	createBranchSummaryMessage,
-	createCompactionSummaryMessage,
-	createCustomMessage,
-} from "../shared/schema/messages.ts";
+import type { BashExecutionMessage, CustomMessage } from "../shared/schema/messages.ts";
 import {
 	CURRENT_SESSION_VERSION,
+	applySessionSetting,
 	applyWorkingSetHydrate,
 	assertValidSessionId,
 	buildEntryIdsByMessage,
 	buildLabelEntries,
-	buildSessionContext,
 	buildSessionProjection,
 	createSessionId,
 	generateId,
@@ -95,9 +67,7 @@ import {
 	readSessionHeaderForDiscovery,
 	writeSessionIndex,
 	type EntryFileLocation,
-	type IndexedFileEntry,
 	type SessionIndexEntry,
-	type WorkingSetLoadResult,
 } from "./session-store.ts";
 import {
 	ALL_SESSION_LIST_PUBLISH_INTERVAL,
@@ -114,12 +84,8 @@ import {
 	type SessionInfo,
 	type SessionListProgress,
 } from "./session-discovery.ts";
-import {
-	getDefaultSessionDirPath,
-} from "./session-paths.ts";
-import {
-	buildContextEntries,
-} from "./session-context-entries.ts";
+import { getDefaultSessionDirPath } from "./session-paths.ts";
+import { buildContextEntries, entriesForHydration, resolveSessionPath } from "./session-context-entries.ts";
 
 // Stable public surface: re-export projection/persistence free functions and types.
 export {
@@ -189,24 +155,12 @@ export type ReadonlySessionManager = Pick<
 	| "getSessionName"
 >;
 
-
-const SESSION_PERF_PROBE_KEY = Symbol.for("@pi/coding-agent/perf-probe");
-
-function bumpSessionProbe(field: "projectionRebuilds" | "projectionNoteAppends"): void {
-	type Probe = {
-		convertCalls: number;
-		convertMessages: number;
-		projectionRebuilds: number;
-		projectionNoteAppends: number;
-	};
-	const g = globalThis as typeof globalThis & { [SESSION_PERF_PROBE_KEY]?: Probe };
-	const probe = (g[SESSION_PERF_PROBE_KEY] ??= {
-		convertCalls: 0,
-		convertMessages: 0,
-		projectionRebuilds: 0,
-		projectionNoteAppends: 0,
-	});
-	probe[field]++;
+/** Once exposed to a caller, arrays must be copied before the next append. */
+interface CachedView<T> {
+	leafId: string | null;
+	byIdSize: number;
+	value: T;
+	shared: boolean;
 }
 
 /** Footer usage totals plus the prompt-cache scan tail: both derived from fileEntries in one walk. */
@@ -237,18 +191,11 @@ export class SessionManager {
 	private coldIds: Set<string> = new Set();
 	/** After a cold hydrate miss we rebuild locations from JSONL at most once per open. */
 	private entryLocationsRepaired = false;
-	/**
-	 * Memoized projection for the current leaf, plus the state it was computed from.
-	 * Bumped by invalidateProjection() on every mutation that can change the resolved
-	 * context (append, branch, reset, hydrate, index rebuild).
-	 */
-	private projectionCache: SessionProjection | null = null;
-	private projectionCachedLeafId: string | null = null;
-	private projectionCachedByIdSize = 0;
+	private projectionCache: (CachedView<SessionProjection> & { messageCount: number }) | null = null;
 	/** Live message → entry id, memoized alongside the projection (see buildEntryIdsByMessage). */
 	private entryIdsByMessageCache: Map<object, string> | null = null;
 	/** Memoized root→leaf path for the current leaf (see getBranch). */
-	private branchCache: { leafId: string | null; byIdSize: number; path: SessionEntry[] } | null = null;
+	private branchCache: CachedView<SessionEntry[]> | null = null;
 
 	/**
 	 * Footer usage totals and the prompt-cache scan tail, derived from fileEntries. Null means "not
@@ -311,13 +258,7 @@ export class SessionManager {
 		return (this.derivedStats ??= this.computeDerivedStats());
 	}
 
-	/**
-	 * Keep the derived views in step with one append. The order matters:
-	 *  1. entries that reset the context cannot be folded in at all, so they invalidate and stop;
-	 *  2. the stats advance regardless of whether the projection can be extended (both the parent
-	 *     check and the dirty-array check below return early);
-	 *  3. only then does the projection extend, followed by the views derived from it.
-	 */
+	/** Structural edits invalidate both views. Ordinary appends advance whichever views are cached. */
 	private noteAppend(entry: SessionEntry, previousLeafId: string | null): void {
 		if (entry.type === "context_edit" || entry.type === "compaction") {
 			this.invalidateProjection();
@@ -326,11 +267,11 @@ export class SessionManager {
 		}
 
 		this.noteDerivedStatsAppend(entry);
-
-		const extension = this.extendProjectionAppend(entry, previousLeafId);
-		if (!extension) return;
-
-		this.noteEntryIdsAppend(entry.id, extension.projection, extension.messages);
+		if (entry.parentId !== previousLeafId) {
+			this.invalidateProjection();
+			return;
+		}
+		this.extendProjectionAppend(entry, previousLeafId);
 		this.noteBranchCacheAppend(entry, previousLeafId);
 	}
 
@@ -346,78 +287,52 @@ export class SessionManager {
 		this.cacheMissesMap = null;
 	}
 
-	/**
-	 * Fold one append into the memoized projection. Returns what was added, or null when the append
-	 * cannot be folded in: no cached projection, a leaf the caller moved away from, or a caller that
-	 * pushed into the handed-out messages array (those pushes are not entries, so extending would keep
-	 * them and force the context estimate onto the full-tree sum).
-	 */
-	private extendProjectionAppend(
-		entry: SessionEntry,
-		previousLeafId: string | null,
-	): { projection: SessionProjection; messages: SessionProjection["messages"] } | null {
+	private extendProjectionAppend(entry: SessionEntry, previousLeafId: string | null): void {
 		const cache = this.projectionCache;
-		if (!cache || entry.parentId !== previousLeafId) return null;
-
-		const projectedLength = cache.entries.reduce((sum, projected) => sum + projected.messages.length, 0);
-		if (cache.messages.length !== projectedLength) {
+		if (!cache) return;
+		const previous = cache.value;
+		// Callers can append a streaming tail to the handed-out messages. Never persist it in the cache.
+		if (
+			cache.leafId !== previousLeafId ||
+			cache.byIdSize !== this.byId.size - 1 ||
+			previous.messages.length !== cache.messageCount
+		) {
 			this.invalidateProjection();
-			return null;
-		}
-
-		bumpSessionProbe("projectionNoteAppends");
-
-		const messages = projectContextEntry(entry, undefined);
-		const projectedEntry: ProjectedSessionEntry = { sourceEntry: entry, messages };
-
-		let thinkingLevel = cache.thinkingLevel;
-		let model = cache.model;
-		if (entry.type === "thinking_level_change") {
-			thinkingLevel = entry.thinkingLevel;
-		} else if (entry.type === "model_change") {
-			model = { provider: entry.provider, modelId: entry.modelId };
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
-			model = { provider: entry.message.provider, modelId: entry.message.model };
-		}
-
-		const projection: SessionProjection = {
-			entries: [...cache.entries, projectedEntry],
-			messages: [...cache.messages, ...messages],
-			thinkingLevel,
-			model,
-		};
-		this.rememberProjection(projection);
-		return { projection, messages };
-	}
-
-	private noteEntryIdsAppend(
-		entryId: string,
-		projection: SessionProjection,
-		messages: SessionProjection["messages"],
-	): void {
-		const cache = this.entryIdsByMessageCache;
-		if (!cache) {
-			this.entryIdsByMessageCache = buildEntryIdsByMessage(projection);
 			return;
 		}
-		for (const message of messages) cache.set(message, entryId);
+
+		perfProbe.projectionNoteAppends++;
+		const messages = projectContextEntry(entry, undefined);
+		const projected: ProjectedSessionEntry = { sourceEntry: entry, messages };
+		if (cache.shared) {
+			cache.value = {
+				...previous,
+				entries: previous.entries.concat(projected),
+				messages: previous.messages.concat(messages),
+			};
+			cache.shared = false;
+		} else {
+			previous.entries.push(projected);
+			for (const message of messages) previous.messages.push(message);
+		}
+		applySessionSetting(cache.value, entry);
+		cache.messageCount = cache.value.messages.length;
+		cache.leafId = this.leafId;
+		cache.byIdSize = this.byId.size;
+		for (const message of messages) this.entryIdsByMessageCache?.set(message, entry.id);
 	}
 
-	/** Extend the root→leaf cache when it was built for exactly the tree this entry was appended to. */
 	private noteBranchCacheAppend(entry: SessionEntry, previousLeafId: string | null): void {
 		const cache = this.branchCache;
 		if (!cache || cache.leafId !== previousLeafId || cache.byIdSize !== this.byId.size - 1) {
 			this.branchCache = null;
 			return;
 		}
-		this.branchCache = { leafId: this.leafId, byIdSize: this.byId.size, path: [...cache.path, entry] };
-	}
-
-	/** Install a projection and record the state it belongs to (the key the cache compares against). */
-	private rememberProjection(projection: SessionProjection): void {
-		this.projectionCache = projection;
-		this.projectionCachedLeafId = this.leafId;
-		this.projectionCachedByIdSize = this.byId.size;
+		if (cache.shared) cache.value = cache.value.concat(entry);
+		else cache.value.push(entry);
+		cache.shared = false;
+		cache.leafId = this.leafId;
+		cache.byIdSize = this.byId.size;
 	}
 
 	private constructor(
@@ -1012,8 +927,12 @@ export class SessionManager {
 	}
 
 	/** Install a re-read cold entry; the caller decides when to invalidate derived views. */
-	private installHydratedEntry(id: string, full: SessionEntry, location: EntryFileLocation): void {
-		const index = this.fileEntries.findIndex((e) => e.type !== "session" && e.id === id);
+	private installHydratedEntry(
+		id: string,
+		full: SessionEntry,
+		location: EntryFileLocation,
+		index = this.fileEntries.findIndex((e) => e.type !== "session" && e.id === id),
+	): void {
 		if (index >= 0) this.fileEntries[index] = full;
 		this.byId.set(id, full);
 		this.coldIds.delete(id);
@@ -1053,27 +972,32 @@ export class SessionManager {
 	 * Model context does not need this — buildContextEntries already uses the working set.
 	 */
 	hydrateAll(_reason?: string): void {
-		if (this.coldIds.size === 0) return;
+		this.hydrateColdEntries(this.coldIds);
+	}
+
+	private hydrateColdEntries(ids: ReadonlySet<string>): void {
+		if (!ids.size) return;
 		if (!this.sessionFile || !this.entryLocations) {
 			this.coldIds.clear();
 			return;
 		}
-		// one fd for the whole batch instead of per-entry open/read/close.
-		// Per-entry hydrateEntry remains as the miss fallback so the repair stays exact.
-		const ids = [...this.coldIds];
-		const located: Array<{ id: string; location: EntryFileLocation }> = [];
-		for (const id of ids) {
-			const location = this.entryLocations.get(id);
-			if (location) located.push({ id, location });
+		// Carry file slots through one batch; per-entry fallback still repairs stale offsets.
+		const located: Array<{ id: string; index: number; location: EntryFileLocation }> = [];
+		for (let index = 0; index < this.fileEntries.length; index++) {
+			const entry = this.fileEntries[index];
+			if (entry.type === "session" || !ids.has(entry.id)) continue;
+			const location = this.entryLocations.get(entry.id);
+			if (location) located.push({ id: entry.id, index, location });
+			if (located.length === ids.size) break;
 		}
 		const rows = readEntriesAtLocations(this.sessionFile, located.map((l) => l.location));
 		let installed = false;
 		for (let i = 0; i < located.length; i++) {
-			const { id, location } = located[i]!;
+			const { id, index, location } = located[i];
 			const parsed = rows[i];
 			// dirty offset must not transplant another row's payload under this id.
 			if (!parsed || parsed.type === "session" || parsed.id !== id) continue;
-			this.installHydratedEntry(id, parsed as SessionEntry, location);
+			this.installHydratedEntry(id, parsed, location, index);
 			installed = true;
 		}
 		// Derived views rebuild once for the batch, not per entry.
@@ -1187,28 +1111,16 @@ export class SessionManager {
 	 * without caching.
 	 */
 	getBranch(fromId?: string): SessionEntry[] {
-		if (fromId === undefined) {
-			const cache = this.branchCache;
-			if (cache && cache.leafId === this.leafId && cache.byIdSize === this.byId.size) {
-				return cache.path;
-			}
+		// Structural walks use byId, not getEntry, so they never hydrate cold payloads.
+		if (fromId !== undefined) return resolveSessionPath(fromId, this.byId);
+		const cache = this.branchCache;
+		if (cache && cache.leafId === this.leafId && cache.byIdSize === this.byId.size) {
+			cache.shared = true;
+			return cache.value;
 		}
-
-		const path: SessionEntry[] = [];
-		const startId = fromId ?? this.leafId;
-		// Use byId (not getEntry) so structural walks do not hydrate the entire cold zone.
-		let current = startId ? this.byId.get(startId) : undefined;
-		while (current) {
-			path.push(current);
-			current = current.parentId ? this.byId.get(current.parentId) : undefined;
-		}
-		path.reverse();
-
-		if (fromId === undefined) {
-			this.branchCache = { leafId: this.leafId, byIdSize: this.byId.size, path };
-		}
-
-		return path;
+		const value = resolveSessionPath(this.leafId, this.byId);
+		this.branchCache = { leafId: this.leafId, byIdSize: this.byId.size, value, shared: true };
+		return value;
 	}
 
 	/**
@@ -1225,23 +1137,22 @@ export class SessionManager {
 	 * Uses tree traversal from current leaf.
 	 */
 	buildSessionProjection(): SessionProjection {
-		// Memoized: the walk from leaf to root is O(depth) and callers hit this on every request
-		// path (compaction checks, prepareRequest), sometimes twice in one frame. Every mutation that
-		// can change the resolved context calls invalidateProjection(); the (leaf, entry count) key
-		// additionally self-heals across appends.
-		const cached = this.projectionCache;
-		if (
-			cached &&
-			this.projectionCachedLeafId === this.leafId &&
-			this.projectionCachedByIdSize === this.byId.size
-		) {
-			return cached;
+		const cache = this.projectionCache;
+		if (cache && cache.leafId === this.leafId && cache.byIdSize === this.byId.size) {
+			cache.shared = true;
+			return cache.value;
 		}
-
-		bumpSessionProbe("projectionRebuilds");
-		const projection = buildSessionProjection(this.leafId, this.byId);
-		this.rememberProjection(projection);
-		return projection;
+		perfProbe.projectionRebuilds++;
+		const value = buildSessionProjection(this.leafId, this.byId);
+		this.projectionCache = {
+			leafId: this.leafId,
+			byIdSize: this.byId.size,
+			value,
+			shared: true,
+			messageCount: value.messages.length,
+		};
+		this.entryIdsByMessageCache = null;
+		return value;
 	}
 
 	buildSessionContext(): SessionContext {
@@ -1296,40 +1207,26 @@ export class SessionManager {
 	 */
 	getTree(): SessionTreeNode[] {
 		this.hydrateAll("getTree");
-		const entries = this.getEntries();
 		const nodeMap = new Map<string, SessionTreeNode>();
 		const roots: SessionTreeNode[] = [];
 
 		// Create nodes with resolved labels
-		for (const entry of entries) {
+		for (const entry of this.byId.values()) {
 			const label = this.labelsById.get(entry.id);
 			const labelTimestamp = this.labelTimestampsById.get(entry.id);
 			nodeMap.set(entry.id, { entry, children: [], label, labelTimestamp });
 		}
 
-		// Build tree
-		for (const entry of entries) {
-			const node = nodeMap.get(entry.id)!;
-			if (entry.parentId === null || entry.parentId === entry.id) {
-				roots.push(node);
-			} else {
-				const parent = nodeMap.get(entry.parentId);
-				if (parent) {
-					parent.children.push(node);
-				} else {
-					// Orphan - treat as root
-					roots.push(node);
-				}
-			}
+		for (const node of nodeMap.values()) {
+			const parentId = node.entry.parentId;
+			const parent = parentId === null ? undefined : nodeMap.get(parentId);
+			if (parent && parent !== node) parent.children.push(node);
+			else roots.push(node);
 		}
 
-		// Sort children by timestamp (oldest first, newest at bottom)
-		// Use iterative approach to avoid stack overflow on deep trees
-		const stack: SessionTreeNode[] = [...roots];
-		while (stack.length > 0) {
-			const node = stack.pop()!;
-			node.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
-			stack.push(...node.children);
+		// Every node is already indexed; no traversal stack is needed for deep or wide trees.
+		for (const { children } of nodeMap.values()) {
+			if (children.length > 1) children.sort((a, b) => Date.parse(a.entry.timestamp) - Date.parse(b.entry.timestamp));
 		}
 
 		return roots;
@@ -1348,6 +1245,14 @@ export class SessionManager {
 	branch(branchFromId: string): void {
 		if (!this.byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
+		}
+		// A direct branch need not have opened getTree(). Only the new working set needs bodies.
+		if (this.coldIds.size) {
+			const needed = new Set<string>();
+			for (const entry of entriesForHydration(branchFromId, this.byId)) {
+				if (this.coldIds.has(entry.id)) needed.add(entry.id);
+			}
+			this.hydrateColdEntries(needed);
 		}
 		this.leafId = branchFromId;
 		this.invalidateProjection();
@@ -1375,14 +1280,9 @@ export class SessionManager {
 		fromHook?: boolean,
 		usage?: Usage,
 	): string {
-		if (branchFromId !== null && !this.byId.has(branchFromId)) {
-			throw new Error(`Entry ${branchFromId} not found`);
-		}
 		const fromId = this.leafId ?? "root";
-		this.leafId = branchFromId;
-		// Branch switch is structural: the abandoned path leaves the projection, so the
-		// incremental noteAppend path must not extend a projection rooted at the old leaf.
-		this.invalidateProjection();
+		if (branchFromId === null) this.resetLeaf();
+		else this.branch(branchFromId);
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: generateId(this.byId),

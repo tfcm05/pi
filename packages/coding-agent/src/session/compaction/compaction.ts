@@ -20,7 +20,7 @@ import type {
 	CompactionResult,
 	ResolvedCompactionSettings,
 } from "../../shared/schema/compaction-types.ts";
-import { convertToLlm } from "../../shared/schema/messages.ts";
+import { convertAgentMessageToLlm } from "../../shared/schema/messages.ts";
 import { SETTINGS_DEFAULTS } from "../../shared/settings/settings-defaults.ts";
 import { selectContextEntries } from "../../persistence/session-context-entries.ts";
 import type { CompactionEntry, SessionEntry } from "../../shared/schema/session-entry.ts";
@@ -45,51 +45,20 @@ export interface CompactionDetails {
 	modifiedFiles: string[];
 }
 
-/**
- * Extract file operations from messages and previous compaction entries.
- */
-function extractFileOperations(
-	messages: AgentMessage[],
-	entries: SessionEntry[],
-	prevCompactionIndex: number,
-): FileOperations {
+/** Carry forward only the file ledger from pi-generated summaries. */
+function extractFileOperations(previous: CompactionEntry | undefined): FileOperations {
 	const fileOps = createFileOps();
-
-	// Collect from previous compaction's details (if pi-generated)
-	if (prevCompactionIndex >= 0) {
-		const prevCompaction = entries[prevCompactionIndex] as CompactionEntry;
-		if (!prevCompaction.fromHook && prevCompaction.details) {
-			// fromHook field kept for session file compatibility
-			const details = prevCompaction.details as CompactionDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(f);
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				for (const f of details.modifiedFiles) fileOps.edited.add(f);
-			}
-		}
+	if (previous?.details && !previous.fromHook) {
+		const { readFiles, modifiedFiles } = previous.details as CompactionDetails;
+		if (Array.isArray(readFiles)) for (const file of readFiles) fileOps.read.add(file);
+		if (Array.isArray(modifiedFiles)) for (const file of modifiedFiles) fileOps.edited.add(file);
 	}
-
-	// Extract from tool calls in messages
-	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps);
-	}
-
 	return fileOps;
 }
 
-// ============================================================================
-// Message Extraction
-// ============================================================================
-
-/**
- * Extract AgentMessage from an entry if it produces one.
- * Returns undefined for entries that don't contribute to LLM context.
- */
-function getMessagesFromProjectedEntryForCompaction(entry: ProjectedSessionEntry): AgentMessage[] {
-	if (entry.sourceEntry.type === "compaction") return [];
-	// System messages are prompt state, not conversation; the compaction entry carries their replay.
-	return entry.messages.filter((message) => message.role !== "system");
+/** `!!` shell history is kept for the UI, not the model. */
+function isExcludedBash(message: AgentMessage): boolean {
+	return message.role === "bashExecution" && message.excludeFromContext === true;
 }
 
 /** For callers with no settings manager at hand; the values live in the settings schema. */
@@ -136,12 +105,11 @@ export function getLastAssistantUsage(entries: SessionEntry[]): Usage | undefine
 	return undefined;
 }
 
-/** Map one AgentMessage to an LLM Message for pi-ai estimation; skipped roles become empty user. */
+// Preserve the input index without counting an omitted message as a newer prefix.
+const omittedMessage: Message = { role: "user", content: "", timestamp: Number.NEGATIVE_INFINITY };
+
 function toEstimateMessage(message: AgentMessage): Message {
-	const [converted] = convertToLlm([message]);
-	if (converted) return converted;
-	const timestamp = "timestamp" in message && typeof message.timestamp === "number" ? message.timestamp : 0;
-	return { role: "user", content: "", timestamp };
+	return convertAgentMessageToLlm(message) ?? omittedMessage;
 }
 
 /** Estimate tokens for one AgentMessage via AgentMessage→Message then pi-ai. */
@@ -175,16 +143,15 @@ export function estimateProjectedContextTokens(
 			projectedMessageIndex = nextMessageIndex;
 		}
 
-		const usageEntryIndex = usageEntryId ? branchEntries.findIndex((entry) => entry.id === usageEntryId) : -1;
-		let latestInvalidatingEntryIndex = -1;
+		// Usage is valid only if we reach its source before a later structural edit.
 		for (let i = branchEntries.length - 1; i >= 0; i--) {
 			const entry = branchEntries[i];
-			if (entry.type === "context_edit" || entry.type === "compaction") {
-				latestInvalidatingEntryIndex = i;
-				break;
-			}
+			if (entry.type === "context_edit" || entry.type === "compaction") break;
+			if (entry.id === usageEntryId) return estimate;
 		}
-		if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate;
+	} else if (!projection.messages.some((message) => message.role === "system")) {
+		// pi-ai already summed the entire transcript. Only system patches need replay.
+		return estimate;
 	}
 
 	const currentSystem = getCurrentSystemMessage(projection.messages);
@@ -215,33 +182,21 @@ export function shouldCompact(contextTokens: number, contextWindow: number, sett
 // ============================================================================
 
 function isCutPointMessage(message: AgentMessage): boolean {
-	switch (message.role) {
-		case "user":
-		case "assistant":
-		case "bashExecution":
-		case "custom":
-		case "branchSummary":
-		case "compactionSummary":
-			return true;
-		case "toolResult":
-			return false;
-	}
-	return false;
+	return message.role === "assistant" || isTurnStartMessage(message);
 }
 
 function isTurnStartMessage(message: AgentMessage): boolean {
 	switch (message.role) {
 		case "user":
-		case "bashExecution":
 		case "custom":
 		case "branchSummary":
 		case "compactionSummary":
 			return true;
-		case "assistant":
-		case "toolResult":
+		case "bashExecution":
+			return !isExcludedBash(message);
+		default:
 			return false;
 	}
-	return false;
 }
 
 /**
@@ -342,55 +297,26 @@ function findProjectedCutIndex(
 	endIndex: number,
 	keepRecentTokens: number,
 ): number {
-	const cutPoints: number[] = [];
-	for (let i = startIndex; i < endIndex; i++) {
-		const entry = entries[i];
-		if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) cutPoints.push(i);
-	}
-	if (cutPoints.length === 0) {
-		return startIndex;
-	}
-
+	// Track the nearest legal boundary while counting backwards. If the tail itself
+	// exceeds the budget, continue to the last boundary before it.
+	let cutIndex = -1;
 	let accumulatedTokens = 0;
 	let exceededBudget = false;
-	let cutIndex = cutPoints[0];
 	for (let i = endIndex - 1; i >= startIndex; i--) {
-		const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
-		if (messageTokens === 0) continue;
-		accumulatedTokens += messageTokens;
-		if (accumulatedTokens >= keepRecentTokens) {
-			exceededBudget = true;
-			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
-			break;
+		const entry = entries[i];
+		if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) cutIndex = i;
+		if (!exceededBudget) {
+			for (const message of entry.messages) accumulatedTokens += estimateTokens(message);
+			exceededBudget = accumulatedTokens > 0 && accumulatedTokens >= keepRecentTokens;
 		}
+		if (exceededBudget && cutIndex !== -1) break;
 	}
+	if (cutIndex === -1) return startIndex;
 
 	// A recovery attempt and its omission edits are context-invisible after the last
 	// visible input. Advance only for a closed suffix containing an omitted assistant
 	// attempt; arbitrary metadata must not move the cut past unsent input.
-	const suffix = entries.slice(cutIndex + 1, endIndex);
-	const isIntrinsicallyVisible = (entry: ProjectedSessionEntry): boolean =>
-		entry.sourceEntry.type !== "context_edit" && sessionEntryToContextMessages(entry.sourceEntry).length > 0;
-	const isOmitted = (entry: ProjectedSessionEntry): boolean =>
-		isIntrinsicallyVisible(entry) && entry.messages.length === 0;
-	const omittedSuffixIds = new Set(suffix.filter(isOmitted).map((entry) => entry.sourceEntry.id));
-	const hasExternalReplacement = suffix.some(
-		(entry) =>
-			entry.sourceEntry.type === "context_edit" &&
-			entry.sourceEntry.replacement !== null &&
-			!omittedSuffixIds.has(entry.sourceEntry.targetId),
-	);
-	const isRecoveryOmissionSuffix =
-		exceededBudget &&
-		!hasExternalReplacement &&
-		suffix.some(
-			(entry) =>
-				entry.sourceEntry.type === "message" && entry.sourceEntry.message.role === "assistant" && isOmitted(entry),
-		) &&
-		suffix.every(
-			(entry) => entry.sourceEntry.type !== "compaction" && (!isIntrinsicallyVisible(entry) || isOmitted(entry)),
-		);
-	if (isRecoveryOmissionSuffix) cutIndex++;
+	if (exceededBudget && isRecoveryOmissionSuffix(entries, cutIndex + 1, endIndex)) cutIndex++;
 
 	while (cutIndex > startIndex) {
 		const previous = entries[cutIndex - 1];
@@ -400,26 +326,39 @@ function findProjectedCutIndex(
 	return cutIndex;
 }
 
+function isRecoveryOmissionSuffix(entries: ProjectedSessionEntry[], start: number, end: number): boolean {
+	const omitted = new Set<string>();
+	let hasAssistant = false;
+	for (let i = start; i < end; i++) {
+		const { sourceEntry, messages } = entries[i];
+		if (messages.length || sourceEntry.type === "compaction") return false;
+		if (sessionEntryToContextMessages(sourceEntry).length === 0) continue;
+		omitted.add(sourceEntry.id);
+		if (sourceEntry.type === "message" && sourceEntry.message.role === "assistant") hasAssistant = true;
+	}
+	if (!hasAssistant) return false;
+	for (let i = start; i < end; i++) {
+		const { sourceEntry } = entries[i];
+		if (sourceEntry.type === "context_edit" && sourceEntry.replacement !== null && !omitted.has(sourceEntry.targetId)) {
+			return false;
+		}
+	}
+	return true;
+}
 
-/** True when `projection` is the current view of `pathEntries` and its messages array was not mutated. */
+/** Require the same source entries and the same flattened messages, in order. */
 function isReusableSessionProjection(projection: SessionProjection, pathEntries: SessionEntry[]): boolean {
 	const selected = selectContextEntries(pathEntries);
 	if (projection.entries.length !== selected.length) return false;
-	const projectedMessageCount = projection.entries.reduce((sum, entry) => sum + entry.messages.length, 0);
-	if (projection.messages.length !== projectedMessageCount) return false;
-	for (let i = 0; i < selected.length; i++) {
-		if (projection.entries[i].sourceEntry !== selected[i]) return false;
-	}
-	// tokensBefore reads the flat array; cut/brief read entry.messages. Require
-	// the same objects in the same order, not just the same length.
 	let offset = 0;
-	for (const entry of projection.entries) {
-		for (let i = 0; i < entry.messages.length; i++) {
-			if (projection.messages[offset + i] !== entry.messages[i]) return false;
+	for (let i = 0; i < selected.length; i++) {
+		const entry = projection.entries[i];
+		if (entry.sourceEntry !== selected[i]) return false;
+		for (const message of entry.messages) {
+			if (projection.messages[offset++] !== message) return false;
 		}
-		offset += entry.messages.length;
 	}
-	return true;
+	return offset === projection.messages.length;
 }
 
 /**
@@ -446,20 +385,10 @@ export function prepareCompaction(
 					new Map(pathEntries.map((entry) => [entry.id, entry])),
 				);
 	const projectedEntries = projection.entries;
-	const sourceEntries = projectedEntries.map((entry) => entry.sourceEntry);
-	// The newest compaction is projected first. Older compaction entries can still
-	// occur in its retained raw range, but their projected contribution is empty.
-	const prevCompactionIndex = projectedEntries.findIndex(
-		(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
-	);
-
-	let previousSummary: string | undefined;
-	let boundaryStart = 0;
-	if (prevCompactionIndex >= 0) {
-		previousSummary = (projectedEntries[prevCompactionIndex].sourceEntry as CompactionEntry).summary;
-		// The canonical projection has already selected the previous compaction's retained tail.
-		boundaryStart = prevCompactionIndex + 1;
-	}
+	// Only the latest compaction contributes a checkpoint, always at index zero.
+	const first = projectedEntries[0];
+	const previous = first?.sourceEntry.type === "compaction" && first.messages.length ? first.sourceEntry : undefined;
+	const boundaryStart = previous ? 1 : 0;
 	const boundaryEnd = projectedEntries.length;
 	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
 	const cutIndex = findProjectedCutIndex(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
@@ -475,18 +404,22 @@ export function prepareCompaction(
 	const turnStartIndex = cutStartsTurn ? -1 : findProjectedTurnStartIndex(projectedEntries, cutIndex, boundaryStart);
 	const isSplitTurn = !cutStartsTurn && turnStartIndex !== -1;
 	const historyEnd = isSplitTurn ? turnStartIndex : cutIndex;
+	const fileOps = extractFileOperations(previous);
 
 	const collect = (from: number, to: number): { messages: AgentMessage[]; ids: string[] } => {
 		const messages: AgentMessage[] = [];
 		const ids: string[] = [];
-		for (const entry of projectedEntries.slice(from, to)) {
-			// Boilerplate another extension injects every turn is left out of the brief.
-			// It is decided here, so cut selection and the token estimate keep counting it.
-			const source = entry.sourceEntry;
-			if (source.type === "custom_message" && settings.skipCustomTypes.includes(source.customType)) continue;
-			const entryMessages = getMessagesFromProjectedEntryForCompaction(entry);
-			messages.push(...entryMessages);
-			for (let i = 0; i < entryMessages.length; i++) ids.push(entry.sourceEntry.id);
+		for (let i = from; i < to; i++) {
+			const { sourceEntry, messages: projected } = projectedEntries[i];
+			// System state is replayed separately; skipped extension boilerplate still counts toward the cut.
+			if (sourceEntry.type === "compaction") continue;
+			if (sourceEntry.type === "custom_message" && settings.skipCustomTypes.includes(sourceEntry.customType)) continue;
+			for (const message of projected) {
+				if (message.role === "system" || isExcludedBash(message)) continue;
+				messages.push(message);
+				ids.push(sourceEntry.id);
+				extractFileOpsFromMessage(message, fileOps);
+			}
 		}
 		return { messages, ids };
 	};
@@ -494,10 +427,6 @@ export function prepareCompaction(
 	const history = collect(boundaryStart, historyEnd);
 	const turnPrefix = isSplitTurn ? collect(turnStartIndex, cutIndex) : { messages: [], ids: [] };
 	if (history.messages.length === 0 && turnPrefix.messages.length === 0) return undefined;
-
-	// Extract file operations from edited model-visible messages and the previous compaction.
-	const fileOps = extractFileOperations(history.messages, sourceEntries, prevCompactionIndex);
-	for (const message of turnPrefix.messages) extractFileOpsFromMessage(message, fileOps);
 
 	return {
 		firstKeptEntryId,
@@ -507,7 +436,7 @@ export function prepareCompaction(
 		turnPrefixEntryIds: turnPrefix.ids,
 		isSplitTurn,
 		tokensBefore,
-		previousSummary,
+		previousSummary: previous?.summary,
 		fileOps,
 		settings,
 	};

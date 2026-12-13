@@ -1,52 +1,24 @@
 import type { AgentMessage } from "pi-agent-core";
-import {
-	type AssistantMessage,
-	getCurrentSystemMessage,
-	type ImageContent,
-	type Message,
-	type SystemMessage,
-	type TextContent,
-	type ToolResultMessage,
-	type Usage,
-	type UserMessage,
-	uuidv7,
-} from "pi-ai";
+import { uuidv7 } from "pi-ai";
 import { randomUUID } from "crypto";
-import { join } from "path";
-import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../utils/storage/config.ts";
-import { normalizePath, resolvePath } from "../utils/storage/paths.ts";
-import { buildContextEntries, resolveSessionPath, selectContextEntries } from "./session-context-entries.ts";
-import { getDefaultSessionDirPath } from "./session-paths.ts";
+import { buildContextEntries, findModelSource, resolveSessionPath, selectContextEntries } from "./session-context-entries.ts";
+import { CURRENT_SESSION_VERSION, isNeverStripType, parseSessionEntries } from "./session-store.ts";
 import {
-	type BashExecutionMessage,
-	type CustomMessage,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "../shared/schema/messages.ts";
 import type {
-	BranchSummaryEntry,
 	CompactionEntry,
 	ContextEditEntry,
-	ContextEditableContent,
-	CustomEntry,
-	CustomMessageEntry,
 	FileEntry,
 	LabelEntry,
-	ModelChangeEntry,
 	SessionEntry,
-	SessionEntryBase,
 	SessionHeader,
-	SessionInfoEntry,
 	SessionMessageEntry,
-	ThinkingLevelChangeEntry,
-	UsageEntry,
 } from "../shared/schema/session-entry.ts";
-export const CURRENT_SESSION_VERSION = 3;
 
-/** Session entry types and in-memory projection helpers (disk IO lives in session-store / session-discovery). */
-
-
+export { CURRENT_SESSION_VERSION, parseSessionEntries };
 
 export interface NewSessionOptions {
 	id?: string;
@@ -212,29 +184,18 @@ export function migrateSessionEntries(entries: FileEntry[]): void {
 }
 
 export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		if (entries[i].type === "compaction") {
-			return entries[i] as CompactionEntry;
-		}
-	}
-	return null;
+	return entries.findLast((entry) => entry.type === "compaction") ?? null;
 }
-function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "thinkingLevel" | "model"> {
 
-	let thinkingLevel = "off";
-	let model: { provider: string; modelId: string } | null = null;
-
-	for (const entry of path) {
-		if (entry.type === "thinking_level_change") {
-			thinkingLevel = entry.thinkingLevel;
-		} else if (entry.type === "model_change") {
-			model = { provider: entry.provider, modelId: entry.modelId };
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
-			model = { provider: entry.message.provider, modelId: entry.message.model };
-		}
+/** Settings follow the full branch, even when compaction omits the entry from context. */
+export function applySessionSetting(projection: SessionProjection, entry: SessionEntry): void {
+	if (entry.type === "thinking_level_change") {
+		projection.thinkingLevel = entry.thinkingLevel;
+	} else if (entry.type === "model_change") {
+		projection.model = { provider: entry.provider, modelId: entry.modelId };
+	} else if (entry.type === "message" && entry.message.role === "assistant") {
+		projection.model = { provider: entry.message.provider, modelId: entry.message.model };
 	}
-
-	return { thinkingLevel, model };
 }
 
 /**
@@ -270,13 +231,7 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 	return [];
 }
 
-
-
-/**
- * Build the session context from entries using tree traversal.
- * If leafId is provided, walks from that entry to root.
- * Handles compaction and branch summaries along the path.
- */
+/** Apply the last context edit targeting this entry, without mutating the stored message. */
 export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
 	const messages = sessionEntryToContextMessages(entry);
 	if (!edit) return messages;
@@ -303,31 +258,27 @@ export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry 
 /** Build provenance-preserving, compaction-aware model context. */
 export function buildSessionProjection(leafId: string | null, byId: Map<string, SessionEntry>): SessionProjection {
 	const path = resolveSessionPath(leafId, byId);
-	const { thinkingLevel, model } = getSessionContextSettings(path);
+	const projection: SessionProjection = { entries: [], messages: [], thinkingLevel: "off", model: null };
+	const model = findModelSource(path);
+	const thinking = path.findLast((entry) => entry.type === "thinking_level_change");
+	if (model) applySessionSetting(projection, model);
+	if (thinking) applySessionSetting(projection, thinking);
 	// Reuse the path already walked above; buildContextEntries() would walk it a second time.
 	const contextEntries = selectContextEntries(path);
 	const edits = new Map<string, ContextEditEntry>();
 	for (const entry of contextEntries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
 	}
-	const projectedEntries = contextEntries.map(
-		(sourceEntry, index): ProjectedSessionEntry => ({
-			sourceEntry,
-			// buildContextEntries() may retain an older compaction entry because its
-			// raw ID lies inside the newest retained range. Only the newest compaction
-			// at index zero contributes a checkpoint and summary.
-			messages:
-				sourceEntry.type === "compaction" && index > 0
-					? []
-					: projectContextEntry(sourceEntry, edits.get(sourceEntry.id)),
-		}),
-	);
-	return {
-		entries: projectedEntries,
-		messages: projectedEntries.flatMap((entry) => entry.messages),
-		thinkingLevel,
-		model,
-	};
+	for (const sourceEntry of contextEntries) {
+		// Only the newest compaction contributes a checkpoint and summary.
+		const messages =
+			sourceEntry.type === "compaction" && projection.entries.length > 0
+				? []
+				: projectContextEntry(sourceEntry, edits.get(sourceEntry.id));
+		projection.entries.push({ sourceEntry, messages });
+		for (const message of messages) projection.messages.push(message);
+	}
+	return projection;
 }
 
 /** Build the finalized model context from the canonical session projection. */
@@ -346,35 +297,18 @@ export function stripColdEntry(entry: SessionEntry): SessionEntry {
 	switch (entry.type) {
 		case "message": {
 			const message = entry.message;
-			if (message.role === "assistant") {
-				return {
-					...entry,
-					message: { ...message, content: [] },
-				};
+			if (
+				message.role === "assistant" ||
+				message.role === "toolResult" ||
+				message.role === "user" ||
+				message.role === "system" ||
+				message.role === "custom"
+			) {
+				return { ...entry, message: { ...message, content: [] } };
 			}
-			if (message.role === "toolResult") {
-				return {
-					...entry,
-					message: { ...message, content: [] },
-				};
-			}
-			if (message.role === "user" || message.role === "system" || message.role === "custom") {
-				return {
-					...entry,
-					message: { ...message, content: [] as never },
-				};
-			}
-			if (message.role === "bashExecution") {
-				return {
-					...entry,
-					message: { ...message, output: "" },
-				};
-			}
+			if (message.role === "bashExecution") return { ...entry, message: { ...message, output: "" } };
 			if (message.role === "branchSummary" || message.role === "compactionSummary") {
-				return {
-					...entry,
-					message: { ...message, summary: "" },
-				};
+				return { ...entry, message: { ...message, summary: "" } };
 			}
 			return entry;
 		}
@@ -389,16 +323,12 @@ export function stripColdEntry(entry: SessionEntry): SessionEntry {
 		case "branch_summary":
 			return { ...entry, summary: "", details: undefined };
 		case "compaction":
-			return {
-				...entry,
-				summary: "",
-				details: undefined,
-				systemMessage: undefined,
-			};
+			return { ...entry, summary: "", details: undefined, systemMessage: undefined };
 		default:
 			return entry;
 	}
 }
+
 /**
  * After open + migration + index build: keep compaction working set heavy,
  * strip older entries to light stubs (offsets remain for on-demand hydrate).
@@ -410,8 +340,8 @@ export function applyWorkingSetHydrate(
 	leafId: string | null,
 	options?: { shouldStrip?: (id: string) => boolean },
 ): Set<string> {
-	const workingSet = buildContextEntries(leafId, byId);
-	const workingIds = new Set(workingSet.map((e) => e.id));
+	const workingIds = new Set<string>();
+	for (const entry of buildContextEntries(leafId, byId)) workingIds.add(entry.id);
 	const coldIds = new Set<string>();
 
 	for (let i = 0; i < fileEntries.length; i++) {
@@ -452,10 +382,6 @@ export {
 	type WorkingSetLoadResult,
 } from "./session-store.ts";
 
-import { isNeverStripType, parseSessionEntries } from "./session-store.ts";
-
-export { parseSessionEntries };
-
 export {
 	getDefaultSessionDir,
 	getSessionHeaderCwd,
@@ -471,11 +397,6 @@ export {
 	type SessionListProgress,
 	type SessionFileCandidate,
 } from "./session-discovery.ts";
-
-/**
- * What a branched session keeps from its parent: the path to the chosen leaf, minus its label entries
- * (labels are recreated for the new session), plus the label entries themselves.
- */
 
 /**
  * Drop label entries from a path and re-chain what remains.

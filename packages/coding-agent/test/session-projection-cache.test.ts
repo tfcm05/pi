@@ -8,8 +8,6 @@ import { test } from "node:test";
 import type { AssistantMessage, Usage, UserMessage } from "pi-ai";
 import { SessionManager } from "../src/persistence/session-manager.ts";
 
-const TIMESTAMP = "2026-01-01T00:00:00.000Z";
-
 const USAGE: Usage = {
 	input: 1,
 	output: 1,
@@ -51,7 +49,25 @@ test("projection identity is stable across repeated reads", () => {
 	assert.equal(first, second, "unchanged state must return the memoized projection");
 });
 
-
+test("bursts of appends never change a previously returned branch or projection", () => {
+	const manager = inMemoryManager();
+	manager.appendMessage(user("root"));
+	const branch = manager.getBranch();
+	const projection = manager.buildSessionProjection();
+	assert.equal(manager.getEntryIdByMessage(projection.messages[0]), branch[0].id);
+	for (let i = 0; i < 50; i++) manager.appendMessage(user(String(i)));
+	const middle = manager.buildSessionContext();
+	const last = assistant("done");
+	const id = manager.appendMessage(last);
+	assert.equal(branch.length, 1);
+	assert.equal(projection.messages.length, 1);
+	assert.equal(projection.entries.length, 1);
+	assert.equal(projection.model, null);
+	assert.equal(middle.messages.length, 51);
+	assert.equal(manager.getBranch().length, 52);
+	assert.equal(manager.buildSessionContext().messages.at(-1), last);
+	assert.equal(manager.getEntryIdByMessage(last), id);
+});
 test("a mutated projection cache is dropped on the next append", () => {
 	const manager = inMemoryManager();
 	manager.appendMessage(user("hello"));

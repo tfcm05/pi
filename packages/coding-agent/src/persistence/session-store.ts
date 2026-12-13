@@ -15,7 +15,9 @@ import {
 import { StringDecoder } from "string_decoder";
 import { normalizePath } from "../utils/storage/paths.ts";
 import type { FileEntry, SessionEntry, SessionHeader } from "../shared/schema/session-entry.ts";
-import { buildContextEntries } from "./session-context-entries.ts";
+import { entriesForHydration } from "./session-context-entries.ts";
+
+export const CURRENT_SESSION_VERSION = 3;
 
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
 const SESSION_HEADER_READ_BUFFER_SIZE = 4096;
@@ -75,7 +77,7 @@ export function loadIndexedEntriesFromFile(filePath: string): IndexedFileEntry[]
 	// pending bytes live in a chunk list; a line is materialized once when its
 	// newline arrives. `pending = Buffer.concat([pending, chunk])` re-copied the whole
 	// partial line per read — O(file²) on multi-MB single-line entries.
-	let pendingChunks: Buffer[] = [];
+	const pendingChunks: Buffer[] = [];
 	let pendingBytes = 0;
 	let pendingFileOffset = 0;
 	let pendingNeedsNewline = false;
@@ -89,25 +91,20 @@ export function loadIndexedEntriesFromFile(filePath: string): IndexedFileEntry[]
 
 			const chunk = buffer.subarray(0, bytesRead);
 			let lineStart = 0;
-			for (let i = 0; i < chunk.length; i++) {
-				if (chunk[i] !== 0x0a) continue;
-				// Assemble the line: copied partial-prefix chunks (if any) plus this
-				// chunk's segment. Each byte is copied at most once here.
-				const lineBuf =
-					pendingChunks.length === 0
-						? chunk.subarray(lineStart, i)
-						: Buffer.concat([...pendingChunks, chunk.subarray(lineStart, i)], pendingBytes + i - lineStart);
-				const entry = parseSessionEntryLine(lineBuf.toString("utf8"));
-				if (entry) {
-					indexed.push({
-						entry,
-						offset: pendingFileOffset,
-						length: lineBuf.length,
-					});
+			for (let i = chunk.indexOf(0x0a); i !== -1; i = chunk.indexOf(0x0a, lineStart)) {
+				const length = pendingBytes + i - lineStart;
+				let line: string;
+				if (pendingBytes) {
+					pendingChunks.push(chunk.subarray(lineStart, i));
+					line = Buffer.concat(pendingChunks, length).toString("utf8");
+					pendingChunks.length = 0;
+					pendingBytes = 0;
+				} else {
+					line = chunk.toString("utf8", lineStart, i);
 				}
-				pendingFileOffset += lineBuf.length + 1;
-				pendingChunks = [];
-				pendingBytes = 0;
+				const entry = parseSessionEntryLine(line);
+				if (entry) indexed.push({ entry, offset: pendingFileOffset, length });
+				pendingFileOffset += length + 1;
 				lineStart = i + 1;
 			}
 			if (lineStart < chunk.length) {
@@ -153,17 +150,7 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 
 /** Read and parse one JSONL entry at a known byte range. */
 export function readEntryAtLocation(filePath: string, location: EntryFileLocation): FileEntry | null {
-	const resolvedFilePath = normalizePath(filePath);
-	if (!existsSync(resolvedFilePath) || location.length <= 0) return null;
-	const fd = openSync(resolvedFilePath, "r");
-	try {
-		const buffer = Buffer.allocUnsafe(location.length);
-		const bytesRead = readSync(fd, buffer, 0, location.length, location.offset);
-		if (bytesRead !== location.length) return null;
-		return parseSessionEntryLine(buffer.toString("utf8"));
-	} finally {
-		closeSync(fd);
-	}
+	return location.length > 0 ? readEntriesAtLocations(filePath, [location])[0] : null;
 }
 
 /** Batch variant of readEntryAtLocation: one fd for many known byte ranges. */
@@ -171,16 +158,17 @@ export function readEntriesAtLocations(
 	filePath: string,
 	locations: readonly EntryFileLocation[],
 ): Array<FileEntry | null> {
+	if (locations.length === 0) return [];
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) return locations.map(() => null);
 	const fd = openSync(resolvedFilePath, "r");
 	try {
-		return locations.map((location) => {
-			if (location.length <= 0) return null;
-			const buffer = Buffer.allocUnsafe(location.length);
-			const bytesRead = readSync(fd, buffer, 0, location.length, location.offset);
-			if (bytesRead !== location.length) return null;
-			return parseSessionEntryLine(buffer.toString("utf8"));
+		let buffer: Buffer | undefined;
+		return locations.map(({ offset, length }) => {
+			if (length <= 0) return null;
+			if (!buffer || buffer.length < length) buffer = Buffer.allocUnsafe(length);
+			if (readSync(fd, buffer, 0, length, offset) !== length) return null;
+			return parseSessionEntryLine(buffer.toString("utf8", 0, length));
 		});
 	} finally {
 		closeSync(fd);
@@ -312,15 +300,7 @@ function readSessionIndex(jsonlPath: string): SessionIndexFile | null {
 	}
 }
 
-/**
- * A deliberately hollow message produced by the working-set index path.
- *
- * Cold stubs only participate in tree walk / working-set selection — never in model context,
- * which hydrates them from JSONL first (`parseFull` / `applyWorkingSetHydrate`). Each variant
- * carries only the fields that selection logic reads (role discriminator + footer usage),
- * typed honestly instead of cast through `as unknown as AgentMessage`. Any code that consumes
- * a stub message beyond `role`/`usage` must hydrate first.
- */
+/** Index-only messages carry a role and footer usage. Hydrate before reading any other field. */
 export type SessionMessageStub =
 	| { role: "assistant"; content: []; stopReason?: never; usage?: Usage }
 	| { role: "toolResult"; content: []; usage?: Usage }
@@ -331,23 +311,11 @@ export type SessionMessageStub =
 	| { role: "user"; content: []; timestamp: 0 }
 	| { role: "custom"; content: [] };
 
-/**
- * A stub message is an `AgentMessage` only in the structural sense needed by `SessionEntry`:
- * it carries a `role` discriminator. This is the single, documented narrowing point —
- * the five former `as unknown as AgentMessage` casts collapsed into one auditable helper.
- */
-function stubMessageAsAgentMessage(stub: SessionMessageStub): AgentMessage {
-	return stub as AgentMessage;
-}
-/** Build a light stub sufficient for tree walk / working-set selection (not for model context).
- * Missing tree-authority fields fail closed (return null) — never invent role / firstKept / parentId.
- */
+/** Never invent missing tree metadata: fall back to a full scan instead. */
 function stubFromIndexEntry(rec: SessionIndexEntry): SessionEntry | null {
-	if (rec.type === "session" || typeof rec.id !== "string") return null;
-	if (!("parentId" in rec)) return null;
-	const id = rec.id;
-	const parentId = rec.parentId ?? null;
-	const timestamp = rec.timestamp ?? "";
+	const { id, parentId, timestamp = "" } = rec;
+	if (typeof id !== "string" || (parentId !== null && typeof parentId !== "string")) return null;
+	const base = { id, parentId, timestamp };
 	switch (rec.type) {
 		case "message": {
 			// Required: role. Defaulting to "user" would shrink/skew the working set.
@@ -384,224 +352,100 @@ function stubFromIndexEntry(rec: SessionIndexEntry): SessionEntry | null {
 				// Unknown role in the index: fail closed rather than invent a shape.
 				return null;
 			}
-			return {
-				type: "message",
-				id,
-				parentId,
-				timestamp,
-				message: stubMessageAsAgentMessage(message),
-			};
+			// Only this boundary represents a partial message as a session entry.
+			return { type: "message", ...base, message: message as AgentMessage };
 		}
 		case "compaction":
 			// Required: firstKeptEntryId. Defaulting to self under-hydrates kept messages.
 			if (typeof rec.firstKeptEntryId !== "string" || rec.firstKeptEntryId.length === 0) return null;
 			return {
 				type: "compaction",
-				id,
-				parentId,
-				timestamp,
+				...base,
 				summary: "",
 				firstKeptEntryId: rec.firstKeptEntryId,
 				tokensBefore: rec.tokensBefore ?? 0,
 				...(rec.usage ? { usage: rec.usage } : {}),
 			};
 		case "custom_message":
-			return {
-				type: "custom_message",
-				id,
-				parentId,
-				timestamp,
-				customType: "",
-				content: "",
-				display: false,
-			};
+			return { type: "custom_message", ...base, customType: "", content: "", display: false };
 		case "branch_summary":
-			return {
-				type: "branch_summary",
-				id,
-				parentId,
-				timestamp,
-				fromId: "",
-				summary: "",
-				...(rec.usage ? { usage: rec.usage } : {}),
-			};
+			return { type: "branch_summary", ...base, fromId: "", summary: "", ...(rec.usage ? { usage: rec.usage } : {}) };
 		case "custom":
-			return { type: "custom", id, parentId, timestamp, customType: "" };
+			return { type: "custom", ...base, customType: "" };
 		case "label":
-			return { type: "label", id, parentId, timestamp, targetId: "", label: undefined };
+			return { type: "label", ...base, targetId: "", label: undefined };
 		case "session_info":
-			return { type: "session_info", id, parentId, timestamp };
+			return { type: "session_info", ...base };
 		case "model_change":
-			return { type: "model_change", id, parentId, timestamp, provider: "", modelId: "" };
+			return { type: "model_change", ...base, provider: "", modelId: "" };
 		case "thinking_level_change":
-			return { type: "thinking_level_change", id, parentId, timestamp, thinkingLevel: "off" };
+			return { type: "thinking_level_change", ...base, thinkingLevel: "off" };
 		case "usage":
-			return {
-				type: "usage",
-				id,
-				parentId,
-				timestamp,
-				kind: "",
-				provider: "",
-				model: "",
-				usage: {} as Usage,
-			};
+			return { type: "usage", ...base, kind: "", provider: "", model: "", usage: {} as Usage };
 		case "context_edit":
-			return { type: "context_edit", id, parentId, timestamp, targetId: "", replacement: null };
+			return { type: "context_edit", ...base, targetId: "", replacement: null };
 		default:
 			return null;
 	}
 }
 
-/**
- * Open via sidecar index: parse only the working set + never-strip types.
- * Returns null when the index is missing, corrupt, or out of date (caller falls back).
- */
+/** A transcript with optional cold stubs and the offsets needed to restore them. */
 export interface WorkingSetLoadResult {
 	entries: FileEntry[];
 	/** On-disk locations keyed by entry id (includes session header). */
 	locations: Map<string, EntryFileLocation>;
 }
 
+/** Any disagreement with JSONL invalidates the entire index. Map insertion order is file order. */
 function tryLoadWorkingSetFromIndex(filePath: string): WorkingSetLoadResult | null {
-	const resolved = normalizePath(filePath);
-	const index = readSessionIndex(resolved);
+	const index = readSessionIndex(filePath);
 	if (!index) return null;
-
 	const locations = new Map<string, EntryFileLocation>();
-	const stubById = new Map<string, SessionEntry>();
-	const order: string[] = [];
-	let sessionHeader: FileEntry | null = null;
-	let sessionRecLocation: EntryFileLocation | null = null;
-
+	const byId = new Map<string, SessionEntry>();
+	const required = new Set<string>();
+	let headerLocation: EntryFileLocation | undefined;
+	let leafId: string | null = null;
 	for (const rec of index.entries) {
-		if (typeof rec.offset !== "number" || typeof rec.length !== "number" || rec.length <= 0) return null;
-		if (rec.offset < 0 || rec.offset + rec.length > index.jsonlSize) return null;
+		if (!rec || !Number.isSafeInteger(rec.offset) || !Number.isSafeInteger(rec.length)) return null;
+		const { offset, length } = rec;
+		if (offset < 0 || length <= 0 || offset + length > index.jsonlSize) return null;
 		if (rec.type === "session") {
-			sessionRecLocation = { offset: rec.offset, length: rec.length };
+			if (headerLocation || byId.size) return null;
+			headerLocation = { offset, length };
 			continue;
 		}
-		if (typeof rec.id !== "string") return null;
 		const stub = stubFromIndexEntry(rec);
-		if (!stub) return null;
-		stubById.set(stub.id, stub);
-		locations.set(stub.id, { offset: rec.offset, length: rec.length });
-		order.push(stub.id);
+		if (!stub || byId.has(stub.id)) return null;
+		byId.set(stub.id, stub);
+		locations.set(stub.id, { offset, length });
+		if (stub.type === "compaction" || isNeverStripType(stub.type)) required.add(stub.id);
+		leafId = stub.id;
 	}
+	if (!headerLocation || leafId === null) return null;
 
-	if (!sessionRecLocation || order.length === 0) return null;
-
-	// header + compaction/never-strip entries read through one fd; working-set
-	// ids follow in batches inside hydrateWorkingSet. Per-entry open/read/close
-	// used to cost one fd per parsed entry.
-	const preloaded = new Map<string, FileEntry | null>();
-	{
-		const structural = order.filter((id) => {
-			const stub = stubById.get(id)!;
-			return stub.type === "compaction" || isNeverStripType(stub.type);
-		});
-		const batchRows = readEntriesAtLocations(resolved, [
-			sessionRecLocation,
-			...structural.map((id) => locations.get(id)!),
-		]);
-		const header = batchRows[0] ?? null;
-		if (!header || header.type !== "session" || typeof header.id !== "string") return null;
-		sessionHeader = header;
-		locations.set(header.id, sessionRecLocation);
-		for (let i = 0; i < structural.length; i++) {
-			preloaded.set(structural[i]!, batchRows[i + 1] ?? null);
-		}
-	}
-
-	const fullyParsed = new Map<string, SessionEntry>();
-	const parseFull = (id: string): SessionEntry | null => {
-		const cached = fullyParsed.get(id);
-		if (cached) return cached;
-		let full: FileEntry | null;
-		if (preloaded.has(id)) {
-			full = preloaded.get(id) ?? null;
-		} else {
-			const loc = locations.get(id);
-			if (!loc) return null;
-			full = readEntryAtLocation(resolved, loc);
-		}
-		// Offset/length must yield this id — dirty idx ranges fail closed.
-		if (!full || full.type === "session" || full.id !== id) return null;
-		const entry = full as SessionEntry;
-		const stub = stubById.get(id);
-		if (!stub) return null;
-		// Idx tree metadata must match JSONL; otherwise fail closed.
-		if ((stub.parentId ?? null) !== (entry.parentId ?? null)) return null;
-		if (stub.type === "message" && entry.type === "message" && stub.message.role !== entry.message.role) {
+	// Selection uses only tree metadata. Validate all selection fields as bodies replace
+	// stubs, so a successful batch cannot change the path or require another traversal.
+	for (const entry of entriesForHydration(leafId, byId)) required.add(entry.id);
+	const batch = [headerLocation];
+	for (const id of required) batch.push(locations.get(id)!);
+	const rows = readEntriesAtLocations(filePath, batch);
+	const header = rows[0];
+	if (header?.type !== "session" || typeof header.id !== "string" || byId.has(header.id)) return null;
+	// Migration rewrites the whole file before cold IDs are installed. It must see every body.
+	if (header.version !== CURRENT_SESSION_VERSION) return null;
+	locations.set(header.id, headerLocation);
+	let i = 1;
+	for (const id of required) {
+		const stub = byId.get(id)!;
+		const entry = rows[i++];
+		if (!entry || entry.type !== stub.type || entry.id !== id || entry.parentId !== stub.parentId) return null;
+		if (entry.type === "message" && stub.type === "message" && entry.message?.role !== stub.message.role) return null;
+		if (entry.type === "compaction" && stub.type === "compaction" && entry.firstKeptEntryId !== stub.firstKeptEntryId) {
 			return null;
 		}
-		if (
-			stub.type === "compaction" &&
-			entry.type === "compaction" &&
-			stub.firstKeptEntryId !== entry.firstKeptEntryId
-		) {
-			return null;
-		}
-		fullyParsed.set(id, entry);
-		return entry;
-	};
-
-	const byId = new Map<string, SessionEntry>();
-	for (const id of order) {
-		byId.set(id, stubById.get(id)!);
+		byId.set(id, entry);
 	}
-	const leafId = order[order.length - 1]!;
-
-	// JSONL is authority for compaction firstKept / never-strip / selected working set.
-	for (const id of order) {
-		const stub = stubById.get(id)!;
-		if (stub.type === "compaction" || isNeverStripType(stub.type)) {
-			const full = parseFull(id);
-			if (!full) return null;
-			byId.set(id, full);
-		}
-	}
-
-	const hydrateWorkingSet = (ids: Set<string>): boolean => {
-		// Batch-read ids not already loaded through one fd.
-		const readable: string[] = [];
-		const missingLocations: EntryFileLocation[] = [];
-		for (const id of ids) {
-			if (fullyParsed.has(id) || preloaded.has(id)) continue;
-			const loc = locations.get(id);
-			if (loc) {
-				readable.push(id);
-				missingLocations.push(loc);
-			}
-		}
-		const rows = readEntriesAtLocations(resolved, missingLocations);
-		for (let i = 0; i < readable.length; i++) {
-			preloaded.set(readable[i]!, rows[i] ?? null);
-		}
-		for (const id of ids) {
-			const full = parseFull(id);
-			if (!full) return false;
-			byId.set(id, full);
-		}
-		return true;
-	};
-
-	let workingIds = new Set(buildContextEntries(leafId, byId).map((e) => e.id));
-	if (!hydrateWorkingSet(workingIds)) return null;
-
-	// Recompute after disk repair of firstKept/parentId on hydrated rows, then fill gaps.
-	workingIds = new Set(buildContextEntries(leafId, byId).map((e) => e.id));
-	if (!hydrateWorkingSet(workingIds)) return null;
-
-	workingIds = new Set(buildContextEntries(leafId, byId).map((e) => e.id));
-	for (const id of workingIds) {
-		if (!fullyParsed.has(id)) return null;
-	}
-
-	const entries: FileEntry[] = [sessionHeader];
-	for (const id of order) {
-		entries.push(fullyParsed.get(id) ?? stubById.get(id)!);
-	}
+	const entries: FileEntry[] = [header, ...byId.values()];
 	return { entries, locations };
 }
 

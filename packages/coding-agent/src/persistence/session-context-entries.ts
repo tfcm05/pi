@@ -14,7 +14,7 @@ import type { SessionEntry } from "../shared/schema/session-entry.ts";
  * `leafId === null` selects no leaf at all (empty path). Corrupt idx / bad parentId can introduce
  * cycles, so the walk is seen-guarded.
  */
-function walkSessionPath(leafId: string | null, byId: Map<string, SessionEntry>): SessionEntry[] {
+export function resolveSessionPath(leafId: string | null, byId: Map<string, SessionEntry>): SessionEntry[] {
 	if (leafId === null) return [];
 	const path: SessionEntry[] = [];
 	const seen = new Set<string>();
@@ -36,36 +36,24 @@ function walkSessionPath(leafId: string | null, byId: Map<string, SessionEntry>)
  * context entries and the projection settings (thinkingLevel/model).
  */
 export function selectContextEntries(path: SessionEntry[]): SessionEntry[] {
-	let compaction: SessionEntry | null = null;
+	for (let i = path.length - 1; i >= 0; i--) {
+		const compaction = path[i];
+		if (compaction.type !== "compaction") continue;
 
-	for (const entry of path) {
-		if (entry.type === "compaction") {
-			compaction = entry;
+		const entries: SessionEntry[] = [compaction];
+		let first = i - 1;
+		while (first >= 0 && path[first].id !== compaction.firstKeptEntryId) first--;
+		if (first >= 0) {
+			for (let j = first; j < i; j++) {
+				const entry = path[j];
+				if (entry.type !== "message" || entry.message.role !== "system") entries.push(entry);
+			}
 		}
+		// A restored tail can exceed the engine's function argument limit.
+		for (let j = i + 1; j < path.length; j++) entries.push(path[j]);
+		return entries;
 	}
-
-	if (!compaction) {
-		return path;
-	}
-
-	const compactionIdx = path.findIndex((entry) => entry.id === compaction.id);
-	if (compactionIdx < 0) {
-		return path;
-	}
-
-	const contextEntries: SessionEntry[] = [compaction];
-	let foundFirstKept = false;
-	for (let i = 0; i < compactionIdx; i++) {
-		const entry = path[i];
-		if (entry.id === (compaction as { firstKeptEntryId?: string }).firstKeptEntryId) {
-			foundFirstKept = true;
-		}
-		if (foundFirstKept && !(entry.type === "message" && entry.message.role === "system")) {
-			contextEntries.push(entry);
-		}
-	}
-	contextEntries.push(...path.slice(compactionIdx + 1));
-	return contextEntries;
+	return path;
 }
 
 /**
@@ -77,10 +65,21 @@ export function selectContextEntries(path: SessionEntry[]): SessionEntry[] {
  * compaction entry. Older summarized entries are omitted.
  */
 export function buildContextEntries(leafId: string | null, byId: Map<string, SessionEntry>): SessionEntry[] {
-	return selectContextEntries(walkSessionPath(leafId, byId));
+	return selectContextEntries(resolveSessionPath(leafId, byId));
 }
 
-/** Resolve the raw leaf path without applying compaction selection. */
-export function resolveSessionPath(leafId: string | null, byId: Map<string, SessionEntry>): SessionEntry[] {
-	return walkSessionPath(leafId, byId);
+/** The last explicit setting or assistant reply determines the model, even across compaction. */
+export function findModelSource(path: SessionEntry[]): SessionEntry | undefined {
+	return path.findLast((entry) => entry.type === "model_change" || (entry.type === "message" && entry.message.role === "assistant"));
+}
+
+/** The index stores roles, not model IDs. Read at most one extra row for the setting, never for the prompt. */
+export function entriesForHydration(leafId: string, byId: Map<string, SessionEntry>): SessionEntry[] {
+	const path = resolveSessionPath(leafId, byId);
+	const entries = selectContextEntries(path);
+	if (entries !== path) {
+		const source = findModelSource(path);
+		if (source?.type === "message" && !("model" in source.message) && !entries.includes(source)) entries.push(source);
+	}
+	return entries;
 }
