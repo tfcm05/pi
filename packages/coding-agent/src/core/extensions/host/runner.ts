@@ -94,6 +94,7 @@ import type {
 	UserBashEventResult,
 } from "../contract/types.ts";
 import { STALE_EXTENSION_CTX_MESSAGE } from "../contract/extension-values.ts";
+import { flushPendingRegistrations } from "./registrations.ts";
 
 // Extension shortcuts compete with canonical keybinding ids from keybindings.json.
 // Only editor-global shortcuts are reserved here. Picker-specific bindings are not.
@@ -471,83 +472,27 @@ export class ExtensionRunner {
 			this.reportUnhandledMcpServers();
 		});
 
-		// Flush provider registrations queued during extension loading
-		for (const { name, config, extensionPath } of this.runtime.pendingProviderRegistrations) {
-			try {
-				if (providerActions?.registerProvider) {
-					providerActions.registerProvider(name, config);
-				} else {
-					this.modelRegistry.registerProvider(name, config);
-				}
-			} catch (err) {
-				this.emitError({
-					extensionPath,
-					event: "register_provider",
-					error: err instanceof Error ? err.message : String(err),
-					stack: err instanceof Error ? err.stack : undefined,
-				});
-			}
-		}
-		this.runtime.pendingProviderRegistrations = [];
-		for (const { provider, extensionPath } of this.runtime.pendingNativeProviderRegistrations) {
-			try {
-				if (providerActions?.registerNativeProvider) {
-					providerActions.registerNativeProvider(provider);
-				} else {
-					this.modelRegistry.registerProvider(provider);
-				}
-			} catch (err) {
-				this.emitError({
-					extensionPath,
-					event: "register_provider",
-					error: err instanceof Error ? err.message : String(err),
-					stack: err instanceof Error ? err.stack : undefined,
-				});
-			}
-		}
-		this.runtime.pendingNativeProviderRegistrations = [];
-		const registerVirtualModel = (definition: VirtualModelDefinition) => {
-			if (providerActions?.registerVirtualModel) providerActions.registerVirtualModel(definition);
-			else this.modelRegistry.registerVirtualModel(definition);
+		const registrars = {
+			registerProvider: (name: string, config: ProviderConfig) => {
+				if (providerActions?.registerProvider) providerActions.registerProvider(name, config);
+				else this.modelRegistry.registerProvider(name, config);
+			},
+			registerNativeProvider: (provider: Provider) => {
+				if (providerActions?.registerNativeProvider) providerActions.registerNativeProvider(provider);
+				else this.modelRegistry.registerProvider(provider);
+			},
+			registerVirtualModel: (definition: VirtualModelDefinition) => {
+				if (providerActions?.registerVirtualModel) providerActions.registerVirtualModel(definition);
+				else this.modelRegistry.registerVirtualModel(definition);
+			},
 		};
-		for (const { definition, extensionPath } of this.runtime.pendingVirtualModelRegistrations) {
-			try {
-				registerVirtualModel(definition);
-			} catch (err) {
-				this.emitError({
-					extensionPath,
-					event: "register_virtual_model",
-					error: err instanceof Error ? err.message : String(err),
-					stack: err instanceof Error ? err.stack : undefined,
-				});
-			}
-		}
-		this.runtime.pendingVirtualModelRegistrations = [];
-
-		// From this point on, provider registration/unregistration takes effect immediately
-		// without requiring a /reload.
-		this.runtime.registerProvider = (name, config) => {
-			if (providerActions?.registerProvider) {
-				providerActions.registerProvider(name, config);
-				return;
-			}
-			this.modelRegistry.registerProvider(name, config);
-		};
-		this.runtime.registerNativeProvider = (provider) => {
-			if (providerActions?.registerNativeProvider) {
-				providerActions.registerNativeProvider(provider);
-				return;
-			}
-			this.modelRegistry.registerProvider(provider);
-		};
+		flushPendingRegistrations(this.runtime, registrars, (error) => this.emitError(error));
+		// Only switch from queuing to live registration after all three queues have drained.
+		Object.assign(this.runtime, registrars);
 		this.runtime.unregisterProvider = (name) => {
-			if (providerActions?.unregisterProvider) {
-				providerActions.unregisterProvider(name);
-				return;
-			}
-			this.modelRegistry.unregisterProvider(name);
+			if (providerActions?.unregisterProvider) providerActions.unregisterProvider(name);
+			else this.modelRegistry.unregisterProvider(name);
 		};
-		this.runtime.registerVirtualModel = registerVirtualModel;
 		this.runtime.unregisterVirtualModel = (provider, id) => {
 			if (providerActions?.unregisterVirtualModel) providerActions.unregisterVirtualModel(provider, id);
 			else this.modelRegistry.unregisterVirtualModel(provider, id);

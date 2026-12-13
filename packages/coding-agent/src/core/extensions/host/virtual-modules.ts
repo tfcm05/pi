@@ -8,38 +8,13 @@ import * as bundledTypebox from "typebox";
 import * as bundledTypeboxCompile from "typebox/compile";
 import * as bundledTypeboxValue from "typebox/value";
 import { LEGACY_PACKAGE_SCOPES } from "../../../utils/storage/config.ts";
+import { resolveExtensionHost } from "./registrations.ts";
 
-/**
- * Host `pi-coding-agent` namespace for extensions.
- *
- * Do **not** statically import `../../api/extension-entry.ts` here. That file
- * imports this module, and it re-exports loader (`discoverAndLoadExtensions`, …).
- * loader lazily imports this file for `VIRTUAL_MODULES`. A static edge here
- * re-enters extension-entry under jiti (`moduleCache: false`) and surfaces as
- * `Maximum call stack size exceeded` when extensions resolve `pi-coding-agent`.
- *
- * The bound namespace is the superset entry (root contract ∪ long tail), so the
- * committed keep.json can never strand an extension at runtime.
- *
- * `bindHostViaProvider` binds this from the provider that a root entry registered
- * via `setExtensionHostProvider` (tests may call `bindCodingAgentModule` directly).
- */
+export { setExtensionHostProvider } from "./registrations.ts";
+
+// Never statically import api/extension-entry here: it re-exports the loader and would
+// re-enter this module under jiti with moduleCache disabled.
 let bundledPiCodingAgent: object | undefined;
-
-/**
- * Deferred provider for the host namespace, registered by cli.ts, rpc-entry.ts,
- * and api/extension-entry.ts (the entries allowed to import `api/`). Keeping the
- * provider out of core removes the last core → api edge: the loader no longer imports the
- * entry itself, it only asks the registered provider when an extension actually resolves
- * `pi-coding-agent`. The import stays lazy (an arrow returning a dynamic `import()`), so
- * cold paths (print / rpc) still never evaluate the API surface.
- */
-let hostProvider: (() => Promise<object>) | undefined;
-
-/** Register the lazy provider that resolves the host `pi-coding-agent` namespace. Last registration wins. */
-export function setExtensionHostProvider(provider: () => Promise<object>): void {
-	hostProvider = provider;
-}
 
 /** Bind the host coding-agent namespace once the host graph is ready. */
 export function bindCodingAgentModule(moduleNamespace: object): void {
@@ -48,13 +23,7 @@ export function bindCodingAgentModule(moduleNamespace: object): void {
 
 /** Resolve and bind the host namespace through the registered provider. Throws if none is registered. */
 export async function bindHostViaProvider(): Promise<void> {
-	if (bundledPiCodingAgent) return;
-	if (!hostProvider) {
-		throw new Error(
-			"No extension host provider registered. Import the package root ('pi-coding-agent') or run through the pi CLI so the host namespace is bound before loading extensions.",
-		);
-	}
-	bindCodingAgentModule(await hostProvider());
+	if (!bundledPiCodingAgent) bindCodingAgentModule(await resolveExtensionHost());
 }
 
 function codingAgentModule(): object {

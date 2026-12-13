@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { flushPendingRegistrations } from "../../core/extensions/host/registrations.ts";
 import { getAgentDir } from "../../utils/storage/config.ts";
 import { resolvePath } from "../../utils/storage/paths.ts";
 import { ModelRuntime } from "../../models/routing/model-runtime.ts";
@@ -12,13 +13,6 @@ import { SettingsManager } from "../../settings/settings-manager.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../shared/view/diagnostics.ts";
 export type { AgentSessionRuntimeDiagnostic };
 
-/**
- * Non-fatal issues collected while creating services or sessions.
- *
- * Runtime creation returns diagnostics to the caller instead of printing or
- * exiting. The app layer decides whether warnings should be shown and whether
- * errors should abort startup.
- */
 /**
  * Inputs for creating cwd-bound runtime services.
  *
@@ -127,43 +121,9 @@ export async function createAgentSessionServices(
 	await resourceLoader.reload(options.resourceLoaderReloadOptions);
 
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
-	const extensionsResult = resourceLoader.getExtensions();
-	for (const { name, config, extensionPath } of extensionsResult.runtime.pendingProviderRegistrations) {
-		try {
-			modelRuntime.registerProvider(name, config);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			diagnostics.push({
-				type: "error",
-				message: `Extension "${extensionPath}" error: ${message}`,
-			});
-		}
-	}
-	extensionsResult.runtime.pendingProviderRegistrations = [];
-	for (const { provider, extensionPath } of extensionsResult.runtime.pendingNativeProviderRegistrations) {
-		try {
-			modelRuntime.registerNativeProvider(provider);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			diagnostics.push({
-				type: "error",
-				message: `Extension "${extensionPath}" error: ${message}`,
-			});
-		}
-	}
-	extensionsResult.runtime.pendingNativeProviderRegistrations = [];
-	for (const { definition, extensionPath } of extensionsResult.runtime.pendingVirtualModelRegistrations) {
-		try {
-			modelRuntime.registerVirtualModel(definition);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			diagnostics.push({
-				type: "error",
-				message: `Extension "${extensionPath}" error: ${message}`,
-			});
-		}
-	}
-	extensionsResult.runtime.pendingVirtualModelRegistrations = [];
+	flushPendingRegistrations(resourceLoader.getExtensions().runtime, modelRuntime, ({ extensionPath, error }) => {
+		diagnostics.push({ type: "error", message: `Extension "${extensionPath}" error: ${error}` });
+	});
 	await modelRuntime.refresh({ allowNetwork: false });
 	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
 

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,7 +27,6 @@ const paths = tsconfig.compilerOptions?.paths;
 if (!paths) throw new Error(`Source runtime requires compilerOptions.paths in ${tsconfigPath}`);
 
 const aliases: SourceAlias[] = Object.entries(paths)
-	.filter(([pattern]) => pattern.startsWith(""))
 	.map(([pattern, replacements]) => {
 		const wildcard = pattern.indexOf("*");
 		if (wildcard !== -1 && pattern.indexOf("*", wildcard + 1) !== -1) {
@@ -42,8 +41,16 @@ const aliases: SourceAlias[] = Object.entries(paths)
 	})
 	.sort((left, right) => right.pattern.length - left.pattern.length);
 
+// Exact workspace aliases resolve independently of the importer. Leave wildcard paths live for reloads.
+const resolvedAliases = new Map<string, string>();
+
 registerHooks({
 	resolve(specifier, context, nextResolve) {
+		if (specifier.startsWith(".") || specifier.startsWith("node:") || specifier.startsWith("/")) {
+			return nextResolve(specifier, context);
+		}
+		const cached = resolvedAliases.get(specifier);
+		if (cached) return { url: cached, shortCircuit: true };
 		let matchedPattern: string | undefined;
 		for (const alias of aliases) {
 			const wildcard = matchAlias(alias, specifier);
@@ -51,7 +58,10 @@ registerHooks({
 			matchedPattern ??= alias.pattern;
 			for (const replacement of alias.replacements) {
 				const resolved = resolveSourcePath(replacement.replace("*", wildcard));
-				if (resolved) return { url: pathToFileURL(resolved).href, shortCircuit: true };
+				if (!resolved) continue;
+				const url = pathToFileURL(resolved).href;
+				if (specifier === alias.pattern) resolvedAliases.set(specifier, url);
+				return { url, shortCircuit: true };
 			}
 		}
 		if (matchedPattern) {
@@ -80,11 +90,11 @@ function resolveSourcePath(replacement: string): string | undefined {
 			? [basePath]
 			: [basePath, `${basePath}.ts`, resolve(basePath, "index.ts")];
 	for (const candidate of candidates) {
-		if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+		if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
 	}
 	// A bare alias may point at a package directory; honor its own entry point
 	// (exports ".", main) the way Node resolution would.
-	if (existsSync(basePath) && statSync(basePath).isDirectory()) {
+	if (statSync(basePath, { throwIfNoEntry: false })?.isDirectory()) {
 		try {
 			const pkg = JSON.parse(readFileSync(resolve(basePath, "package.json"), "utf8")) as {
 				exports?: Record<string, string | { import?: string; default?: string }>;

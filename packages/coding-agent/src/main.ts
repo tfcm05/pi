@@ -36,16 +36,15 @@ import { listModels } from "./cli/commands/list-models.ts";
 import { createProjectTrustContext, resolveProjectTrustedWithExtensions } from "./cli/commands/project-trust.ts";
 import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./utils/storage/config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./session/agent/runtime.ts";
-import {
-	createAgentSessionServices,
-} from "./session/agent/services.ts";
+import { createAgentSessionServices } from "./session/agent/services.ts";
 import { formatNoModelsAvailableMessage } from "./models/auth/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./models/auth/auth-storage.ts";
 import type { InlineExtension } from "./core/extensions/contract/types.ts";
+import { setExtensionHostProvider } from "./core/extensions/host/registrations.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./models/observability/http-dispatcher.ts";
 import { resolveCliModel, resolveModelScope, type ScopedModel } from "./models/catalog/model-resolver.ts";
 import { ModelRuntime } from "./models/routing/model-runtime.ts";
-import { restoreStdout, takeOverStdout } from "./utils/storage/output-guard.ts";
+import { flushCliStdio, restoreStdout, takeOverStdout } from "./utils/storage/output-guard.ts";
 import { type AppMode } from "./settings/project-trust.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "./session/sdk.ts";
 import {
@@ -61,6 +60,7 @@ import { assertValidSessionId } from "./persistence/session-projection.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./settings/settings-diagnostics.ts";
 import { SettingsManager } from "./settings/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./utils/process/timings.ts";
+import { installPerfProbePrinter } from "./utils/process/perf-probe.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./settings/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/transport/cli.lazy.ts";
@@ -572,26 +572,28 @@ async function promptForMissingSessionCwd(
 	);
 }
 
+/** Shared process setup for the CLI and RPC executables, never for SDK callers of main(). */
+export function setupCli(hostProvider: () => Promise<object>, title = APP_NAME): void {
+	setExtensionHostProvider(hostProvider);
+	process.title = title;
+	process.env.PI_CODING_AGENT = "true";
+	process.env.AI_AGENT = "pi";
+	process.emitWarning = (() => {}) as typeof process.emitWarning;
+	// Auth commands may contact providers before settings are loaded.
+	configureHttpDispatcher();
+}
+
 export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 }
 
 export async function main(args: string[], options?: MainOptions) {
-
-	if (isTruthyEnvFlag(process.env.PI_PERF_PROBE)) {
-		const { installPerfProbePrinter } = await import("./utils/process/perf-probe.ts");
-		installPerfProbePrinter();
-	}
+	installPerfProbePrinter();
 	resetTimings();
 	// Taken before anything starts a child process: host reports its own resume command, and shells, editors
 	// and extension processes it starts must not replace it or register commands that later run with the
 	// user's rights (OSC 7577).
 	const programResumeToken = takeProgramResumeToken();
-	// Commands and startup selectors can load user-authored themes before runtime creation.
-	const themeMod = await ensureThemeApi();
-	const { validateThemeJson } = await import("./ui-kit/theme/theme-schema.ts");
-	themeMod.setThemeJsonValidator(validateThemeJson);
-	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
 	if (offlineMode) {
 		process.env.PI_OFFLINE = "1";
@@ -601,12 +603,17 @@ export async function main(args: string[], options?: MainOptions) {
 		return;
 	}
 
-	const {
-		cleanupManagedInstall,
-		handleConfigCommand,
-		handlePackageCommand,
-	} = await import("./cli/commands/package-command.ts");
-	cleanupManagedInstall();
+	// Commands and startup selectors can load user-authored themes before runtime creation.
+	const themeMod = await ensureThemeApi();
+	const { validateThemeJson } = await import("./ui-kit/theme/theme-schema.ts");
+	themeMod.setThemeJsonValidator(validateThemeJson);
+	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
+
+	// Package commands start with a positional word. Normal flag-only starts don't need the config UI.
+	const packageCommands = process.env.PI_MANAGED_INSTALL_ROOT || (args[0] && !args[0].startsWith("-"))
+		? await import("./cli/commands/package-command.ts")
+		: undefined;
+	packageCommands?.cleanupManagedInstall();
 
 	let cwd: string;
 	try {
@@ -625,14 +632,9 @@ export async function main(args: string[], options?: MainOptions) {
 	applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy);
 	configureHttpDispatcher();
 
-	if (await handlePackageCommand(args, { extensionFactories })) {
-		const exitCode = process.exitCode ?? 0;
-		process.exit(exitCode);
-		return;
-	}
-
-	if (await handleConfigCommand(args, { extensionFactories })) {
-		return;
+	if (packageCommands) {
+		if (await packageCommands.handlePackageCommand(args, { extensionFactories })) process.exit(process.exitCode ?? 0);
+		if (await packageCommands.handleConfigCommand(args, { extensionFactories })) return;
 	}
 
 	if (args[0] === "mcp") {
@@ -903,6 +905,7 @@ export async function main(args: string[], options?: MainOptions) {
 			.getExtensions()
 			.extensions.flatMap((extension) => Array.from(extension.flags.values()));
 		printHelp(extensionFlags);
+		await flushCliStdio();
 		process.exit(0);
 	}
 
@@ -910,6 +913,7 @@ export async function main(args: string[], options?: MainOptions) {
 		reportDiagnostics(startupSettingsDiagnostics);
 		const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
 		await listModels(modelRuntime, searchPattern, AbortSignal.timeout(15_000));
+		await flushCliStdio();
 		process.exit(0);
 	}
 

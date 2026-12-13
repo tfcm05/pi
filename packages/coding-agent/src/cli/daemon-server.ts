@@ -9,12 +9,11 @@ import { Console } from "node:console";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import net from "node:net";
-import { existsSync } from "node:fs";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import tty from "node:tty";
-import { restoreStdout } from "../utils/storage/output-guard.ts";
+import { flushCliStdio } from "../utils/storage/output-guard.ts";
 
 export interface DaemonAddon {
 	closeFd(fd: number): void;
@@ -234,18 +233,6 @@ function openWriter(fd: number): NodeJS.WriteStream {
 	return createWriteStream("", { fd, autoClose: false }) as unknown as NodeJS.WriteStream;
 }
 
-
-async function flushStream(stream: NodeJS.WriteStream): Promise<void> {
-	if (!stream || typeof stream.write !== "function") return;
-	await new Promise<void>((resolve) => {
-		try {
-			stream.write("", () => resolve());
-		} catch {
-			resolve();
-		}
-	});
-}
-
 function adoptStdio(addon: DaemonAddon, stdinFd: number, stdoutFd: number, stderrFd: number): AdoptedStdio {
 	const streamIn = addon.dup(stdinFd);
 	const streamOut = addon.dup(stdoutFd);
@@ -282,7 +269,6 @@ function restoreStdio(addon: DaemonAddon, adopted: AdoptedStdio): void {
 	} catch {
 		/* terminal may already be closed */
 	}
-	restoreStdout();
 	addon.dup2(adopted.origFds[0], 0);
 	addon.dup2(adopted.origFds[1], 1);
 	addon.dup2(adopted.origFds[2], 2);
@@ -494,8 +480,7 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 			} finally {
 				watching = false;
 				try {
-					await flushStream(process.stdout);
-					await flushStream(process.stderr);
+					await flushCliStdio();
 					restoreStdio(addon, adopted);
 				} catch (error) {
 					console.error(`pi-daemon: failed to restore stdio: ${error instanceof Error ? error.message : error}`);

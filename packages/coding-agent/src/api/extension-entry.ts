@@ -18,7 +18,7 @@
  * `export *` keeps class identity single: Theme et al. are the same bindings in
  * both files, so `instanceof` across the boundary still holds.
  */
-import { setExtensionHostProvider } from "../core/extensions/host/virtual-modules.ts";
+import { setExtensionHostProvider } from "../core/extensions/host/registrations.ts";
 
 export * from "./public-surface.ts";
 export * from "./compat-surface.ts";

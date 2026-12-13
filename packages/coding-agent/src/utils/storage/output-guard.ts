@@ -106,3 +106,17 @@ export async function flushRawStdout(): Promise<void> {
 	await waitForRawStdoutBackpressure();
 	await writeRawStdoutChunk("");
 }
+
+/** Drain console output before a forced CLI exit, including redirected help text. */
+export async function flushCliStdio(): Promise<void> {
+	for (const stream of isStdoutTakenOver() ? [process.stderr] : [process.stdout, process.stderr]) {
+		await new Promise<void>((resolve) => {
+			try {
+				stream.write("", () => resolve());
+			} catch {
+				resolve();
+			}
+		});
+	}
+	restoreStdout();
+}

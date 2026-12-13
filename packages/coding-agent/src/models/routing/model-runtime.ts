@@ -51,7 +51,6 @@ import {
 	type MutableModels,
 	normalizeContext,
 	type Provider,
-	type ProviderHeaders,
 	type ProviderRequestOptions,
 	type SimpleStreamOptions,
 	type StreamOptions,
@@ -148,7 +147,6 @@ export class CredentialSynchronizationError extends Error {
 export class ModelRuntime implements Models {
 	private readonly models: MutableModels;
 	private readonly credentials: RuntimeCredentials;
-	private readonly defaultBuiltins: ReadonlyMap<string, Provider>;
 	private readonly builtins = new Map<string, Provider>();
 	private readonly nativeExtensionProviders = new Map<string, Provider>();
 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
@@ -158,6 +156,7 @@ export class ModelRuntime implements Models {
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
 	private config: ModelConfig;
+	private registrationRefreshPending = false;
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
 		available: [],
@@ -182,8 +181,7 @@ export class ModelRuntime implements Models {
 		this.config = config;
 		this.modelsPath = modelsPath;
 		this.modelNetworkEnabled = modelNetworkEnabled;
-		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
-		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
+		for (const provider of providers) this.builtins.set(provider.id, provider);
 		this.models = createModels({ credentials });
 		this.rebuildProviders();
 	}
@@ -201,9 +199,8 @@ export class ModelRuntime implements Models {
 			providers,
 			process.env.PI_OFFLINE === undefined,
 		);
-		runtime.rebuildProviders();
 		if (options.refreshOnCreate !== false) {
-			await runtime.refresh({ allowNetwork: false, signal: options.signal });
+			await runtime.refreshModels({ allowNetwork: false, signal: options.signal });
 		}
 		return runtime;
 	}
@@ -255,7 +252,7 @@ export class ModelRuntime implements Models {
 	}
 
 	private updateModelSnapshot(): void {
-		const all = [...this.models.getModels()];
+		const all = this.models.getModels();
 		this.snapshot = {
 			...this.snapshot,
 			all,
@@ -285,8 +282,8 @@ export class ModelRuntime implements Models {
 				.map(([providerId]) => providerId),
 		);
 		this.snapshot = {
-			all: [...this.models.getModels()],
-			available: [...available],
+			all: this.models.getModels(),
+			available,
 			configuredProviders,
 			storedProviders: new Set(credentials.map((entry) => entry.providerId)),
 			auth,
@@ -335,7 +332,7 @@ export class ModelRuntime implements Models {
 			}
 			if (credential) storedProviders.add(providerId);
 			else storedProviders.delete(providerId);
-			const all = [...this.models.getModels()];
+			const all = this.models.getModels();
 			const availableById = new Map(
 				[...this.snapshot.available.filter((model) => model.provider !== providerId), ...available].map((model) => [
 					`${model.provider}\0${model.id}`,
@@ -802,6 +799,8 @@ export class ModelRuntime implements Models {
 	}
 
 	async refresh(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
+		// A full refresh (notably the one awaited by session startup) covers queued changes.
+		if (!options.providers && !options.signal?.aborted) this.registrationRefreshPending = false;
 		this.config = await ModelConfig.load(this.modelsPath);
 		if (options.providers) {
 			for (const providerId of new Set(options.providers)) this.recomposeProvider(providerId);
@@ -809,16 +808,16 @@ export class ModelRuntime implements Models {
 		} else {
 			this.rebuildProviders();
 		}
+		return this.refreshModels(options);
+	}
+
+	/** Configuration and static providers are already current, including on initial creation. */
+	private async refreshModels(options: ModelsRefreshOptions): Promise<ModelsRefreshResult> {
 		const refreshOptions = {
 			...options,
 			allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled,
 		};
-		// Older published pi-ai builds returned void from refresh(). The fallback keeps
-		// source-mode CLI tests working without rebuilding workspace dependencies.
-		const result = ((await this.models.refresh(refreshOptions)) as ModelsRefreshResult | undefined) ?? {
-			aborted: refreshOptions.signal?.aborted ?? false,
-			errors: new Map(),
-		};
+		const result = await this.models.refresh(refreshOptions);
 		const errors = new Map(result.errors);
 		this.updateModelSnapshot();
 		if (options.providers) {
@@ -843,6 +842,15 @@ export class ModelRuntime implements Models {
 		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
 	}
 
+	/** Registrations are visible synchronously. Share only the subsequent offline refresh. */
+	private scheduleRegistrationRefresh(): void {
+		if (this.registrationRefreshPending) return;
+		this.registrationRefreshPending = true;
+		queueMicrotask(() => {
+			if (this.registrationRefreshPending) void this.refresh({ allowNetwork: false });
+		});
+	}
+
 	registerNativeProvider(provider: Provider): void {
 		if (!provider.id.trim()) throw new Error("Provider id must not be empty.");
 		this.extensionProviders.delete(provider.id);
@@ -854,7 +862,7 @@ export class ModelRuntime implements Models {
 			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined),
 			provider.auth.oauth && !provider.auth.apiKey ? "oauth" : "api_key",
 		);
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh();
 	}
 
 	/**
@@ -900,7 +908,7 @@ export class ModelRuntime implements Models {
 			configuredRequestAuthStatus(this.config.getProvider(providerId), effective),
 			effective.oauth && !effective.apiKey ? "oauth" : "api_key",
 		);
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh();
 	}
 
 	unregisterProvider(providerId: string): void {
@@ -908,7 +916,7 @@ export class ModelRuntime implements Models {
 		this.nativeExtensionProviders.delete(providerId);
 		this.recomposeProvider(providerId);
 		this.updateModelSnapshot();
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh();
 	}
 
 	/**
@@ -934,7 +942,7 @@ export class ModelRuntime implements Models {
 			this.snapshot = { ...this.snapshot, auth, configuredProviders };
 		}
 		this.updateModelSnapshot();
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh();
 	}
 
 	unregisterVirtualModel(providerId: string, id: string): void {
@@ -943,7 +951,7 @@ export class ModelRuntime implements Models {
 		if (models.size === 0) this.virtualModels.delete(providerId);
 		this.recomposeProvider(providerId);
 		this.updateModelSnapshot();
-		void this.refresh({ allowNetwork: false });
+		this.scheduleRegistrationRefresh();
 	}
 
 	/**
