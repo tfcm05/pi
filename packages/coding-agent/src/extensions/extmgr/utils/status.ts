@@ -1,7 +1,7 @@
 /**
  * Status bar helpers for extmgr
  */
-import { type ExtensionCommandContext, type ExtensionContext } from "../../../core/extensions/index.ts";
+import type { ExtensionCommandContext, ExtensionContext } from "../../../core/extensions/index.ts";
 import { listConfiguredPackageSources } from "../packages/package-settings.ts";
 import { isProjectTrusted } from "./mode.ts";
 import { readReloadState } from "./reload-state.ts";
@@ -24,7 +24,8 @@ function updateAttentionWidget(
 }
 
 export async function updateExtmgrStatus(
-  ctx: ExtensionCommandContext | ExtensionContext
+  ctx: ExtensionCommandContext | ExtensionContext,
+  getPackages?: () => readonly string[]
 ): Promise<void> {
   if (!ctx.hasUI) return;
 
@@ -38,7 +39,7 @@ export async function updateExtmgrStatus(
       return;
     }
 
-    const packages = listConfiguredPackageSources(ctx.cwd, isProjectTrusted(ctx));
+    const packages = getPackages?.() ?? listConfiguredPackageSources(ctx.cwd, isProjectTrusted(ctx));
     const label = packages.length === 1 ? "pkg" : "pkgs";
     ctx.ui.setStatus(
       "extmgr",

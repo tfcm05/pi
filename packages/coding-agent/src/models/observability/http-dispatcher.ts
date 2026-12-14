@@ -14,7 +14,14 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
 ] as const;
 
 const originalGlobalFetch = globalThis.fetch;
-let installedGlobalFetch: typeof globalThis.fetch | undefined;
+let globalsInstalled = false;
+let active: {
+	// EnvHttpProxyAgent inherits both flags from DispatcherBase, but omits them in its declarations.
+	dispatcher: undici.EnvHttpProxyAgent & { readonly closed?: boolean; readonly destroyed?: boolean };
+	timeoutMs: number;
+	httpProxy: string | undefined;
+	httpsProxy: string | undefined;
+} | undefined;
 
 export function parseHttpIdleTimeoutMs(value: unknown): number | undefined {
 	if (typeof value === "string") {
@@ -83,31 +90,42 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 	if (normalizedTimeoutMs === undefined) {
 		throw new Error(`Invalid HTTP idle timeout: ${String(timeoutMs)}`);
 	}
-	const dispatcher = withUndiciErrorListener(
-		new undici.EnvHttpProxyAgent({
-			allowH2: false,
-			// Keep HTTP origins on CONNECT tunnels as they were before Undici 8.7.
-			proxyTunnel: true,
-			bodyTimeout: normalizedTimeoutMs,
-			connect: {
-				autoSelectFamilyAttemptTimeout: DEFAULT_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS,
-			},
-			headersTimeout: normalizedTimeoutMs,
-			clientFactory: createUndiciClient,
-			factory: createUndiciOriginDispatcher,
-		}),
-	);
-	undici.setGlobalDispatcher(dispatcher);
+
+	// EnvHttpProxyAgent reads these once, lowercase first. NO_PROXY is re-read on every dispatch.
+	const httpProxy = process.env.http_proxy ?? process.env.HTTP_PROXY;
+	const httpsProxy = process.env.https_proxy ?? process.env.HTTPS_PROXY;
+	if (
+		!active ||
+		active.timeoutMs !== normalizedTimeoutMs ||
+		active.httpProxy !== httpProxy ||
+		active.httpsProxy !== httpsProxy ||
+		active.dispatcher !== undici.getGlobalDispatcher() ||
+		active.dispatcher.closed ||
+		active.dispatcher.destroyed
+	) {
+		const dispatcher = withUndiciErrorListener(
+			new undici.EnvHttpProxyAgent({
+				allowH2: false,
+				// Keep HTTP origins on CONNECT tunnels as they were before Undici 8.7.
+				proxyTunnel: true,
+				bodyTimeout: normalizedTimeoutMs,
+				connect: {
+					autoSelectFamilyAttemptTimeout: DEFAULT_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS,
+				},
+				headersTimeout: normalizedTimeoutMs,
+				clientFactory: createUndiciClient,
+				factory: createUndiciOriginDispatcher,
+			}),
+		);
+		undici.setGlobalDispatcher(dispatcher);
+		active = { dispatcher, timeoutMs: normalizedTimeoutMs, httpProxy, httpsProxy };
+	}
 	// Keep fetch and the dispatcher on the same undici implementation. Node 26.0's
 	// bundled fetch can otherwise consume compressed responses through npm undici's
 	// dispatcher without decompressing them, causing response.json() failures.
 	// If a caller replaced fetch after module load, preserve that deliberate override.
-	const shouldInstallGlobals =
-		installedGlobalFetch === undefined
-			? globalThis.fetch === originalGlobalFetch
-			: globalThis.fetch === installedGlobalFetch;
-	if (shouldInstallGlobals) {
+	if (!globalsInstalled && globalThis.fetch === originalGlobalFetch) {
 		undici.install?.();
-		installedGlobalFetch = globalThis.fetch;
+		globalsInstalled = true;
 	}
 }

@@ -25,51 +25,31 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "../../core/extensions/index.ts";
+import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/index.ts";
 import { Key } from "pi-tui";
-import { warmLocalCompletionIndex } from "./commands/completion.ts";
-import {
-  getExtensionsAutocompleteItems,
-  runExtensionsSubcommand,
-  showExtensionsHelp,
-  showUnknownCommandMessage,
-} from "./commands/registry.ts";
+import { lazyModule } from "../../utils/lazy.ts";
+import { getExtensionsAutocompleteItems } from "./commands/completion.ts";
+import type * as Commands from "./commands/registry.ts";
 import { invalidatePackageCatalog } from "./packages/catalog.ts";
-import { installPackage } from "./packages/install.ts";
-import { tokenizeArgs } from "./utils/command.ts";
-import { isPackageSource } from "./utils/source.ts";
+import { listConfiguredPackageSources } from "./packages/package-settings.ts";
 import { logWarning, setConsoleDiagnosticsEnabled } from "./utils/log.ts";
 import { isProjectTrusted } from "./utils/mode.ts";
 import { clearReloadRequired } from "./utils/reload-state.ts";
 import { updateExtmgrStatus } from "./utils/status.ts";
 
-async function executeExtensionsCommand(
-  args: string,
-  ctx: ExtensionCommandContext
-): Promise<void> {
-  const tokens = tokenizeArgs(args);
-  if (await runExtensionsSubcommand(tokens, ctx)) return;
-
-  const rawSubcommand = tokens[0];
-  if (rawSubcommand && isPackageSource(rawSubcommand)) {
-    await installPackage(args.trim(), ctx);
-    return;
-  }
-
-  if (ctx.hasUI) {
-    showUnknownCommandMessage(rawSubcommand, ctx);
-  } else {
-    showExtensionsHelp(ctx);
-  }
-}
+const loadCommands = lazyModule<typeof Commands>(
+  "./commands/registry.js",
+  () => require("./commands/registry.js"),
+  import.meta.url
+);
 
 export default function extensionsManager(pi: ExtensionAPI) {
+  let getPackages: () => readonly string[] = () => [];
+
   pi.registerCommand("extensions", {
     description: "Manage local extensions and installed packages",
-    getArgumentCompletions: getExtensionsAutocompleteItems,
-    handler: async (args, ctx) => {
-      await executeExtensionsCommand(args, ctx);
-    },
+    getArgumentCompletions: (prefix) => getExtensionsAutocompleteItems(prefix, getPackages),
+    handler: (args, ctx) => loadCommands().executeExtensionsCommand(args, ctx),
   });
 
   pi.registerShortcut(Key.ctrlAlt("e"), {
@@ -77,16 +57,23 @@ export default function extensionsManager(pi: ExtensionAPI) {
     handler: async (ctx) => {
       // Shortcut contexts satisfy everything the manager uses at runtime
       // (ui, cwd, trust); command-only members like reload() are guarded.
-      await executeExtensionsCommand("", ctx as ExtensionCommandContext);
+      await loadCommands().executeExtensionsCommand("", ctx as ExtensionCommandContext);
     },
   });
 
-  // The context of the running session. pi retires it on reload and session
-  // replacement, so background work must look it up instead of capturing it.
-  let activeCtx: ExtensionContext | undefined;
-
   pi.on("session_start", async (event, ctx) => {
-    activeCtx = ctx;
+    // The initial footer and completions share one settings read. An in-flight footer
+    // from a retired session must never read the next session's project settings.
+    let packages: string[] | undefined;
+    const sessionPackages = (): readonly string[] => {
+      if (getPackages !== sessionPackages) return [];
+      try {
+        return (packages ??= listConfiguredPackageSources(ctx.cwd, isProjectTrusted(ctx)));
+      } catch {
+        return [];
+      }
+    };
+    getPackages = sessionPackages;
     setConsoleDiagnosticsEnabled(ctx.mode !== "tui");
     // Another pi process may have changed the package list since the cache was built.
     invalidatePackageCatalog();
@@ -99,17 +86,13 @@ export default function extensionsManager(pi: ExtensionAPI) {
       });
     }
 
-    // Both are niceties: never let either hold up session start.
-    warmLocalCompletionIndex(ctx.cwd, isProjectTrusted(ctx));
+    if (!ctx.hasUI) return;
     setImmediate(() => {
-      if (activeCtx !== ctx) return;
-      updateExtmgrStatus(ctx).catch((err) => {
-        logWarning("Status update failed:", err);
-      });
+      if (getPackages === sessionPackages) void updateExtmgrStatus(ctx, sessionPackages);
     });
   });
 
   pi.on("session_shutdown", () => {
-    activeCtx = undefined;
+    getPackages = () => [];
   });
 }
