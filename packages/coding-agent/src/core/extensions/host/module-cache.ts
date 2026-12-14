@@ -1,4 +1,5 @@
-import { hash, randomUUID } from "node:crypto";
+import { isUtf8 } from "node:buffer";
+import { createHash, hash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire, registerHooks, stripTypeScriptTypes } from "node:module";
 import path from "node:path";
@@ -14,12 +15,15 @@ export interface ExtensionModuleCacheOptions {
 	onDiagnostic?: (message: string) => void;
 }
 
+// Only a known format mismatch is repeatable. Missing modules and other link errors may resolve later.
+class RequiresJiti extends Error {}
+
 // Only transformed text is shared on disk. ESM instances belong to one entry and
 // one revision; two entries with identical source can have different dependencies.
 interface Graph {
 	entry: string;
 	revision: number;
-	failed?: boolean;
+	failure?: "retry" | RequiresJiti;
 	started?: boolean;
 	commonJS?: Set<string>;
 	tag: string;
@@ -46,20 +50,26 @@ const JITI_ONLY = /\.(?:cts|[jt]sx)$/i;
 const LOADER_ID = hash("sha256", import.meta.url).slice(0, 16);
 const HOST_KEY = `pi:extensions:${LOADER_ID}`;
 const HOST_ACCESS = `globalThis[Symbol.for(${JSON.stringify(HOST_KEY)})]`;
-const TRANSFORM = `pi-extension:1:${process.versions.node}:transform\0`;
+const transformHash = createHash("sha256").update(`pi-extension:1:${process.versions.node}:transform\0`);
 const DAY = 86_400_000;
 const swept = new Map<string, number>();
 let installed = false;
+
+// Hash bytes directly on revalidation while keeping the existing UTF-8 transform keys.
+function sourceDigest(source: string | Buffer): string {
+	if (typeof source !== "string" && !isUtf8(source)) source = source.toString("utf8");
+	return transformHash.copy().update(source).digest("hex");
+}
 
 /** Check only observed inputs, not every file distributed with the package. */
 function unchanged(graph: Graph): boolean {
 	try {
 		for (const [file, digest] of graph.files) {
-			if (hash("sha256", TRANSFORM + fs.readFileSync(file, "utf8")) !== digest) return false;
+			if (sourceDigest(fs.readFileSync(file)) !== digest) return false;
 		}
 		// A new helper.js can shadow the previously selected helper.ts.
 		for (const [base, file] of graph.resolutions) {
-			if (base !== file && resolveModuleFile(base) !== file) return false;
+			if (base !== file && resolveModuleFile(base, graph.files) !== file) return false;
 		}
 		return true;
 	} catch {
@@ -80,12 +90,14 @@ export async function importExtensionModuleWithCache(
 		const previous = current.get(file);
 		if (
 			previous &&
-			!previous.failed &&
+			previous.failure !== "retry" &&
 			previous.objects === objects &&
 			previous.aliases === options.aliases &&
 			previous.virtualModules === options.virtualModules &&
 			unchanged(previous)
 		) {
+			// Reuse the loader decision, not jiti's exports. Another failed ESM job would retire the worker.
+			if (previous.failure) throw previous.failure;
 			graph = previous;
 		} else {
 			// Node cannot unload an old ESM graph. The daemon should retire after
@@ -101,7 +113,7 @@ export async function importExtensionModuleWithCache(
 			for (;;) {
 				const manifest = path.join(root, "package.json");
 				if (fs.existsSync(manifest)) {
-					files.set(manifest, hash("sha256", TRANSFORM + fs.readFileSync(manifest, "utf8")));
+					files.set(manifest, sourceDigest(fs.readFileSync(manifest)));
 					break;
 				}
 				const parent = path.dirname(root);
@@ -136,7 +148,7 @@ export async function importExtensionModuleWithCache(
 		return await import(graph.entry);
 	} catch (error) {
 		if (graph) {
-			graph.failed = true;
+			graph.failure = !graph.started && error instanceof RequiresJiti ? error : "retry";
 			graph.deferred.clear();
 			for (const [url, owner] of owners) if (owner === graph) owners.delete(url);
 			for (const [url, owner] of requireParents) if (owner === graph) requireParents.delete(url);
@@ -191,7 +203,7 @@ function installHooks(): void {
 					if (file) {
 						trackCommonJS(parent, file);
 						if (!parent.files.has(file)) {
-							parent.files.set(file, hash("sha256", TRANSFORM + fs.readFileSync(file, "utf8")));
+							parent.files.set(file, sourceDigest(fs.readFileSync(file)));
 						}
 					}
 				}
@@ -245,7 +257,7 @@ function installHooks(): void {
 			const file = fileURLToPath(url);
 			const raw = graph.deferred.get(file) ?? fs.readFileSync(file, "utf8");
 			graph.deferred.delete(file);
-			const digest = hash("sha256", TRANSFORM + raw);
+			const digest = sourceDigest(raw);
 			graph.files.set(file, digest);
 			if (/\.json$/i.test(file)) return { format: "json", source: raw, shortCircuit: true };
 			const commonExports = /(?:^|[;{}])\s*(?:module\s*\.\s*exports\b|exports\s*[.\[])/m.test(raw);
@@ -260,9 +272,9 @@ function installHooks(): void {
 			const needsModule = /(?<![\w$./"'`])module\s*[.\[]/.test(raw) &&
 				!/\b(?:const|let|var|import)\s+(?:\*\s+as\s+)?module\b/.test(raw);
 			if (JITI_ONLY.test(file) || commonExports || needsModule) {
-				if (!graph.started || !graph.loadDeferred) throw new Error(`unsupported extension dependency ${file}`);
+				if (!graph.started || !graph.loadDeferred) throw new RequiresJiti(`unsupported extension dependency ${file}`);
 				const value = graph.loadDeferred(file, raw, (dependency, source) => {
-					graph.files.set(dependency, hash("sha256", TRANSFORM + source));
+					graph.files.set(dependency, sourceDigest(source));
 				});
 				const namespace = { default: value, ...(value && typeof value === "object" ? value : {}) };
 				hosts.set(url, namespace);
@@ -326,7 +338,7 @@ function commonJSBindings(source: string): string {
 	return bindings;
 }
 
-function resolveModuleFile(base: string): string | undefined {
+function resolveModuleFile(base: string, verified?: ReadonlyMap<string, string>): string | undefined {
 	const ext = path.extname(base);
 	const candidates = [base];
 	if (ext === ".js") candidates.push(`${base.slice(0, -3)}.ts`, `${base.slice(0, -3)}.mts`);
@@ -336,7 +348,7 @@ function resolveModuleFile(base: string): string | undefined {
 			candidates.push(base + suffix);
 		}
 	}
-	return candidates.find((candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile());
+	return candidates.find((file) => verified?.has(file) || fs.statSync(file, { throwIfNoEntry: false })?.isFile());
 }
 
 function localFile(graph: Graph, base: string, explicitRelative = false): string | undefined {
@@ -369,14 +381,14 @@ function pinDeferredImports(graph: Graph, file: string, source: string): void {
 			: /\b(?:from|import\s*\(?|require\s*\()\s*["'](\.{1,2}\/[^"'\n]+)["']/g;
 		for (const [, name] of code.matchAll(literals)) {
 			if (JITI_ONLY.test(name)) {
-				throw new Error(`unsupported deferred dependency ${name}`);
+				throw new RequiresJiti(`unsupported deferred dependency ${name}`);
 			}
 			try {
 				const base = fileURLToPath(new URL(name, pathToFileURL(parent)));
 				const target = localFile(graph, base);
 				if (!target || graph.files.has(target) || graph.files.size >= 5000) continue;
 				const raw = fs.readFileSync(target, "utf8");
-				const digest = hash("sha256", TRANSFORM + raw);
+				const digest = sourceDigest(raw);
 				graph.files.set(target, digest);
 				// Share immutable bytes, not a map whose entries are consumed at first import.
 				const shared = graph.previous?.files.get(target) === digest ? graph.previous.deferred.get(target) : undefined;

@@ -6,6 +6,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { type ExtensionModuleCacheOptions, importExtensionModuleWithCache } from "../src/core/extensions/host/module-cache.ts";
+import { extensionHostState } from "../src/core/extensions/host/registrations.ts";
 
 function createFixture(t: TestContext, files: Record<string, string>, entryRel = "src/index.ts") {
 	const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-cache-"));
@@ -93,6 +94,21 @@ for (const loose of [true, false]) {
 		assert.equal((await load()).default(), "three", "a newly created .js file takes precedence over .ts");
 	});
 }
+
+test("byte validation matches the loader's UTF-8 decoding and detects in-place edits", async (t) => {
+	const { entry, load } = createFixture(t, {}, "index.ts");
+	const stamp = new Date(1700000000000);
+	const write = (value: string) => {
+		fs.writeFileSync(entry, Buffer.concat([Buffer.from(`export default () => "${value}"; // `), Buffer.from([0xff])]));
+		fs.utimesSync(entry, stamp, stamp);
+	};
+	write("一");
+	const first = await load();
+	assert.equal(first.default(), "一");
+	assert.equal(await load(), first);
+	write("二");
+	assert.equal((await load()).default(), "二");
+});
 
 test("local CommonJS and JSON imports refresh independently without changing older instances", async (t) => {
 	const { load, write } = createFixture(t, {
@@ -263,6 +279,18 @@ test("metadata uses real file URLs without rewriting strings, comments, query pa
 	]);
 });
 
+test("paths only observed via import.meta.resolve are still checked when reusing a graph", async (t) => {
+	const { root, load } = createFixture(t, {
+		"src/index.ts": `const url = import.meta.resolve("./helper.js"); export default () => url;`,
+		"src/helper.ts": `throw new Error("not imported");`,
+		"src/helper.mts": `throw new Error("not imported");`,
+	});
+	const first = await load();
+	assert.equal(first.default(), pathToFileURL(path.join(root, "src/helper.ts")).href);
+	fs.unlinkSync(path.join(root, "src/helper.ts"));
+	assert.equal((await load()).default(), pathToFileURL(path.join(root, "src/helper.mts")).href);
+});
+
 test("aliases use the host file, while third-party packages use their own dependencies and import condition", async (t) => {
 	const { load, write, root } = createFixture(t, {
 		"src/index.ts": `import { token } from "api"; import { value } from "lib"; export default () => [token, value];`,
@@ -364,6 +392,29 @@ test("the cache can be disabled and unsupported modules request jiti", async (t)
 	}
 	write("src/index.ts", `import "./other.cts"; export default () => 3;`);
 	assert.equal(await importExtensionModuleWithCache(entry, { cacheRoot }), undefined);
+});
+
+test("a stable jiti fallback keeps the worker warm and retries native loading after an edit", async (t) => {
+	const { entry, cacheRoot, load, write } = createFixture(t, {
+		"src/index.ts": `import { n } from "./helper.js"; export default () => n;`,
+		"src/helper.ts": `import { n } from "./data.cts"; export { n };`,
+		"src/data.cts": `exports.n = 1;`,
+	});
+	const saved = extensionHostState.retireAfterRequest;
+	t.after(() => {
+		extensionHostState.retireAfterRequest = saved;
+	});
+	extensionHostState.retireAfterRequest = false;
+	const diagnostics: string[] = [];
+	for (let i = 0; i < 3; i++) {
+		const mod = await importExtensionModuleWithCache(entry, { cacheRoot, onDiagnostic: (msg) => diagnostics.push(msg) });
+		assert.equal(mod, undefined);
+		assert.match(diagnostics[i], /unsupported extension dependency .*data\.cts/);
+		assert.equal(extensionHostState.retireAfterRequest, false);
+	}
+	write("src/helper.js", `export const n = 42;`);
+	assert.equal((await load()).default(), 42);
+	assert.equal(extensionHostState.retireAfterRequest, true);
 });
 
 test("a failed link leaves no stale graph after a dependency is installed", async (t) => {

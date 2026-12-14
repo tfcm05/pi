@@ -87,7 +87,7 @@ pnpm build:offline
 
 在默认 Node CLI 中，扩展只使用传入的 `pi`、`pi-tui` 或 `typebox` 根入口时，不会额外加载完整的 `pi-coding-agent` 入口和 TypeBox 校验器。只需要类型时请用 `import type { ExtensionAPI } from "pi-coding-agent"`。运行时导入 `pi-coding-agent`、`pi-coding-agent/compat` 或对应的旧作用域包名，仍会得到同一套宿主导出。
 
-原生加载器在执行扩展前遇到不支持的模块会回退到 jiti。开始执行后若抛出异常，加载器会报告错误，不会重跑扩展入口。设置 `PI_EXTENSION_CACHE_DEBUG=1` 可查看回退原因。设置 `PI_EXTENSION_CACHE=0` 可跳过原生加载器，直接使用 jiti。
+原生加载器在执行扩展前遇到不支持的模块格式会回退到 jiti。只要已跟踪的文件和解析结果未变，工作进程就复用这个选择，不复用 jiti 的执行结果。缺失依赖等其他加载错误会在下次加载时重试。扩展开始执行后若抛出异常，加载器会报告错误，不会重跑扩展入口。设置 `PI_EXTENSION_CACHE_DEBUG=1` 可查看回退原因，设置 `PI_EXTENSION_CACHE=0` 可跳过原生加载器，直接使用 jiti。
 
 在 Node 中，jiti 每次加载扩展时重新读取通过相对路径导入的本地脚本和 JSON。同一次加载中重复引用的 JSON 仍是同一个对象。此行为不清空 Node 的全局缓存；通过 `createRequire()` 自行加载的依赖和 `node_modules` 中的包仍可能保留旧状态，更新后可执行 `pi daemon stop` 再运行。
 
