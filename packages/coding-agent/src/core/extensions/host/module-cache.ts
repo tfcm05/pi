@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { createRequire } from "node:module";
-import { stripTypeScriptTypes } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getCacheDir } from "../../../utils/storage/config.ts";
@@ -27,7 +26,7 @@ import { escapeRegex } from "../../../utils/render/text.ts";
  * same host objects, so an extension still sees one pi-tui / one pi-ai instance.
  */
 
-const CACHE_FORMAT = 2;
+const CACHE_FORMAT = 3;
 const ENTRY_MARKER = ".ok";
 const TRANSPILE_EXTENSIONS = new Set([".ts", ".mts"]);
 const COPY_EXTENSIONS = new Set([".js", ".mjs"]);
@@ -45,6 +44,7 @@ const MAX_MODULES = 5000;
 const STALE_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
 const TEMP_GRACE_MS = 60 * 60 * 1000;
 const MAX_CACHED_VERSIONS = 2;
+const virtualApiHashes = new WeakMap<Record<string, unknown>, string>();
 
 export interface ExtensionModuleCacheOptions {
 	aliases?: Record<string, string>;
@@ -74,21 +74,33 @@ export async function importExtensionModuleWithCache(
 		const entryFile = fs.realpathSync(entryPath);
 		const { root, standalone } = resolveCacheRoot(entryFile);
 		const entryRel = toPosix(path.relative(root, entryFile));
-		const host: HostModules = { aliases: options.aliases ?? {}, virtualModules: options.virtualModules ?? {} };
-		if (Object.keys(host.virtualModules).length > 0) {
+		const host: HostModules = {
+			aliases: options.aliases ?? {},
+			virtualModules: options.virtualModules ?? {},
+			shims: new Map(),
+		};
+		if (options.virtualModules) {
 			// Generated shims read the host instances from here; object identity is
 			// what keeps extensions sharing the runtime's single pi-tui / pi-ai.
 			(globalThis as Record<string, unknown>)[VIRTUAL_GLOBAL] = host.virtualModules;
 		}
 		const cacheRoot = options.cacheRoot ?? path.join(getCacheDir(), "extensions");
-		const cacheDir = path.join(cacheRoot, cacheKey(root, entryRel, host, standalone));
+		const { key, slug, origin, files, sources } = cacheKey(root, entryRel, host, standalone, cacheRoot);
+		const cacheDir = path.join(cacheRoot, key);
 		const cachedEntry = path.join(cacheDir, toCachedPath(entryRel));
-		if (fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) {
-			// Hit: keep the directory tidy so unused versions do not linger forever.
-			pruneStaleCaches(cacheDir, readPackageIdentity(root, entryRel).slug, originHash(root, entryRel));
-		} else {
-			buildCache({ root, entryRel, host, cacheDir, standalone });
+		const marker = path.join(cacheDir, ENTRY_MARKER);
+		let ready = fs.lstatSync(marker, { throwIfNoEntry: false });
+		if (!ready) {
+			buildCache({ root, host, cacheDir, files, reachable: sources ?? relativeClosure(root, entryRel) });
+			ready = fs.lstatSync(marker);
 		}
+		if (ready.isDirectory()) {
+			// A deferred import may run long after its entry was evaluated. Never recreate
+			// the marker here: losing the race against rmdir means this mirror is retiring.
+			fs.writeFileSync(path.join(marker, String(process.pid)), "", { flag: "a" });
+			removeDeadReaders(marker);
+		}
+		pruneStaleCaches(cacheDir, slug, origin);
 		return await import(pathToFileURL(cachedEntry).href);
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
@@ -100,15 +112,15 @@ export async function importExtensionModuleWithCache(
 interface HostModules {
 	aliases: Record<string, string>;
 	virtualModules: Record<string, unknown>;
+	shims: Map<string, string>;
 }
 
 interface CacheRequest {
 	root: string;
-	entryRel: string;
 	host: HostModules;
 	cacheDir: string;
-	/** The entry is a loose module file with no package.json above it. */
-	standalone: boolean;
+	files: string[];
+	reachable: Map<string, string>;
 }
 
 /** Export names of a host module, or an empty list when the namespace cannot be read. */
@@ -137,26 +149,37 @@ function resolveCacheRoot(file: string): { root: string; standalone: boolean } {
 	}
 }
 
-function cacheKey(root: string, entryRel: string, host: HostModules, standalone: boolean): string {
-	const files = moduleClosure(root, entryRel, standalone).map((rel) => {
-		const stat = fs.statSync(path.join(root, rel));
-		return [rel, Math.floor(stat.mtimeMs), stat.size];
+function cacheKey(root: string, entryRel: string, host: HostModules, standalone: boolean, cacheRoot: string) {
+	// Loose entries must be read to discover imports. Reuse those exact bytes on a miss.
+	// For packages, do not read or parse the entire package on a disk hit.
+	const sources = standalone ? relativeClosure(root, entryRel) : undefined;
+	const files = sources
+		? [...sources.keys()].sort()
+		: listPackageModules(root, cacheRoot).filter((rel) => !isTestModule(rel) && !DECLARATION.test(rel));
+	const fingerprints = files.map((rel) => {
+		if (sources) return [rel, crypto.hash("sha256", sources.get(rel)!)];
+		const stat = fs.statSync(path.join(root, rel), { bigint: true });
+		return [rel, `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`];
 	});
-	const identity = readPackageIdentity(root, entryRel);
+	const identity = readPackageIdentity(root, entryRel, standalone);
+	let virtualApi = virtualApiHashes.get(host.virtualModules);
+	if (!virtualApi) {
+		const exports = Object.keys(host.virtualModules).sort().map((key) => [key, exportNames(host.virtualModules[key])]);
+		virtualApi = crypto.hash("sha256", JSON.stringify(exports));
+		if (Object.isFrozen(host.virtualModules)) virtualApiHashes.set(host.virtualModules, virtualApi);
+	}
 	const payload = JSON.stringify({
 		format: CACHE_FORMAT,
 		entry: entryRel,
 		package: [identity.name, identity.version],
 		node: process.versions.node.split(".")[0],
 		aliases: host.aliases,
-		// Shim files re-export exactly these names, so any API change rebuilds.
-		virtualModules: Object.entries(host.virtualModules)
-			.map(([key, namespace]) => [key, exportNames(namespace)])
-			.sort(([a], [b]) => String(a).localeCompare(String(b))),
-		files,
+		virtualApi,
+		files: fingerprints,
 	});
-	const digest = crypto.createHash("sha256").update(payload).digest("hex").slice(0, 16);
-	return `${identity.slug}-${originHash(root, entryRel)}-${digest}`;
+	const digest = crypto.hash("sha256", payload).slice(0, 16);
+	const origin = originHash(root, entryRel);
+	return { key: `${identity.slug}-${origin}-${digest}`, slug: identity.slug, origin, files, sources };
 }
 
 /**
@@ -196,16 +219,6 @@ function relativeClosure(root: string, entryRel: string): Map<string, string> {
 	return sources;
 }
 
-/**
- * Every module that belongs to one extension entry.
- * A package contributes its shipped module set, excluding tests and declaration files.
- * A loose file contributes only the modules reachable through literal relative specifiers.
- */
-function moduleClosure(root: string, entryRel: string, standalone: boolean): string[] {
-	if (!standalone) return listPackageModules(root).filter((rel) => !isTestModule(rel) && !DECLARATION.test(rel));
-	return [...relativeClosure(root, entryRel).keys()].sort();
-}
-
 /** Relative or absolute specifiers in static imports and dynamic import() calls. */
 function localSpecifiers(source: string): string[] {
 	const found: string[] = [];
@@ -225,8 +238,8 @@ function originHash(root: string, entryRel: string): string {
 	return crypto.createHash("sha256").update(`${root}\0${entryRel}`).digest("hex").slice(0, 16);
 }
 
-function readPackageIdentity(root: string, entryRel: string): { slug: string; name: string; version: string } {
-	if (!fs.existsSync(path.join(root, "package.json"))) {
+function readPackageIdentity(root: string, entryRel: string, standalone: boolean) {
+	if (standalone) {
 		// A loose extension file is its own identity; the entry name is the slug.
 		const name = path.basename(entryRel, path.extname(entryRel));
 		const slug = name.replace(/[^a-z0-9.-]+/gi, "_").replace(/^_+|_+$/g, "");
@@ -242,20 +255,22 @@ function readPackageIdentity(root: string, entryRel: string): { slug: string; na
 		name = manifest.name ?? name;
 		version = manifest.version ?? version;
 	} catch {
-		// Fallbacks still invalidate on any file change through the mtime list.
+		// Even without metadata, the module fingerprints still invalidate the mirror.
 	}
 	const slug = name.replace(/[^a-z0-9.-]+/gi, "_").replace(/^_+|_+$/g, "");
 	return { slug: slug || "extension", name, version };
 }
 
-function listPackageModules(root: string): string[] {
+function listPackageModules(root: string, cacheRoot: string): string[] {
+	// The agent directory can itself have a package.json. Its output is not source.
+	const output = fs.existsSync(cacheRoot) ? fs.realpathSync.native(cacheRoot) : path.resolve(cacheRoot);
 	const out: string[] = [];
 	const walk = (dir: string): void => {
 		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
 			if (entry.name === "node_modules" || entry.name === ".git") continue;
 			const full = path.join(dir, entry.name);
 			if (entry.isDirectory()) {
-				walk(full);
+				if (full !== output) walk(full);
 				continue;
 			}
 			if (entry.isSymbolicLink()) continue;
@@ -266,6 +281,13 @@ function listPackageModules(root: string): string[] {
 	};
 	walk(root);
 	return out.sort();
+}
+
+/** Readers live as long as Node's ESM cache. Reap them on access, including after a crash. */
+function removeDeadReaders(marker: string): void {
+	for (const name of fs.readdirSync(marker)) {
+		if (/^\d+$/.test(name) && !isProcessAlive(Number(name))) fs.rmSync(path.join(marker, name), { force: true });
+	}
 }
 
 /** Drop cache entries for older versions of the same package so updates do not accumulate. */
@@ -285,51 +307,39 @@ function pruneStaleCaches(cacheDir: string, slug: string, origin: string): void 
 	// an origin, and a prefix match would delete other extensions.
 	const sameOrigin = new RegExp(`^${escapeRegex(slug)}-${origin}-[0-9a-f]{16}$`);
 	for (const entry of entries) {
-		// Half-built directories are handled by sweepStaleTemps; counting them here
-		// would delete the directory this process is about to publish.
-		if (!sameOrigin.test(entry) || entry === own || entry.includes(`.tmp-`)) continue;
+		if (entry === own) continue;
+		const temp = /-[0-9a-f]{16}\.tmp-(\d+)-[a-z0-9]+$/i.exec(entry);
+		if (!temp && !sameOrigin.test(entry)) continue;
 		const candidate = path.join(parent, entry);
 		try {
-			const { mtimeMs } = fs.lstatSync(candidate);
-			if (mtimeMs < cutoff) {
-				fs.rmSync(candidate, { recursive: true, force: true });
-				continue;
+			const stat = fs.lstatSync(candidate);
+			if (!stat.isDirectory()) continue;
+			if (temp) {
+				if (stat.mtimeMs < Date.now() - TEMP_GRACE_MS && !isProcessAlive(Number(temp[1]))) {
+					fs.rmSync(candidate, { recursive: true, force: true });
+				}
+			} else {
+				survivors.push({ name: entry, mtimeMs: stat.mtimeMs });
 			}
-			survivors.push({ name: entry, mtimeMs });
 		} catch {
 			// Another process may be using it; skipping is always safe.
 		}
 	}
-	// Keep this entry plus the newest couple so rapid edits cannot pile up directories.
+	// Keep this entry and the newest previous version, plus any still in use.
 	survivors.sort((a, b) => b.mtimeMs - a.mtimeMs);
-	for (const stale of survivors.slice(MAX_CACHED_VERSIONS - 1)) {
+	for (const [index, stale] of survivors.entries()) {
+		if (index < MAX_CACHED_VERSIONS - 1 && stale.mtimeMs >= cutoff) continue;
+		const candidate = path.join(parent, stale.name);
 		try {
-			fs.rmSync(path.join(parent, stale.name), { recursive: true, force: true });
-		} catch {
-			// Same reasoning as above.
-		}
-	}
-}
-
-/** Remove directories a killed process left half-built; they are never reused. */
-function sweepStaleTemps(parent: string): void {
-	let entries: string[];
-	try {
-		entries = fs.readdirSync(parent);
-	} catch {
-		return;
-	}
-	const cutoff = Date.now() - TEMP_GRACE_MS;
-	for (const entry of entries) {
-		const owner = /\.tmp-(\d+)-/.exec(entry);
-		if (!owner) continue;
-		const candidate = path.join(parent, entry);
-		try {
-			if (fs.lstatSync(candidate).mtimeMs >= cutoff) continue;
-			if (isProcessAlive(Number(owner[1]))) continue;
+			const marker = path.join(candidate, ENTRY_MARKER);
+			if (fs.lstatSync(marker).isDirectory()) {
+				removeDeadReaders(marker);
+				// Atomic with reader creation: a nonempty directory cannot be removed.
+				fs.rmdirSync(marker);
+			}
 			fs.rmSync(candidate, { recursive: true, force: true });
 		} catch {
-			// Another process may be using it; skipping is always safe.
+			// Live readers or another process pruning the same version.
 		}
 	}
 }
@@ -345,36 +355,41 @@ function isProcessAlive(pid: number): boolean {
 }
 
 function buildCache(request: CacheRequest): void {
-	const { root, entryRel, host, cacheDir, standalone } = request;
+	const { host, cacheDir } = request;
 	// The caller only builds on a miss; a concurrent process publishing the same entry
 	// is handled by the rename below.
 	// Transpile before touching the filesystem: an unsupported package must not
 	// leave a half-built cache directory behind.
 	const bareDependencies = new Map<string, string>();
-	const modules = transpiledGraph(root, entryRel, host, bareDependencies, standalone);
-	sweepStaleTemps(path.dirname(cacheDir));
+	const modules = transpiledGraph(request, bareDependencies);
 	fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
-	const tempDir = `${cacheDir}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-	fs.rmSync(tempDir, { recursive: true, force: true });
+	const tempDir = fs.mkdtempSync(`${cacheDir}.tmp-${process.pid}-`);
 	try {
+		let deferred = false;
 		for (const [rel, code] of modules) {
+			deferred ||= /\bimport\s*[(\/]/.test(code);
 			const target = path.join(tempDir, toCachedPath(rel));
 			fs.mkdirSync(path.dirname(target), { recursive: true });
 			fs.writeFileSync(target, code);
 		}
-		for (const [shimRel, code] of virtualShims(host)) {
-			const target = path.join(tempDir, shimRel);
-			fs.mkdirSync(path.dirname(target), { recursive: true });
-			fs.writeFileSync(target, code);
+		if (host.shims.size > 0) {
+			fs.mkdirSync(path.join(tempDir, VIRTUAL_DIR), { recursive: true });
+			for (const [specifier, rel] of host.shims) {
+				fs.writeFileSync(path.join(tempDir, rel), shimSource(specifier, host.virtualModules[specifier]));
+			}
 		}
 		fs.writeFileSync(path.join(tempDir, "package.json"), `${JSON.stringify({ type: "module" }, null, "\t")}\n`);
 		linkDependencies(tempDir, bareDependencies);
-		fs.writeFileSync(path.join(tempDir, ENTRY_MARKER), `${JSON.stringify({ format: CACHE_FORMAT })}\n`);
-		pruneStaleCaches(cacheDir, readPackageIdentity(root, entryRel).slug, originHash(root, entryRel));
+		// Static graphs need no writes on a hit. Only graphs with possible import()
+		// calls need a marker directory for their live readers.
+		const marker = path.join(tempDir, ENTRY_MARKER);
+		if (deferred) fs.mkdirSync(marker);
+		else fs.writeFileSync(marker, "");
 		try {
 			fs.renameSync(tempDir, cacheDir);
-		} catch {
-			// A concurrent pi process published the same cache entry first.
+		} catch (error) {
+			// Only a successfully published competing mirror counts as a cache hit.
+			if (!fs.existsSync(path.join(cacheDir, ENTRY_MARKER))) throw error;
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
 	} catch (error) {
@@ -383,28 +398,20 @@ function buildCache(request: CacheRequest): void {
 	}
 }
 
-/** Deterministic cache directory name for one host module; index keeps distinct keys apart. */
+/** Record only modules referenced by the graph, including literal deferred imports. */
 function virtualShimPath(specifier: string, host: HostModules): string | undefined {
-	const keys = Object.keys(host.virtualModules);
-	const index = keys.indexOf(specifier);
-	if (index < 0) return undefined;
-	return `${VIRTUAL_DIR}/${index}-${specifier.replace(/[^a-z0-9]+/gi, "_")}.js`;
-}
-
-/** Shim modules that re-export host instances, so cached extensions keep the runtime's singleton. */
-function virtualShims(host: HostModules): Array<[string, string]> {
-	const shims: Array<[string, string]> = [];
-	for (const specifier of Object.keys(host.virtualModules)) {
-		const shimRel = virtualShimPath(specifier, host);
-		if (!shimRel) continue;
-		shims.push([shimRel, shimSource(specifier, host.virtualModules[specifier])]);
-	}
-	return shims;
+	if (!Object.hasOwn(host.virtualModules, specifier)) return undefined;
+	const existing = host.shims.get(specifier);
+	if (existing) return existing;
+	const rel = `${VIRTUAL_DIR}/${host.shims.size}-${specifier.replace(/[^a-z0-9]+/gi, "_")}.js`;
+	host.shims.set(specifier, rel);
+	return rel;
 }
 
 function shimSource(specifier: string, namespace: unknown): string {
 	const lines = [`const host = globalThis.${VIRTUAL_GLOBAL}[${JSON.stringify(specifier)}];`];
-	const names = exportNames(namespace).filter((name) => name !== "default");
+	const exports = exportNames(namespace);
+	const names = exports.filter((name) => name !== "default");
 	const renamed: string[] = [];
 	for (const [index, name] of names.entries()) {
 		if (IDENTIFIER.test(name)) {
@@ -415,7 +422,7 @@ function shimSource(specifier: string, namespace: unknown): string {
 		renamed.push(`__export${index} as ${JSON.stringify(name)}`);
 	}
 	if (renamed.length > 0) lines.push(`export { ${renamed.join(", ")} };`);
-	if (exportNames(namespace).includes("default")) lines.push("export default host.default;");
+	if (exports.includes("default")) lines.push("export default host.default;");
 	lines.push("");
 	return lines.join("\n");
 }
@@ -471,24 +478,15 @@ function locateBareDependency(importer: string, specifier: string): { name: stri
 }
 
 /** Transpile every module reachable from the entry, rewriting specifiers to their cached targets. */
-function transpiledGraph(
-	root: string,
-	entryRel: string,
-	host: HostModules,
-	bareDependencies: Map<string, string>,
-	standalone: boolean,
-): Map<string, string> {
+function transpiledGraph(request: CacheRequest, bareDependencies: Map<string, string>): Map<string, string> {
+	const { root, host, files: pending, reachable } = request;
 	const files = new Map<string, string>();
-	const pending = moduleClosure(root, entryRel, standalone);
-	// A package also ships files the extension never loads (dev scripts, fixtures).
-	// A dangling import in one of those must not disqualify the whole graph, so only
-	// the entry's own closure is mandatory.
-	const reachable = new Set(relativeClosure(root, entryRel).keys());
+	// Only reachable files are mandatory; dev scripts can have unresolved dependencies.
 	while (pending.length > 0) {
 		const rel = pending.pop() as string;
 		if (files.has(rel)) continue;
 		if (files.size > MAX_MODULES) throw new CacheUnsupported(`${root} has too many modules to cache`);
-		const source = fs.readFileSync(path.join(root, rel), "utf8");
+		const source = reachable.get(rel) ?? fs.readFileSync(path.join(root, rel), "utf8");
 		let module: RewrittenModule;
 		try {
 			module = rewriteModuleSource(root, rel, source, host);
@@ -1356,7 +1354,7 @@ function resolveModuleFile(fromDir: string, specifier: string): string | undefin
 	}
 	for (const candidate of candidates) {
 		try {
-			if (fs.statSync(candidate).isFile()) return candidate;
+			if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
 		} catch {
 			// try the next candidate
 		}

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -74,16 +75,35 @@ test("cached module graph loads without jiti and keeps relative imports working"
 	}
 });
 
-test("cache entries are keyed by source content so edits rebuild", async () => {
+test("a package enclosing its own cache never fingerprints or copies the generated mirrors", async () => {
+	const fixture = createFixture({}, { "src/index.ts": "export default () => 42;" });
+	const cacheRoot = path.join(fixture.root, "cache", "extensions");
+	try {
+		const first = await importExtensionModuleWithCache(fixture.entry, { cacheRoot });
+		assert.ok(first);
+		assert.equal(await importExtensionModuleWithCache(fixture.entry, { cacheRoot }), first);
+		assert.equal(fs.readdirSync(cacheRoot).length, 1);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("replacing a package dependency at the same size and mtime invalidates its mirror", async () => {
 	const fixture = createFixture({ pi: { extensions: ["./src/index.ts"] } }, EXTENSION_FILES);
 	try {
+		const helper = path.join(fixture.root, "src/greet.ts");
+		const stamp = new Date(1700000000000);
+		fs.utimesSync(helper, stamp, stamp);
 		await importExtensionModuleWithCache(fixture.entry, { cacheRoot: fixture.cacheRoot });
 		const first = fs.readdirSync(fixture.cacheRoot);
 		assert.equal(first.length, 1);
-		fixture.write("src/greet.ts", `export const greet: string = "changed";\n`);
-		const future = new Date(Date.now() + 5000);
-		fs.utimesSync(path.join(fixture.root, "src/greet.ts"), future, future);
-		await importExtensionModuleWithCache(fixture.entry, { cacheRoot: fixture.cacheRoot });
+		fixture.write("src/next.ts", `export const greet: string = "world";\n`);
+		fs.utimesSync(path.join(fixture.root, "src/next.ts"), stamp, stamp);
+		fs.renameSync(path.join(fixture.root, "src/next.ts"), helper);
+		const loaded = (await importExtensionModuleWithCache(fixture.entry, { cacheRoot: fixture.cacheRoot })) as {
+			default: () => Promise<{ greet: string }>;
+		};
+		assert.equal((await loaded.default()).greet, "world");
 		const second = fs.readdirSync(fixture.cacheRoot);
 		assert.equal(second.length, 2);
 		assert.notDeepEqual(second.sort(), first.sort());
@@ -105,6 +125,36 @@ test("aliased host packages are rewritten to the running runtime", async () => {
 		})) as { default: () => string };
 		assert.equal(namespace.default(), "from-host");
 	} finally {
+		fixture.dispose();
+	}
+});
+
+test("a mirror generates only referenced shims, including deferred host imports", async () => {
+	const fixture = createFixture({}, {
+		"src/index.ts": `import { token } from "used";
+			export default async () => [token, (await import("used")).token, (await import("deferred")).other];`,
+	});
+	const globals = globalThis as Record<string, unknown>;
+	const key = "__PI_EXTENSION_VIRTUAL_MODULES__";
+	const previous = globals[key];
+	try {
+		const token = {};
+		const other = {};
+		const options = {
+			cacheRoot: fixture.cacheRoot,
+			virtualModules: { used: { token }, unused: { token }, deferred: { other } },
+		};
+		const mod = (await importExtensionModuleWithCache(fixture.entry, options)) as { default: () => Promise<object[]> };
+		assert.equal(await importExtensionModuleWithCache(fixture.entry, options), mod);
+		const [entry] = fs.readdirSync(fixture.cacheRoot);
+		assert.equal(fs.readdirSync(path.join(fixture.cacheRoot, entry, "__pi_virtual__")).length, 2);
+		const values = await mod.default();
+		assert.equal(values[0], token);
+		assert.equal(values[1], token);
+		assert.equal(values[2], other);
+	} finally {
+		if (previous === undefined) delete globals[key];
+		else globals[key] = previous;
 		fixture.dispose();
 	}
 });
@@ -186,15 +236,49 @@ test("keeps only the newest versions of one extension", async () => {
 		};
 		for (const value of ["one", "two", "three", "four"]) {
 			write(value);
-			// The key reads mtime in whole milliseconds; a same-size edit inside one
-			// millisecond would otherwise look unchanged.
-			const stamp = new Date(Date.now() + Math.floor(Math.random() * 1000) + 1000);
+			// Even same-size edits on a coarse clock must be distinguished.
+			const stamp = new Date(1700000000000);
 			fs.utimesSync(entry, stamp, stamp);
 			assert.equal(await load(), value);
 			assert.ok(fs.readdirSync(cacheRoot).length <= 2, `cache grew past the retained versions: ${value}`);
 		}
 	} finally {
 		fs.rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("pruning in another process preserves a live mirror until its first deferred import", async () => {
+	const fixture = createFixture({}, EXTENSION_FILES);
+	try {
+		const options = { cacheRoot: fixture.cacheRoot };
+		const first = (await importExtensionModuleWithCache(fixture.entry, options)) as {
+			default: () => Promise<{ lazy: string }>;
+		};
+		const [version] = fs.readdirSync(fixture.cacheRoot);
+		const oldest = path.join(fixture.cacheRoot, version);
+		const child = path.join(path.dirname(fixture.root), "update.mjs");
+		const moduleUrl = new URL("../src/core/extensions/host/module-cache.ts", import.meta.url);
+		fs.writeFileSync(child, `
+			import { writeFileSync } from "node:fs";
+			import { importExtensionModuleWithCache } from ${JSON.stringify(moduleUrl.href)};
+			const [entry, cacheRoot, lazy] = process.argv.slice(2);
+			for (const value of ["second", "third", "fourth"]) {
+				writeFileSync(lazy, 'export const value = "' + value + '";');
+				const mod = await importExtensionModuleWithCache(entry, { cacheRoot });
+				if ((await mod.default()).lazy !== value) throw new Error("stale module");
+			}
+		`);
+		execFileSync(process.execPath, [
+			"--no-warnings", child, fixture.entry, fixture.cacheRoot, path.join(fixture.root, "src/lazy.ts"),
+		]);
+		assert.equal((await first.default()).lazy, "lazy");
+		// Dead processes must not pin the other versions indefinitely, even on a hit.
+		fs.utimesSync(oldest, 1, 1);
+		await importExtensionModuleWithCache(fixture.entry, options);
+		assert.ok(fs.existsSync(oldest));
+		assert.ok(fs.readdirSync(fixture.cacheRoot).length <= 3);
+	} finally {
+		fixture.dispose();
 	}
 });
 
