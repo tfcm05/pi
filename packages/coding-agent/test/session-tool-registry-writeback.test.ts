@@ -1,111 +1,108 @@
-/**
- * `_refreshToolRegistry` must install a new registry on the session itself.
- *
- * The helper `session_refreshToolRegistry` writes its results back by assigning to the view it
- * receives: `access._toolDefinitions`, `access._toolPromptSnippets`, `access._toolPromptGuidelines`
- * and `access._toolRegistry`. `AgentSession._refreshToolRegistry` therefore has to pass `this`.
- *
- * Passing `this._toolsAccess()` instead is the bug this file pins: that getter builds a fresh
- * object per call, so all four assignments land on a short-lived throwaway and the session keeps
- * its previous registry. Nothing throws, no test text changes, and tool refreshing silently stops
- * working — a later `getAllTools()` still reports the pre-refresh definitions.
- */
-
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { AgentSession } from "../src/session/agent/agent-session.ts";
-import { AgentSession as AgentSessionClass } from "../src/session/agent/agent-session.ts";
-import { session_refreshToolRegistry } from "../src/session/agent/tools.ts";
+import { Type } from "typebox";
+import type { ToolDefinition } from "../src/core/extensions/index.ts";
+import { AgentSession } from "../src/session/agent/agent-session.ts";
+import { createSyntheticSourceInfo } from "../src/shared/view/source-info.ts";
 
-/**
- * A session-shaped object carrying only the fields `session_refreshToolRegistry` touches. Built
- * from the real prototype so `_refreshToolRegistry` is the production method under test.
- */
-function sessionStub(baseTools: Record<string, unknown>): AgentSession {
-	const rebuildCalls: string[][] = [];
-	const session = Object.create(AgentSessionClass.prototype) as AgentSession & Record<string, unknown>;
+function builtinTool(name: string): ToolDefinition {
+	return {
+		name,
+		label: name,
+		description: `${name} tool`,
+		parameters: Type.Object({}),
+		execute: async () => ({ content: [], details: {} }),
+	};
+}
+
+/** Exercise the production registry and loadout methods without building a prompt. */
+function sessionStub(baseTools: ToolDefinition[], extensions: ToolDefinition[] = []): AgentSession {
+	const session = Object.create(AgentSession.prototype) as AgentSession;
 	Object.assign(session, {
-		agent: { state: { tools: [] as unknown[] } },
+		agent: { state: { tools: [] } },
 		_toolRegistry: new Map(),
 		_toolDefinitions: new Map(),
 		_toolPromptSnippets: new Map(),
 		_toolPromptGuidelines: new Map(),
-		_baseToolDefinitions: new Map(
-			Object.entries(baseTools).map(([name, definition]) => [name, definition as never]),
-		),
+		_baseToolDefinitions: new Map(baseTools.map((definition) => [definition.name, definition])),
 		_customTools: [],
 		_pendingToolNames: new Set<string>(),
-		_hiddenDeclarations: new Set<string>(),
-		_allowedTools: undefined,
 		_allowlistFiltersMcp: false,
-		_excludedTools: undefined,
-		_extensionRunner: { getAllRegisteredTools: () => [], emitError: () => {} },
-		// Stubbed so the assertion is about registry installation, not prompt rebuilding.
-		_rebuildSystemPrompt: (toolNames: string[]) => {
-			rebuildCalls.push(toolNames);
+		_extensionRunner: {
+			getAllRegisteredTools: () => extensions.map((definition) => ({
+				definition,
+				sourceInfo: createSyntheticSourceInfo("<inline:test>", { source: "inline" }),
+			})),
 		},
+		_rebuildSystemPrompt: () => {},
 	});
 	return session;
 }
 
-function builtinTool(name: string) {
-	return {
-		name,
-		description: `${name} tool`,
-		parameters: { type: "object", properties: {}, additionalProperties: false },
-		execute: () => ({ content: [] }),
-	};
-}
+test("refresh installs definitions, wrappers and normalized prompt metadata on the live session", () => {
+	const alpha = builtinTool("alpha");
+	alpha.promptSnippet = "  text\r\n  here ";
+	alpha.promptGuidelines = [" first ", "", "first", "second"];
+	const session = sessionStub([alpha]);
+	session._refreshToolRegistry({ activeToolNames: ["alpha"] });
+	assert.equal(session.getToolDefinition("alpha"), alpha);
+	assert.equal(session._toolRegistry.get("alpha"), session.agent.state.tools[0]);
+	assert.equal(session._toolPromptSnippets.get("alpha"), "text here");
+	assert.deepEqual(session._toolPromptGuidelines.get("alpha"), ["first", "second"]);
 
-test("_refreshToolRegistry installs the new registry on the session, not on a throwaway view", () => {
-	const session = sessionStub({ alpha: builtinTool("alpha") }) as AgentSession & Record<string, unknown>;
-	// Sanity: the session starts with no definitions registered.
-	assert.equal((session._toolDefinitions as Map<string, unknown>).size, 0);
-
-	session._refreshToolRegistry({ includeAllExtensionTools: true });
-
-	// The whole point: the session's own registry was populated.
-	const definitions = session._toolDefinitions as Map<string, unknown>;
-	assert.equal(definitions.size, 1, "expected the session to receive the freshly built definitions");
-	assert.ok(definitions.has("alpha"), "expected the built-in definition to be registered");
-	assert.equal(
-		(session._toolRegistry as Map<string, unknown>).size,
-		1,
-		"expected the wrapped tool registry to be installed too",
-	);
-	assert.ok((session._toolRegistry as Map<string, unknown>).has("alpha"));
-	assert.ok(
-		(session._toolPromptSnippets as Map<string, unknown>).size >= 0,
-		"prompt snippet map must be replaced, not left on the view",
-	);
+	session._baseToolDefinitions.clear();
+	session._baseToolDefinitions.set("beta", builtinTool("beta"));
+	session._refreshToolRegistry();
+	assert.deepEqual(session.getActiveToolNames(), ["beta"]);
+	assert.deepEqual([...session._toolRegistry.keys()], ["beta"]);
+	assert.deepEqual(session.getAllTools().map((tool) => tool.name), ["beta"]);
+	assert.equal(session._toolPromptSnippets.size, 0);
+	assert.equal(session._toolPromptGuidelines.size, 0);
 });
 
-test("a refresh observes base tools added after construction", () => {
-	const session = sessionStub({}) as AgentSession & Record<string, unknown>;
-	session._refreshToolRegistry({ includeAllExtensionTools: true });
-	assert.equal((session._toolDefinitions as Map<string, unknown>).size, 0);
-
-	// Registering a base tool and refreshing again must pick it up. If writes went to a throwaway
-	// view, the first refresh would have left `_toolDefinitions` empty and this still passes only
-	// by accident — the second assertion is what proves the registry is rebuilt from live state.
-	(session._baseToolDefinitions as Map<string, unknown>).set("beta", builtinTool("beta"));
-	session._refreshToolRegistry({ includeAllExtensionTools: true });
-	assert.equal((session._toolDefinitions as Map<string, unknown>).size, 1);
-	assert.ok((session._toolDefinitions as Map<string, unknown>).has("beta"));
+test("overrides keep registry order, activation order and the winning hook and metadata", () => {
+	const base = { ...builtinTool("read"), promptSnippet: "old" };
+	const extensions = [builtinTool("extra"), builtinTool("read")];
+	const session = sessionStub([base, builtinTool("bash")], extensions);
+	const hooks: string[][] = [];
+	session._customTools.push({
+		...builtinTool("read"),
+		description: "SDK read",
+		promptGuidelines: ["sdk"],
+		prepareLoadout({ declared }) {
+			hooks.push(declared.map((tool) => tool.name));
+			return { descriptions: { read: "declared read" }, hiddenDeclarations: ["extra"] };
+		},
+	});
+	session._refreshToolRegistry({ activeToolNames: ["bash"], includeAllExtensionTools: true });
+	assert.deepEqual(session.getAllTools().map((tool) => tool.name), ["read", "bash", "extra"]);
+	assert.deepEqual(hooks, [["bash", "extra", "read"]]);
+	assert.deepEqual(session.getCallableToolNames(), ["read", "bash", "extra"]);
+	assert.equal(session.getAllTools()[0].sourceInfo.source, "sdk");
+	assert.equal(session._toolRegistry.get("read")?.description, "SDK read");
+	assert.equal(session.agent.state.tools[2].description, "declared read");
+	assert.deepEqual([...session._hiddenDeclarations], ["extra"]);
+	assert.equal(session._toolPromptSnippets.has("read"), false);
+	assert.deepEqual(session._toolPromptGuidelines.get("read"), ["sdk"]);
 });
 
-test("passing a throwaway access view drops the writes (the shape of the regression)", () => {
-	const session = sessionStub({ alpha: builtinTool("alpha") }) as AgentSession & Record<string, unknown>;
-	const access = (session as unknown as { _toolsAccess(): unknown })._toolsAccess();
-
-	session_refreshToolRegistry(access as never, { includeAllExtensionTools: true });
-
-	// This documents *why* `_refreshToolRegistry` passes `this`. The view's own maps were
-	// populated, but the session's were not — precisely the bug that shipped.
-	assert.equal(
-		(session._toolDefinitions as Map<string, unknown>).size,
-		0,
-		"a throwaway view must not touch the session's registry (this is the regression shape)",
+test("live registration activates new tools but respects disabled, hidden, pending and excluded names", () => {
+	const extensions = [builtinTool("first")];
+	const session = sessionStub([], extensions);
+	session._excludedTools = (name) => name === "excluded";
+	session._refreshToolRegistry({ includeAllExtensionTools: true });
+	session.setActiveToolsByName([]);
+	session._pendingToolNames.add("pending");
+	extensions.push(
+		builtinTool("second"),
+		{ ...builtinTool("deferred"), exposure: "deferred" },
+		{ ...builtinTool("hidden"), exposure: "hidden" },
+		{ ...builtinTool("pending"), defaultActive: false },
+		builtinTool("excluded"),
 	);
-	assert.equal((access as { _toolDefinitions: Map<string, unknown> })._toolDefinitions.size, 1);
+	session._refreshToolRegistry();
+	assert.deepEqual(session.getActiveToolNames(), ["second", "pending"]);
+	assert.deepEqual(session.getCallableToolNames(), ["second", "deferred", "pending"]);
+	assert.equal(session._pendingToolNames.size, 0);
+	assert.equal(session.getToolDefinition("excluded"), undefined);
 });

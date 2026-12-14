@@ -13,6 +13,7 @@ import { buildContextEntries } from "../src/persistence/session-context-entries.
 import {
 	loadEntriesFromFile,
 	loadWorkingSetFromFile,
+	readEntriesAtLocations,
 	sessionIndexPath,
 } from "../src/persistence/session-store.ts";
 import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
@@ -191,6 +192,25 @@ test("scanning and indexed reads preserve a multi-chunk UTF-8 row and the shorte
 	});
 });
 
+test("batched reads preserve sparse order, UTF-8 boundaries and complete rows before a short read", () => {
+	inTempDir((dir) => {
+		const path = join(dir, "ranges.jsonl");
+		const entries = ["first", "第二", "third", "last"].map((name) => ({ type: "session_info", name }));
+		const lines = entries.map((entry) => JSON.stringify(entry));
+		let offset = 0;
+		const ranges = lines.map((line) => {
+			const range = { offset, length: Buffer.byteLength(line) };
+			offset += range.length + 1;
+			return range;
+		});
+		writeFileSync(path, lines.join("\n").slice(0, -1));
+		const selection = [ranges[0], ranges[2], ...ranges, { offset: 0, length: 0 }, ranges[1]];
+		assert.deepEqual(readEntriesAtLocations(path, selection), [
+			entries[0], entries[2], entries[0], entries[1], entries[2], null, null, entries[1],
+		]);
+	});
+});
+
 test("a corrupt index fails closed instead of surfacing empty bodies", () => {
 	inTempDir((dir) => {
 		const fixture = buildFixture(dir);
@@ -255,11 +275,16 @@ test("an in-bounds wrong offset still recovers the real body", () => {
 		assert.ok(shifted.length > 0);
 
 		const sm = SessionManager.open(shiftedPath, dir);
+		// Open both before either reader repairs the on-disk index.
+		const batch = SessionManager.open(shiftedPath, dir);
 		for (const id of shifted) {
 			const entry = sm.getEntry(id);
 			assert.equal(entry?.id, id, `${id}: hydration returned another entry`);
 			assert.ok(hasContent(entry), `${id}: shifted offset must be repaired, not emptied`);
 		}
+		batch.hydrateAll();
+		assert.ok(batch.isFullyHydrated());
+		assert.deepEqual(batch.getEntries(), loadEntriesFromFile(shiftedPath).slice(1));
 	});
 });
 

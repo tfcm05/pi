@@ -62,7 +62,6 @@ import {
 	loadIndexedEntriesFromFile,
 	loadWorkingSetFromFile,
 	readEntriesAtLocations,
-	readEntryAtLocation,
 	readSessionHeader,
 	readSessionHeaderForDiscovery,
 	writeSessionIndex,
@@ -168,6 +167,9 @@ interface DerivedStats {
 	footer: { usageTotals: UsageTotals; latestCacheHitRate: number | undefined };
 	cacheScanPrev: CacheScanPrev;
 }
+
+/** Bound in the class so session operations can batch a path without exposing a new SessionManager method. */
+export let hydrateSessionEntries: (manager: SessionManager, entries: readonly SessionEntry[]) => void;
 
 export class SessionManager {
 	private sessionId: string = "";
@@ -533,11 +535,7 @@ export class SessionManager {
 
 	/** Best-effort sidecar index next to the JSONL (JSONL remains authoritative). */
 	private _persistSessionIndex(): void {
-		if (!this.persist || !this.sessionFile || !this.entryLocations) {
-			this.sessionIndexDirty = false;
-			return;
-		}
-		if (!existsSync(this.sessionFile)) {
+		if (!this.persist || !this.sessionFile || !this.entryLocations || !existsSync(this.sessionFile)) {
 			this.sessionIndexDirty = false;
 			return;
 		}
@@ -545,25 +543,7 @@ export class SessionManager {
 		for (const entry of this.fileEntries) {
 			const loc = this.entryLocations.get(entry.id);
 			if (!loc) {
-				try {
-					const indexed = loadIndexedEntriesFromFile(this.sessionFile);
-					if (indexed.length === 0) {
-						this.sessionIndexDirty = false;
-						return;
-					}
-					writeSessionIndex(
-						this.sessionFile,
-						indexed.map((row) => indexEntryFromFileEntry(row.entry, row.offset, row.length)),
-					);
-					const locations = new Map<string, EntryFileLocation>();
-					for (const row of indexed) {
-						locations.set(row.entry.id, { offset: row.offset, length: row.length });
-					}
-					this.entryLocations = locations;
-					this.sessionIndexDirty = false;
-				} catch {
-					// ignore
-				}
+				this._repairEntryLocationsFromJsonl();
 				return;
 			}
 			records.push(indexEntryFromFileEntry(entry, loc.offset, loc.length));
@@ -890,65 +870,19 @@ export class SessionManager {
 	 * No-op when already hydrated or no session file.
 	 */
 	hydrateEntry(id: string): SessionEntry | undefined {
-		if (!this.coldIds.has(id)) return this.byId.get(id);
-		if (!this.sessionFile || !this.entryLocations) return this.byId.get(id);
-		const tryInstall = (location: EntryFileLocation): SessionEntry | undefined => {
-			const parsed = readEntryAtLocation(this.sessionFile!, location);
-			// dirty offset must not transplant another row's payload under this id.
-			if (!parsed || parsed.type === "session" || parsed.id !== id) return undefined;
-			const full = parsed as SessionEntry;
-			this.installHydratedEntry(id, full, location);
-			this.invalidateProjection();
-			return full;
-		};
-
-		const location = this.entryLocations.get(id);
-		if (location) {
-			const installed = tryInstall(location);
-			if (installed) return installed;
-		}
-
-		// seal-intact idx with wrong cold offsets — recover content once via JSONL rescan,
-		// rewrite honest idx, then retry. Prefer recover over leaving empty stubs after hydrateAll.
-		if (!this.entryLocationsRepaired) {
-			this.entryLocationsRepaired = true;
-			if (this._repairEntryLocationsFromJsonl()) {
-				const repaired = this.entryLocations.get(id);
-				if (repaired) {
-					const installed = tryInstall(repaired);
-					if (installed) return installed;
-				}
-			}
-		}
-
-		// Still missing: drop the bad location so callers do not keep retrying a poisoned range.
-		this.entryLocations.delete(id);
+		if (this.coldIds.has(id)) this.hydrateColdEntries(new Set([id]));
 		return this.byId.get(id);
 	}
 
-	/** Install a re-read cold entry; the caller decides when to invalidate derived views. */
-	private installHydratedEntry(
-		id: string,
-		full: SessionEntry,
-		location: EntryFileLocation,
-		index = this.fileEntries.findIndex((e) => e.type !== "session" && e.id === id),
-	): void {
-		if (index >= 0) this.fileEntries[index] = full;
-		this.byId.set(id, full);
-		this.coldIds.delete(id);
-		this.entryLocations!.set(id, location);
-		if (full.type === "session_info") this.recomputeSessionName();
-	}
-
-	/**
-	 * Treat cold hydrate failure as idx poison — rescan JSONL for locations and rewrite idx.
-	 * One full scan; subsequent hydrates use the repaired map.
-	 */
+	/** Recover missing or stale locations from the authoritative JSONL and reseal the index. */
 	private _repairEntryLocationsFromJsonl(): boolean {
 		if (!this.sessionFile || !this.persist) return false;
 		try {
 			const indexed = loadIndexedEntriesFromFile(this.sessionFile);
-			if (indexed.length === 0) return false;
+			if (indexed.length === 0) {
+				this.sessionIndexDirty = false;
+				return false;
+			}
 			const locations = new Map<string, EntryFileLocation>();
 			const records: SessionIndexEntry[] = [];
 			for (const row of indexed) {
@@ -958,6 +892,7 @@ export class SessionManager {
 			this.entryLocations = locations;
 			try {
 				writeSessionIndex(this.sessionFile, records);
+				this.sessionIndexDirty = false;
 			} catch {
 				// Index rewrite is best-effort; in-memory locations still recover hydrate.
 			}
@@ -975,36 +910,57 @@ export class SessionManager {
 		this.hydrateColdEntries(this.coldIds);
 	}
 
-	private hydrateColdEntries(ids: ReadonlySet<string>): void {
-		if (!ids.size) return;
-		if (!this.sessionFile || !this.entryLocations) {
-			this.coldIds.clear();
-			return;
-		}
-		// Carry file slots through one batch; per-entry fallback still repairs stale offsets.
-		const located: Array<{ id: string; index: number; location: EntryFileLocation }> = [];
-		for (let index = 0; index < this.fileEntries.length; index++) {
-			const entry = this.fileEntries[index];
+	static {
+		hydrateSessionEntries = (manager, entries) => {
+			// Both callers pass a path with unique IDs. A linear session needs no second set.
+			if (entries.length === manager.byId.size) return manager.hydrateAll();
+			const needed = new Set<string>();
+			for (const entry of entries) {
+				if (manager.coldIds.has(entry.id)) needed.add(entry.id);
+			}
+			manager.hydrateColdEntries(needed);
+		};
+	}
+
+	/** Consume a set of cold IDs, leaving only failures. hydrateAll passes coldIds itself. */
+	private hydrateColdEntries(ids: Set<string>): void {
+		if (!ids.size || !this.sessionFile || !this.entryLocations) return;
+		const count = ids.size;
+		const slots: number[] = [];
+		const ranges: EntryFileLocation[] = [];
+		// Single lookups can find the stub by identity. Batches walk the file in order just once.
+		const [first] = ids;
+		const start = count === 1 ? this.fileEntries.indexOf(this.byId.get(first)!) : 0;
+		for (let i = start; i >= 0 && i < this.fileEntries.length; i++) {
+			const entry = this.fileEntries[i];
 			if (entry.type === "session" || !ids.has(entry.id)) continue;
 			const location = this.entryLocations.get(entry.id);
-			if (location) located.push({ id: entry.id, index, location });
-			if (located.length === ids.size) break;
+			if (!location) continue;
+			slots.push(i);
+			ranges.push(location);
+			if (slots.length === count) break;
 		}
-		const rows = readEntriesAtLocations(this.sessionFile, located.map((l) => l.location));
-		let installed = false;
-		for (let i = 0; i < located.length; i++) {
-			const { id, index, location } = located[i];
-			const parsed = rows[i];
-			// dirty offset must not transplant another row's payload under this id.
-			if (!parsed || parsed.type === "session" || parsed.id !== id) continue;
-			this.installHydratedEntry(id, parsed, location, index);
-			installed = true;
+		const rows = readEntriesAtLocations(this.sessionFile, ranges);
+		for (let i = 0; i < slots.length; i++) {
+			const slot = slots[i];
+			const entry = rows[i];
+			// Never install another row's payload under a stale index offset.
+			if (!entry || entry.type === "session" || entry.id !== this.fileEntries[slot].id) continue;
+			this.fileEntries[slot] = entry;
+			this.byId.set(entry.id, entry);
+			this.coldIds.delete(entry.id);
+			if (ids !== this.coldIds) ids.delete(entry.id);
+			if (entry.type === "session_info") this.recomputeSessionName();
 		}
-		// Derived views rebuild once for the batch, not per entry.
-		if (installed) this.invalidateProjection();
-		for (const id of ids) {
-			if (this.coldIds.has(id)) this.hydrateEntry(id);
+		if (ids.size !== count) this.invalidateProjection();
+		if (!ids.size) return;
+
+		// A sealed index can still have bad offsets. Rescan once and retry only the misses as a batch.
+		if (!this.entryLocationsRepaired) {
+			this.entryLocationsRepaired = true;
+			if (this._repairEntryLocationsFromJsonl()) return this.hydrateColdEntries(ids);
 		}
+		for (const id of ids) this.entryLocations.delete(id);
 	}
 
 	/**
@@ -1248,11 +1204,7 @@ export class SessionManager {
 		}
 		// A direct branch need not have opened getTree(). Only the new working set needs bodies.
 		if (this.coldIds.size) {
-			const needed = new Set<string>();
-			for (const entry of entriesForHydration(branchFromId, this.byId)) {
-				if (this.coldIds.has(entry.id)) needed.add(entry.id);
-			}
-			this.hydrateColdEntries(needed);
+			hydrateSessionEntries(this, entriesForHydration(branchFromId, this.byId));
 		}
 		this.leafId = branchFromId;
 		this.invalidateProjection();

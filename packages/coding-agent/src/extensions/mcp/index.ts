@@ -1193,12 +1193,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		// tools reach every server, so they wait for all of them. Direct MCP calls wait only for their
 		// own server, including a reconnect still closing its old transport.
 		pi.on("tool_call", async (event, ctx) => {
-			const tool = pi.getAllTools().find((candidate) => candidate.name === event.toolName);
-			if (!tool) return;
 			// Readiness can be pending while the display state is still connected: reconnect first
 			// closes the old transport, then opens a new one. Settled promises return immediately.
 			const readyServers = servers.filter((server) => isEnabled(server) && server.ready);
 			if (readyServers.length === 0) return;
+			const tool = pi.getAllTools().find((candidate) => candidate.name === event.toolName);
+			if (!tool) return;
 			let waiting: McpServer[] = [];
 			const reach = tool.reachesTools?.(event.input);
 			if (reach !== undefined) {

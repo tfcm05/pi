@@ -82,13 +82,11 @@ import {
 	type ToolExecutionStartEvent,
 	type ToolExecutionUpdateEvent,
 	type ToolInfo,
-	type ToolLoadout,
 	type TreePreparation,
 	type TurnStartEvent,
-	wrapRegisteredTools,
 } from "../../core/extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "../../core/extensions/host/runner.ts";
-import { createToolNameMatcher, isMcpToolName } from "../../shared/view/mcp-servers.ts";
+import { createToolNameMatcher } from "../../shared/view/mcp-servers.ts";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -101,7 +99,7 @@ import { NestedToolCallRunner } from "../nested-tool-calls.ts";
 import type { PromptTemplate } from "../../resources/prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "../../resources/resource-loader.ts";
 import { exportSessionToJsonl } from "../../persistence/session-export.ts";
-import { SessionManager } from "../../persistence/session-manager.ts";
+import { hydrateSessionEntries, type SessionManager } from "../../persistence/session-manager.ts";
 import type {
 	BranchSummaryEntry,
 	CompactionEntry,
@@ -116,7 +114,6 @@ import {
 	type SettingsManager,
 } from "../../settings/settings-manager.ts";
 import type { SlashCommandInfo } from "../../shared/view/slash-commands.ts";
-import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "../../shared/view/source-info.ts";
 import {
 	buildSystemPrompt,
 	type NormalizedBuildSystemPromptOptions,
@@ -207,9 +204,7 @@ import {
 
 import {
 	sessionGetActiveToolNames,
-	sessionGetCallableToolNames,
 	sessionGetAllTools,
-	sessionGetToolDefinition,
 	sessionSetActiveToolsByName,
 	session_setActiveTools,
 	session_isAllowedTool,
@@ -218,7 +213,6 @@ import {
 	session_refreshToolRegistry,
 	session_isActivatedOnRegistration,
 } from "./tools.ts";
-import type { SessionToolsAccess } from "./tools.ts";
 import {
 	sessionBindExtensions,
 	sessionExtendResourcesFromExtensions,
@@ -316,35 +310,6 @@ export class AgentSession {
 	/** Extension callback bindings. */
 	get _ext() {
 		return this._state.extension;
-	}
-
-	/**
-	 * Access shims for the `agent-session-*.ts` helper modules. Each opens a short-lived view over
-	 * this session's fields, which is what keeps those helpers free of `import type { AgentSession }`
-	 * (that import would close a module cycle). Helpers only read through these views.
-	 *
-	 * `_refreshToolRegistry` is the one exception: it *writes* `_toolDefinitions`, `_toolPromptSnippets`,
-	 * `_toolPromptGuidelines` and `_toolRegistry` as its way of installing a new registry. It is called
-	 * with `this` instead of `this._toolsAccess()`, so those assignments land on the real fields;
-	 * passing a throwaway view would silently discard them.
-	 */
-	private _toolsAccess(): SessionToolsAccess {
-		return {
-			agent: this.agent,
-			_toolRegistry: this._toolRegistry,
-			_toolDefinitions: this._toolDefinitions,
-			_toolPromptSnippets: this._toolPromptSnippets,
-			_toolPromptGuidelines: this._toolPromptGuidelines,
-			_baseToolDefinitions: this._baseToolDefinitions,
-			_customTools: this._customTools,
-			_extensionRunner: this._extensionRunner,
-			_allowedTools: this._allowedTools,
-			_allowlistFiltersMcp: this._allowlistFiltersMcp,
-			_excludedTools: this._excludedTools,
-			_pendingToolNames: this._pendingToolNames,
-			_rebuildSystemPrompt: (toolNames: string[]) => this._rebuildSystemPrompt(toolNames),
-			_setHiddenDeclarations: (hidden: ReadonlySet<string>) => this._setHiddenDeclarations(hidden),
-		};
 	}
 
 	private _boundaryAccess(): SessionBoundaryAccess {
@@ -1439,18 +1404,18 @@ export class AgentSession {
 
 	/** Get the names of the tools that tools can call through `ctx.executeTool()`. */
 	getCallableToolNames(): string[] {
-		return sessionGetCallableToolNames(this._toolsAccess());
+		return this._getCallableTools().map((tool) => tool.name);
 	}
 
 	/**
 	 * Get all configured tools with name, description, parameter schema, prompt guidelines, and source metadata.
 	 */
 	getAllTools(): ToolInfo[] {
-		return sessionGetAllTools(this._toolsAccess());
+		return sessionGetAllTools(this);
 	}
 
 	getToolDefinition(name: string): ToolDefinition | undefined {
-		return sessionGetToolDefinition(this._toolsAccess(), name);
+		return this._toolDefinitions.get(name)?.definition;
 	}
 
 	/**
@@ -1460,28 +1425,15 @@ export class AgentSession {
 	 * Changes take effect on the next agent turn.
 	 */
 	setActiveToolsByName(toolNames: string[]): void {
-		return sessionSetActiveToolsByName(this._toolsAccess(), toolNames);
+		return sessionSetActiveToolsByName(this, toolNames);
 	}
-
-	private _setActiveTools(toolNames: string[]): void {
-		return session_setActiveTools(this._toolsAccess(), toolNames);
-	}
-
-	/**
-	 * Whether `--tools` and `--exclude-tools` keep the tool registered. MCP tools stay registered
-	 * unless the allowlist filters them (see `_allowlistFiltersMcp`).
-	 */
-	private _isAllowedTool(name: string): boolean {
-		return session_isAllowedTool(this._toolsAccess(), name);
-	}
-
 
 	/**
 	 * Tools callable through `ctx.executeTool()`: the active `direct` tools and every registered
 	 * `codemode` or `deferred` tool.
 	 */
 	_getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
-		return session_getCallableTools(this._toolsAccess(), active);
+		return session_getCallableTools(this, active);
 	}
 
 	/**
@@ -1491,7 +1443,7 @@ export class AgentSession {
 	 * requests (see {@link _installHiddenDeclarationsProjection}).
 	 */
 	_applyToolLoadout(toolNames: string[]): AgentTool[] {
-		return session_applyToolLoadout(this._toolsAccess(), toolNames);
+		return session_applyToolLoadout(this, toolNames);
 	}
 
 	/** Whether compaction or branch summarization is currently running */
@@ -1581,31 +1533,28 @@ export class AgentSession {
 	 */
 	private _restoreToolsFromTranscript(modifiers: readonly string[] = []): void {
 		this._pendingToolNames.clear();
-		// All system messages on the branch, including those before a compaction. Compaction snapshots
-		// are derived from these, so replaying them gives the current loadout. Cold stubs from the
-		// working-set index hold only `role`, so they are hydrated before their tool deltas are read.
+		// Restore the whole current branch, including pre-compaction history used by extensions and
+		// session stats. Hydration replaces stubs, so read the updated branch after the batch.
+		const manager = this.sessionManager;
+		const cold = manager.getColdEntryIds();
+		if (cold.size) hydrateSessionEntries(manager, manager.getBranch());
 		const systemMessages: SystemMessage[] = [];
-		for (const entry of this.sessionManager.getBranch()) {
-			const cold = this.sessionManager.getColdEntryIds().has(entry.id);
-			const hydrated = cold ? (this.sessionManager.getEntry(entry.id) ?? entry) : entry;
-			if (hydrated.type !== "message" || hydrated.message.role !== "system") continue;
-			// Hydrate failed: the stub has no tool deltas. Applying it would clear the toolbox.
-			if (this.sessionManager.getColdEntryIds().has(entry.id)) return;
-			systemMessages.push(hydrated.message);
+		const mentioned = new Set<string>();
+		for (const entry of manager.getBranch()) {
+			if (entry.type !== "message" || entry.message.role !== "system") continue;
+			// A missing tool delta would clear the toolbox. Keep the defaults on read failure.
+			if (cold.has(entry.id)) return;
+			systemMessages.push(entry.message);
+			for (const tool of entry.message.toolsAdded ?? []) mentioned.add(tool.name);
+			for (const tool of entry.message.toolsRemoved ?? []) mentioned.add(tool.name);
 		}
 		// No recorded loadout: keep the current tools.
 		if (systemMessages.length === 0) return;
-		// Tools the branch ever added or removed. Removed tools stay inactive.
-		const mentioned = new Set(
-			systemMessages
-				.flatMap((message) => [...(message.toolsAdded ?? []), ...(message.toolsRemoved ?? [])])
-				.map((tool) => tool.name),
-		);
 		// Extension tools the branch never mentioned were registered after it recorded its loadout, so
 		// they are activated like newly registered tools. Built-in tools follow `defaultTools` instead.
 		const newTools = [...this._toolRegistry.keys()].filter(
 			(name) =>
-				!mentioned.has(name) && !this._baseToolDefinitions.has(name) && this._isActivatedOnRegistration(name),
+				!mentioned.has(name) && !this._baseToolDefinitions.has(name) && session_isActivatedOnRegistration(this, name),
 		);
 		// The recorded loadout plus the new tools, with `--tools +name`/`-name` applied.
 		const names = applyToolModifiers(
@@ -1614,9 +1563,9 @@ export class AgentSession {
 		);
 		// Recorded tools that are not registered yet, such as MCP tools of servers still connecting, are
 		// activated when they register. Excluded tools never register, so they are not kept pending.
-		this._pendingToolNames = new Set(names.filter((name) => this._isAllowedTool(name)));
+		this._pendingToolNames = new Set(names.filter((name) => session_isAllowedTool(this, name)));
 		// Ignores names that are not registered.
-		this._setActiveTools(names);
+		session_setActiveTools(this, names);
 	}
 
 	// =========================================================================
@@ -2223,11 +2172,6 @@ export class AgentSession {
 
 	_refreshToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
 		return session_refreshToolRegistry(this, options);
-	}
-
-	/** Whether registering the tool activates it, which declares it to the model. */
-	private _isActivatedOnRegistration(name: string): boolean {
-		return session_isActivatedOnRegistration(this._toolsAccess(), name);
 	}
 
 	private _buildRuntime(options: {

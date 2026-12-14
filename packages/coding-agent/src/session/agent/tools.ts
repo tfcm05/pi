@@ -8,11 +8,11 @@ import {
 	type ToolExposure,
 	type ToolInfo,
 	type ToolLoadout,
-	wrapRegisteredTools,
+	wrapRegisteredTool,
 	type ExtensionRunner,
 } from "../../core/extensions/index.ts";
 import { isMcpToolName } from "../../shared/view/mcp-servers.ts";
-import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo } from "../../shared/view/source-info.ts";
+import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, type SourceInfo } from "../../shared/view/source-info.ts";
 import type { ToolDefinitionEntry } from "./types.ts";
 
 export type SessionToolsAccess = {
@@ -37,18 +37,14 @@ export type SessionToolsAccess = {
  * Tools with `codemode` or `deferred` exposure are callable from other tools without being active.
  */
 export function sessionGetActiveToolNames(agent: Agent): string[] {
-	return agent.state.tools.map((t: any) => t.name);
-}
-
-export function sessionGetCallableToolNames(access: SessionToolsAccess): string[] {
-	return session_getCallableTools(access).map((t) => t.name);
+	return agent.state.tools.map((tool) => tool.name);
 }
 
 /**
  * Get all configured tools with name, description, parameter schema, prompt guidelines, and source metadata.
  */
 export function sessionGetAllTools(access: SessionToolsAccess): ToolInfo[] {
-	return Array.from(access._toolDefinitions.values() as Iterable<any>).map(({ definition, sourceInfo }: any) => ({
+	return Array.from(access._toolDefinitions.values(), ({ definition, sourceInfo }) => ({
 		name: definition.name,
 		description: definition.description,
 		parameters: definition.parameters,
@@ -59,13 +55,6 @@ export function sessionGetAllTools(access: SessionToolsAccess): ToolInfo[] {
 		...(definition.reachesTools ? { reachesTools: definition.reachesTools } : {}),
 		sourceInfo,
 	}));
-}
-
-export function sessionGetToolDefinition(
-	access: SessionToolsAccess,
-	name: string,
-): ToolDefinition | undefined {
-	return access._toolDefinitions.get(name)?.definition;
 }
 
 /**
@@ -120,10 +109,14 @@ export function session_getCallableTools(
 	access: SessionToolsAccess,
 	active: ReadonlySet<string> = new Set(sessionGetActiveToolNames(access.agent)),
 ): AgentTool[] {
-	return [...access._toolRegistry.values()].filter((tool) => {
+	const callable: AgentTool[] = [];
+	for (const tool of access._toolRegistry.values()) {
 		const exposure = session_getToolExposure(access, tool.name);
-		return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name));
-	});
+		if (exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name))) {
+			callable.push(tool);
+		}
+	}
+	return callable;
 }
 
 /**
@@ -133,16 +126,16 @@ export function session_getCallableTools(
  * requests (see {@link _installHiddenDeclarationsProjection}).
  */
 export function session_applyToolLoadout(access: SessionToolsAccess, toolNames: string[]): AgentTool[] {
-	const tools = [...new Set(toolNames)].flatMap((name) => {
+	const tools: AgentTool[] = [];
+	const hooks: ToolDefinitionEntry[] = [];
+	for (const name of new Set(toolNames)) {
 		const tool = access._toolRegistry.get(name);
-		return tool && session_getToolExposure(access, name) !== "hidden" && session_isActivatable(access, name)
-			? [tool]
-			: [];
-	});
-	const hooks = tools.flatMap((tool) => {
-		const entry = access._toolDefinitions.get(tool.name);
-		return entry?.definition.prepareLoadout ? [entry] : [];
-	});
+		if (!tool) continue;
+		const entry = access._toolDefinitions.get(name);
+		if (entry?.definition.exposure === "hidden" || !session_isActivatable(access, name)) continue;
+		tools.push(tool);
+		if (entry?.definition.prepareLoadout) hooks.push(entry);
+	}
 	const hidden = new Set<string>();
 	let declared = tools;
 	if (hooks.length > 0) {
@@ -158,7 +151,7 @@ export function session_applyToolLoadout(access: SessionToolsAccess, toolNames: 
 		for (const { definition, sourceInfo } of hooks) {
 			try {
 				const changes = definition.prepareLoadout?.(loadout);
-				for (const [name, description] of Object.entries(changes?.descriptions ?? {}) as [string, any][]) {
+				for (const [name, description] of Object.entries(changes?.descriptions ?? {})) {
 					descriptions.set(name, description);
 				}
 				for (const name of changes?.hiddenDeclarations ?? []) hidden.add(name);
@@ -181,105 +174,68 @@ export function session_applyToolLoadout(access: SessionToolsAccess, toolNames: 
 	return declared;
 }
 
-export function session_normalizePromptSnippet(_access: SessionToolsAccess, text: string | undefined): string | undefined {
-	if (!text) return undefined;
-	const oneLine = text
-		.replace(/[\r\n]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
-	return oneLine.length > 0 ? oneLine : undefined;
-}
-
-export function session_normalizePromptGuidelines(_access: SessionToolsAccess, guidelines: string[] | undefined): string[] {
-	if (!guidelines || guidelines.length === 0) {
-		return [];
-	}
-
+function session_normalizePromptGuidelines(guidelines: string[] | undefined): string[] | undefined {
+	if (!guidelines?.length) return undefined;
 	const unique = new Set<string>();
 	for (const guideline of guidelines) {
 		const normalized = guideline.trim();
-		if (normalized.length > 0) {
-			unique.add(normalized);
-		}
+		if (normalized) unique.add(normalized);
 	}
-	return Array.from(unique);
+	return unique.size ? Array.from(unique) : undefined;
 }
 
 export function session_refreshToolRegistry(
 	access: SessionToolsAccess,
 	options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean },
 ): void {
-	const previousActivatedOnRegistration = new Set(
-		[...access._toolRegistry.keys()].filter((name) => session_isActivatedOnRegistration(access, name)),
-	);
-	const previousActiveToolNames = sessionGetActiveToolNames(access.agent);
 	const allowedTools = access._allowedTools;
-
-	const registeredTools = access._extensionRunner.getAllRegisteredTools();
-	const allCustomTools = [
-		...registeredTools,
-		...access._customTools.map((definition: any) => ({
-			definition,
-			sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
-		})),
-	].filter((tool) => session_isAllowedTool(access, tool.definition.name));
-	const definitionRegistry = new Map<string, ToolDefinitionEntry>(
-		Array.from(access._baseToolDefinitions.entries() as Iterable<[any, any]>)
-			.filter(([name]) => session_isAllowedTool(access, name))
-			.map(([name, definition]) => [
-				name,
-				{
-					definition,
-					sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${name}`, { source: "builtin" }),
-				},
-			]),
+	const nextActiveToolNames = (options?.activeToolNames ?? sessionGetActiveToolNames(access.agent)).filter((name) =>
+		session_isAllowedTool(access, name),
 	);
-	for (const tool of allCustomTools) {
-		definitionRegistry.set(tool.definition.name, {
-			definition: tool.definition,
-			sourceInfo: tool.sourceInfo,
-		});
+	// Only a live refresh needs to distinguish new registrations from previously disabled tools.
+	const previousActivatedOnRegistration = new Set<string>();
+	if (!allowedTools && !options?.includeAllExtensionTools && !options?.activeToolNames) {
+		for (const name of access._toolRegistry.keys()) {
+			if (session_isActivatedOnRegistration(access, name)) previousActivatedOnRegistration.add(name);
+		}
 	}
-	access._toolDefinitions = definitionRegistry;
-	access._toolPromptSnippets = new Map(
-		Array.from(definitionRegistry.values())
-			.map(({ definition }) => {
-				const snippet = session_normalizePromptSnippet(access, definition.promptSnippet);
-				return snippet ? ([definition.name, snippet] as const) : undefined;
-			})
-			.filter((entry): entry is readonly [string, string] => entry !== undefined),
-	);
-	access._toolPromptGuidelines = new Map(
-		Array.from(definitionRegistry.values())
-			.map(({ definition }) => {
-				const guidelines = session_normalizePromptGuidelines(access, definition.promptGuidelines);
-				return guidelines.length > 0 ? ([definition.name, guidelines] as const) : undefined;
-			})
-			.filter((entry): entry is readonly [string, string[]] => entry !== undefined),
-	);
+
 	const runner = access._extensionRunner;
-	const wrappedExtensionTools = wrapRegisteredTools(allCustomTools, runner);
-	const wrappedBuiltInTools = wrapRegisteredTools(
-		Array.from(access._baseToolDefinitions.values() as unknown as any[])
-			.filter((definition: any) => session_isAllowedTool(access, definition.name))
-			.map((definition: any) => ({
-				definition,
-				sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${definition.name}`, {
-					source: "builtin",
-				}),
-			})),
-		runner,
-	);
-
-	const toolRegistry = new Map(wrappedBuiltInTools.map((tool) => [tool.name, tool]));
-	for (const tool of wrappedExtensionTools as AgentTool[]) {
-		toolRegistry.set(tool.name, tool);
+	const definitions = new Map<string, ToolDefinitionEntry>();
+	const registry = new Map<string, AgentTool>();
+	const extensionNames: string[] = [];
+	const register = (definition: ToolDefinition, sourceInfo: SourceInfo, baseKey?: string) => {
+		// SDK base overrides can have a different record key and execution name.
+		const { name } = definition;
+		const key = baseKey ?? name;
+		const allowed = session_isAllowedTool(access, key);
+		const entry = { definition, sourceInfo };
+		if (allowed) definitions.set(key, entry);
+		if (key === name ? !allowed : !session_isAllowedTool(access, name)) return;
+		registry.set(name, wrapRegisteredTool(entry, runner));
+		if (baseKey === undefined && options?.includeAllExtensionTools) extensionNames.push(name);
+	};
+	for (const [name, definition] of access._baseToolDefinitions) {
+		register(definition, createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${name}`, { source: "builtin" }), name);
 	}
-	access._toolRegistry = toolRegistry;
+	for (const { definition, sourceInfo } of runner.getAllRegisteredTools()) register(definition, sourceInfo);
+	for (const definition of access._customTools) {
+		register(definition, createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }));
+	}
 
-	const nextActiveToolNames = (
-		options?.activeToolNames ? [...options.activeToolNames] : [...previousActiveToolNames]
-	).filter((name) => session_isAllowedTool(access, name));
+	// Normalize only the winning definitions, after extension and SDK overrides.
+	const snippets = new Map<string, string>();
+	const guidelines = new Map<string, string[]>();
+	for (const { definition } of definitions.values()) {
+		const snippet = definition.promptSnippet?.replace(/\s+/g, " ").trim();
+		if (snippet) snippets.set(definition.name, snippet);
+		const lines = session_normalizePromptGuidelines(definition.promptGuidelines);
+		if (lines) guidelines.set(definition.name, lines);
+	}
+	access._toolDefinitions = definitions;
+	access._toolPromptSnippets = snippets;
+	access._toolPromptGuidelines = guidelines;
+	access._toolRegistry = registry;
 
 	if (allowedTools) {
 		for (const toolName of access._toolRegistry.keys()) {
@@ -288,8 +244,8 @@ export function session_refreshToolRegistry(
 			}
 		}
 	} else if (options?.includeAllExtensionTools) {
-		for (const tool of wrappedExtensionTools) {
-			if (session_isActivatedOnRegistration(access, tool.name)) nextActiveToolNames.push(tool.name);
+		for (const name of extensionNames) {
+			if (session_isActivatedOnRegistration(access, name)) nextActiveToolNames.push(name);
 		}
 	} else if (!options?.activeToolNames) {
 		for (const toolName of access._toolRegistry.keys()) {
@@ -300,7 +256,7 @@ export function session_refreshToolRegistry(
 	}
 	nextActiveToolNames.push(...access._pendingToolNames);
 
-	session_setActiveTools(access, [...new Set(nextActiveToolNames)]);
+	session_setActiveTools(access, nextActiveToolNames);
 }
 
 export function session_isDeclarable(access: SessionToolsAccess, name: string): boolean {

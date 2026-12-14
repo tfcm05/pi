@@ -1,102 +1,57 @@
-/**
- * Restoring the tool loadout from the transcript must not apply a cold system
- * stub. If hydration fails, the current default tools stay in place.
- */
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import type { AgentSession } from "../src/session/agent/agent-session.ts";
-import { AgentSession as AgentSessionClass } from "../src/session/agent/agent-session.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Type } from "typebox";
+import { SessionManager } from "../src/persistence/session-manager.ts";
+import { createAgentSession } from "../src/session/sdk.ts";
+import { DEFAULT_TOOL_NAMES } from "../src/settings/settings-manager.ts";
 
-function builtinTool(name: string) {
-	return { name, description: `${name} tool`, parameters: {} };
+function sessionForRestore(t: TestContext) {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-restore-tools-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const source = SessionManager.create(cwd, cwd);
+	source.appendThinkingLevelChange("off");
+	const root = source.appendMessage({
+		role: "system",
+		content: "",
+		timestamp: 1,
+		toolsAdded: ["read", "bash"].map((name) => ({ name, description: name, parameters: Type.Object({}) })),
+	});
+	const sibling = source.appendMessage({ role: "user", content: "other branch", timestamp: 2 });
+	source.branch(root);
+	const prior = source.appendMessage({ role: "user", content: "previous turn", timestamp: 3 });
+	source.appendMessage({ role: "system", content: "", timestamp: 4, toolsRemoved: [{ name: "bash" }] });
+	const kept = source.appendMessage({ role: "user", content: "kept", timestamp: 5 });
+	source.appendCompaction("summary", kept, 100);
+	source.flushSessionIndex();
+	const file = source.getSessionFile()!;
+	const sessionManager = SessionManager.open(file, cwd);
+	assert.ok(sessionManager.getColdEntryIds().has(root));
+	return { cwd, file, sessionManager, root, sibling, prior };
 }
 
-function sessionForRestore(options: {
-	branch: unknown[];
-	getEntry: (id: string) => unknown;
-	getColdEntryIds: () => Set<string>;
-}): AgentSession & Record<string, unknown> {
-	const session = Object.create(AgentSessionClass.prototype) as AgentSession & Record<string, unknown>;
-	const setActiveCalls: string[][] = [];
-	const defaultTools = [builtinTool("read"), builtinTool("bash")];
-	Object.assign(session, {
-		sessionManager: {
-			getBranch: () => options.branch,
-			getEntry: options.getEntry,
-			getColdEntryIds: options.getColdEntryIds,
-		},
-		_pendingToolNames: new Set<string>(),
-		_toolRegistry: new Map(defaultTools.map((tool) => [tool.name, tool])),
-		_baseToolDefinitions: new Map(defaultTools.map((tool) => [tool.name, tool])),
-		_isActivatedOnRegistration: () => true,
-		_isAllowedTool: () => true,
-		agent: { state: { tools: defaultTools } },
-		_setActiveTools(names: string[]) {
-			setActiveCalls.push(names);
-			(session.agent as { state: { tools: unknown[] } }).state.tools = names.map((name) => builtinTool(name));
-		},
-		setActiveCalls,
-	});
-	return session;
-}
-
-test("hydrate failure keeps default tools instead of writing an empty loadout", () => {
-	const coldIds = new Set(["sys-1"]);
-	const stub = {
-		type: "message",
-		id: "sys-1",
-		message: { role: "system", usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1 } },
-	};
-	const session = sessionForRestore({
-		branch: [stub],
-		getEntry: (id) => (id === "sys-1" ? stub : undefined),
-		getColdEntryIds: () => coldIds,
-	});
-
-	(session as unknown as { _restoreToolsFromTranscript(modifiers?: readonly string[]): void })._restoreToolsFromTranscript();
-
-	assert.deepEqual(
-		(session.agent as { state: { tools: Array<{ name: string }> } }).state.tools.map((tool) => tool.name),
-		["read", "bash"],
-		"default tools must be preserved when the system message stays cold",
-	);
-	assert.equal((session.setActiveCalls as string[][]).length, 0, "must not write back a loadout after hydrate failure");
-	assert.ok(coldIds.has("sys-1"), "failed hydrate must leave the entry cold");
+test("restore replays pre-compaction deltas and batches only the current branch", async (t) => {
+	const { cwd, sessionManager, sibling, prior } = sessionForRestore(t);
+	const coldBranch = sessionManager.getBranch();
+	const individual = t.mock.method(sessionManager, "hydrateEntry");
+	const { session } = await createAgentSession({ cwd, agentDir: cwd, sessionManager });
+	t.after(() => session.dispose());
+	assert.deepEqual(session.getActiveToolNames(), ["read"]);
+	assert.equal(individual.mock.callCount(), 0);
+	assert.deepEqual([...sessionManager.getColdEntryIds()], [sibling]);
+	const entry = sessionManager.getBranch().find((item) => item.id === prior);
+	assert.ok(entry?.type === "message" && entry.message.role === "user");
+	assert.equal(entry.message.content, "previous turn");
+	assert.notEqual(sessionManager.getBranch(), coldBranch);
 });
 
-test("a hydrated system message still restores its recorded loadout", () => {
-	const coldIds = new Set(["sys-1"]);
-	const stub = {
-		type: "message",
-		id: "sys-1",
-		message: { role: "system", usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1 } },
-	};
-	const hydrated = {
-		type: "message",
-		id: "sys-1",
-		message: {
-			role: "system",
-			content: "",
-			timestamp: 1,
-			toolsAdded: [builtinTool("read")],
-		},
-	};
-	const session = sessionForRestore({
-		branch: [stub],
-		getEntry: (id) => {
-			if (id !== "sys-1") return undefined;
-			coldIds.delete("sys-1");
-			return hydrated;
-		},
-		getColdEntryIds: () => coldIds,
-	});
-
-	(session as unknown as { _restoreToolsFromTranscript(modifiers?: readonly string[]): void })._restoreToolsFromTranscript();
-
-	assert.deepEqual((session.setActiveCalls as string[][])[0], ["read"]);
-	assert.deepEqual(
-		(session.agent as { state: { tools: Array<{ name: string }> } }).state.tools.map((tool) => tool.name),
-		["read"],
-	);
-	assert.equal(coldIds.size, 0);
+test("an unreadable cold system message leaves the default loadout intact", async (t) => {
+	const { cwd, file, sessionManager, root } = sessionForRestore(t);
+	rmSync(file);
+	const { session } = await createAgentSession({ cwd, agentDir: cwd, sessionManager });
+	t.after(() => session.dispose());
+	assert.deepEqual(session.getActiveToolNames(), DEFAULT_TOOL_NAMES);
+	assert.ok(sessionManager.getColdEntryIds().has(root));
 });

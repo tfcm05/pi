@@ -153,7 +153,7 @@ export function readEntryAtLocation(filePath: string, location: EntryFileLocatio
 	return location.length > 0 ? readEntriesAtLocations(filePath, [location])[0] : null;
 }
 
-/** Batch variant of readEntryAtLocation: one fd for many known byte ranges. */
+/** One fd per batch. Read adjacent JSONL rows together without crossing gaps or reordering them. */
 export function readEntriesAtLocations(
 	filePath: string,
 	locations: readonly EntryFileLocation[],
@@ -164,12 +164,38 @@ export function readEntriesAtLocations(
 	const fd = openSync(resolvedFilePath, "r");
 	try {
 		let buffer: Buffer | undefined;
-		return locations.map(({ offset, length }) => {
-			if (length <= 0) return null;
-			if (!buffer || buffer.length < length) buffer = Buffer.allocUnsafe(length);
-			if (readSync(fd, buffer, 0, length, offset) !== length) return null;
-			return parseSessionEntryLine(buffer.toString("utf8", 0, length));
-		});
+		const rows: Array<FileEntry | null> = [];
+		for (let i = 0; i < locations.length; ) {
+			const { offset, length } = locations[i];
+			if (length <= 0) {
+				rows.push(null);
+				i++;
+				continue;
+			}
+			// Each range excludes its trailing LF. Larger individual entries still read in full.
+			let size = length;
+			let next = i + 1;
+			for (; next < locations.length; next++) {
+				const row = locations[next];
+				if (row.offset !== offset + size + 1 || row.length <= 0) break;
+				if (size + 1 + row.length > SESSION_READ_BUFFER_SIZE) break;
+				size += 1 + row.length;
+			}
+			if (!buffer || buffer.length < size) buffer = Buffer.allocUnsafe(size);
+			let bytes = 0;
+			while (bytes < size) {
+				const n = readSync(fd, buffer, bytes, size - bytes, offset + bytes);
+				if (!n) break;
+				bytes += n;
+			}
+			for (; i < next; i++) {
+				const row = locations[i];
+				const start = row.offset - offset;
+				const end = start + row.length;
+				rows.push(end <= bytes ? parseSessionEntryLine(buffer.toString("utf8", start, end)) : null);
+			}
+		}
+		return rows;
 	} finally {
 		closeSync(fd);
 	}
