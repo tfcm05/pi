@@ -1074,7 +1074,10 @@ export abstract class TuiBase extends Container implements TUI {
 		const perfTarget = process.env.PI_TUI_PERF;
 		if (perfTarget) logPerf(perfTarget, `resize -> ${this.terminal.columns}x${this.terminal.rows}`);
 		this.invalidate();
-		this.requestFullRender();
+		// Fullscreen already forces a repaint. Preempt the streaming timer and let layout
+		// reuse measurements from this new generation within the same frame.
+		if (this.mode === "fullscreen") this.requestImmediateRender();
+		else this.requestFullRender();
 	}
 
 	start(): void {

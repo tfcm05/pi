@@ -338,18 +338,20 @@ function layoutComponent(
 			isFlowContainer(node.component) && viewportHeight !== undefined && !context.fullScrollContent
 				? node.component
 				: undefined;
-		let childBox: LayoutBox | undefined;
-		let scrollTop = node.state.scrollTop;
+		const scrollView = node.state as ScrollView;
+		let childBox: LayoutBox;
 		if (flowChild && viewportHeight !== undefined) {
-			const viewHeight = viewportHeight;
-			// One pass once scrollTop settles: the index height is the content height.
-			// Unmeasured children can still move follow-end scrollTop, so those frames keep probing.
-			for (let pass = 0; pass < 4; pass++) {
-				const estimated = estimateHeight(flowChild, contentWidth);
-				node.state.updateLayout(estimated, viewHeight, context.requestRender);
-				scrollTop = node.state.scrollTop;
-				const windowTop = Math.max(0, scrollTop - FLOW_OVERSCAN_LINES);
-				const windowBottom = scrollTop + viewHeight + FLOW_OVERSCAN_LINES;
+			node.state.updateLayout(estimateHeight(flowChild, contentWidth), viewportHeight, context.requestRender);
+			let overscan = FLOW_OVERSCAN_LINES;
+			let windowTop: number;
+			do {
+				const scrollTop = node.state.scrollTop;
+				windowTop = Math.max(0, scrollTop - overscan);
+				// When following output, keep the start windowed but don't cut off the tail
+				// at the old estimate as measured messages grow during reflow.
+				const windowBottom = scrollView.isFollowingEnd
+					? Infinity
+					: scrollTop + viewportHeight + FLOW_OVERSCAN_LINES;
 				childBox = layoutFlowContainer(
 					context,
 					flowChild,
@@ -360,21 +362,20 @@ function layoutComponent(
 					windowTop,
 					windowBottom,
 				);
-				node.state.updateLayout(childBox.rect.height, viewHeight, context.requestRender);
-				if (node.state.scrollTop === scrollTop) break;
-			}
-			scrollTop = node.state.scrollTop;
+				node.state.updateLayout(childBox.rect.height, viewportHeight, context.requestRender);
+				// Collapsed rows can expose content above this window. Expand upwards only
+				// if needed; reaching row zero always terminates the search.
+				overscan *= 2;
+			} while (windowTop > 0 && node.state.scrollTop < windowTop);
 		} else {
-			const previousScrollTop = node.state.scrollTop;
-			childBox = layoutComponent(context, node.component, x, y - previousScrollTop, contentWidth, undefined, clip);
+			childBox = layoutComponent(context, node.component, x, y - node.state.scrollTop, contentWidth, undefined, clip);
 			node.state.updateLayout(childBox.rect.height, viewportHeight ?? childBox.rect.height, context.requestRender);
-			translateBox(childBox, previousScrollTop - node.state.scrollTop);
-			scrollTop = node.state.scrollTop;
 		}
-		if (!childBox) throw new Error("ScrollView layout produced no content");
+		const scrollTop = node.state.scrollTop;
+		const deltaY = y - scrollTop - childBox.rect.y;
+		if (deltaY !== 0) translateBox(childBox, deltaY);
 		const contentHeight = safeHeight(childBox.rect.height);
 		const resolvedViewportHeight = viewportHeight ?? contentHeight;
-		const scrollView = node.state as ScrollView;
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
 		const rect = { x, y, width: safeWidth, height: resolvedViewportHeight };
 		const childClip = intersect(clip, rect);

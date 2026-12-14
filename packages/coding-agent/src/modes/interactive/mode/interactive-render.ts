@@ -470,20 +470,17 @@ function syncTranscriptVirtualAbove(host: InteractiveRenderHost): void {
 			: virtualAboveRows(host.contextUiEntries, host.contextUiStart, host.contextUiRowMeans);
 }
 
-/** Remeasure mounted rows when the terminal width changes; otherwise republish the estimate. */
+/** Only an unmounted prefix needs a scrollbar estimate. Mount and prepend already publish it. */
 export function recalibrateTranscriptFromLayout(host: InteractiveRenderHost): void {
-	const terminalWidth = Math.max(1, host.ui.terminal.columns);
-	const contentWidth = host.transcriptScrollView?.getContentWidth(terminalWidth) ?? terminalWidth;
-	if (contentWidth === host.contextUiMeasuredWidth) {
-		syncTranscriptVirtualAbove(host);
-		return;
-	}
-	const mounted = host.contextUiEntries.slice(host.contextUiStart);
-	if (mounted.length === 0) {
+	if (host.contextUiStart <= 0 || host.contextUiStart >= host.contextUiEntries.length) {
 		host.transcriptVirtualAbove = 0;
 		return;
 	}
-	const hint = host.contextUiStart > 0 && host.chatContainer.children.length >= 2 ? 2 : 0;
+	const terminalWidth = Math.max(1, host.ui.terminal.columns);
+	const contentWidth = host.transcriptScrollView?.getContentWidth(terminalWidth) ?? terminalWidth;
+	if (contentWidth === host.contextUiMeasuredWidth) return;
+	const mounted = host.contextUiEntries.slice(host.contextUiStart);
+	const hint = host.chatContainer.children.length >= 2 ? 2 : 0;
 	let rows = 0;
 	for (let i = hint; i < host.chatContainer.children.length; i++) {
 		const child = host.chatContainer.children[i];

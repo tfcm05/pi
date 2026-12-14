@@ -8,8 +8,11 @@ import { ScrollView } from "../src/components/layout/scroll-view.ts";
 import { VStack } from "../src/components/layout/v-stack.ts";
 import { Text } from "../src/components/text/text.ts";
 import { ProcessTerminal, refreshTerminalStreamSize, type Terminal } from "../src/terminal/terminal.ts";
+import { getCapabilities, setCapabilities } from "../src/terminal/terminal-image.ts";
+import { stripTerminalSequences } from "../src/text/ansi.ts";
 import { visibleWidth } from "../src/text/width.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
+import { type Component, Container, TranscriptContainer } from "../src/tui.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = join(here, "fixtures", "adopted-tty-resize.ts");
@@ -349,20 +352,7 @@ for (const [label, from, to] of [
 ] as const) {
 	test(`fullscreen ${label} keeps the dock on the last row`, async () => {
 		const terminal = new ResizableTerminal(from.columns, from.rows);
-		const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
-		const transcript = new Text(Array.from({ length: 200 }, (_, i) => `line ${i}`).join("\n"), 0, 0);
-		tui.setLayoutRoot(
-			new VStack([
-				{
-					component: new ScrollView(transcript, { follow: "end", primary: true }),
-					basis: 0,
-					grow: 1,
-					shrink: 1,
-					minSize: 1,
-				},
-				{ component: new Text("FOOTER", 0, 0), basis: "auto", grow: 0, shrink: 1, minSize: 1 },
-			]),
-		);
+		const tui = mountTranscript(terminal);
 		tui.start();
 		try {
 			tui.renderNow();
@@ -389,12 +379,15 @@ for (const [label, from, to] of [
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
 
-function mountTranscript(terminal: ResizableTerminal, lines: string[]): TuiAltScreen {
+function mountTranscript(
+	terminal: ResizableTerminal,
+	transcript: Component = new Text(Array.from({ length: 200 }, (_, i) => `line ${i}`).join("\n"), 0, 0),
+): TuiAltScreen {
 	const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
 	tui.setLayoutRoot(
 		new VStack([
 			{
-				component: new ScrollView(new Text(lines.join("\n"), 0, 0), { follow: "end", primary: true }),
+				component: new ScrollView(transcript, { follow: "end", primary: true }),
 				basis: 0,
 				grow: 1,
 				shrink: 1,
@@ -418,7 +411,7 @@ function rowWrites(frame: string): Map<number, string> {
 
 test("fullscreen resize frame overwrites rows in place without clearing the screen first", async () => {
 	const terminal = new ResizableTerminal(60, 12);
-	const tui = mountTranscript(terminal, Array.from({ length: 200 }, (_, i) => `line ${i}`));
+	const tui = mountTranscript(terminal);
 	tui.start();
 	try {
 		tui.renderNow();
@@ -428,6 +421,10 @@ test("fullscreen resize frame overwrites rows in place without clearing the scre
 		terminal.resize(70, 20);
 		terminal.resize(80, 30);
 		terminal.resize(100, 40);
+		// Resize must preempt the normal streaming frame timer, like input does.
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		assert.equal(footerRow(tui), 39);
+		// An already queued render must not repaint again after the timer expires.
 		await new Promise((resolve) => setTimeout(resolve, 100));
 
 		const frames = terminal.writes.filter((data) => data.includes(SYNC_BEGIN));
@@ -447,9 +444,98 @@ test("fullscreen resize frame overwrites rows in place without clearing the scre
 			);
 		}
 		assert.match(rows.get(40)!, /FOOTER/);
-		assert.equal(tui.getScreenLines().findIndex((line) => line.includes("FOOTER")), 39);
 	} finally {
 		tui.stop();
+	}
+});
+
+for (const [label, count, rows] of [
+	["expanding messages", 48, 40],
+	["collapsed messages", 500, 0],
+] as const) {
+	test(`fullscreen resize with ${label} shows the actual tail on the first frame`, () => {
+		const terminal = new ResizableTerminal(120, 30);
+		const document = new Container();
+		const transcript = new TranscriptContainer();
+		document.addChild(transcript);
+		const expected: string[] = [];
+		for (let i = 0; i < count; i++) {
+			const lines = Array.from({ length: i === 0 ? 40 : rows }, (_, row) => `message ${i}:${row}`);
+			expected.push(...lines);
+			transcript.addChild({
+				render: (width) => (width === 120 ? Array<string>(6).fill(`before ${i}`) : lines),
+				invalidate() {},
+			});
+		}
+		const tui = mountTranscript(terminal, document);
+		tui.start();
+		try {
+			tui.renderNow();
+			terminal.resize(60, 20);
+			tui.renderNow();
+			const first = tui.getScreenLines();
+			assert.equal(footerRow(tui), 19);
+			assert.deepEqual(first.slice(0, -1).map(stripTerminalSequences), expected.slice(-19));
+			tui.renderNow();
+			assert.deepEqual(tui.getScreenLines(), first, "no correction on the next frame");
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+}
+
+test("fullscreen resize keeps a detached viewport windowed", () => {
+	const terminal = new ResizableTerminal(120, 30);
+	const transcript = new TranscriptContainer();
+	let tailRenders = 0;
+	for (let i = 0; i < 500; i++) {
+		transcript.addChild({
+			render() {
+				if (i === 499) tailRenders++;
+				return [`message ${i}`];
+			},
+			invalidate() {},
+		});
+	}
+	const tui = mountTranscript(terminal, transcript);
+	tui.start();
+	try {
+		tui.renderNow();
+		tui.scrollToTop();
+		tailRenders = 0;
+		terminal.resize(60, 20);
+		tui.renderNow();
+		assert.match(tui.getScreenLines()[0]!, /^message 0\b/);
+		assert.equal(tailRenders, 0);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("WezTerm resize overwrites text before placing Kitty images without blanking text rows", () => {
+	const capabilities = getCapabilities();
+	const pane = process.env.WEZTERM_PANE;
+	const terminal = new ResizableTerminal(80, 4);
+	const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
+	const image = "\x1b_Ga=T,f=100,i=17,q=2;DATA\x1b\\";
+	tui.setLayoutRoot({ render: () => ["top", image, "bottom"], invalidate() {} });
+	try {
+		process.env.WEZTERM_PANE = "1";
+		setCapabilities({ ...capabilities, images: "kitty" });
+		tui.start();
+		tui.renderNow();
+		terminal.writes.length = 0;
+		terminal.resize(60, 3);
+		tui.renderNow();
+		const frame = terminal.writes[0]!;
+		assert.equal(frame.match(/\x1b\[2K/g)?.length, 1, "only the image row is cleared");
+		assert.ok(frame.includes("\x1b[2;1H\x1b[2K"));
+		assert.ok(frame.includes("bottom") && frame.indexOf(image) > frame.indexOf("bottom"));
+	} finally {
+		tui.stop({ preserveScreen: true });
+		setCapabilities(capabilities);
+		if (pane === undefined) delete process.env.WEZTERM_PANE;
+		else process.env.WEZTERM_PANE = pane;
 	}
 });
 

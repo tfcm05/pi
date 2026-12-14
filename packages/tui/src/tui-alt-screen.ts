@@ -184,18 +184,6 @@ export interface TuiAltScreenOptions {
 	copySelection?: (text: string) => Promise<boolean | string>;
 }
 
-/**
- * Paint one row over whatever the terminal shows there, with the cursor at column 1.
- * Text is written first and only the cells after it are erased, so the row never shows
- * blank between the old and new content. A row that fills the full width is not followed
- * by an erase: with autowrap off the cursor stays on the last cell and would erase it.
- * Image rows are cleared before the placement is written.
- */
-function overwriteRow(line: string, width: number): string {
-	if (isImageLine(line)) return `\x1b[2K${line}`;
-	return visibleWidth(line) < width ? `${line}\x1b[K` : line;
-}
-
 /** Alternate-screen TUI with a scrollable, application-owned viewport. */
 export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	readonly mode = "fullscreen" as const;
@@ -1728,32 +1716,26 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		buffer += preparedKittyScreen.evictedImageDeletion;
 
-		// WezTerm erases intersecting Kitty image cells when a later row write touches a covered row.
-		// Draw image placements after every clear and text write so nothing later intersects them; preserve
-		// the existing interleaved output for text-only frames and every other terminal.
-		const drawKittyImagesLast =
-			redrawImages && this.imageProtocol === "kitty" && screen.some(isImageLine) && isWezTerm;
-		if (drawKittyImagesLast) {
-			for (let row = 0; row < height; row++) {
-				if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row]) continue;
-				buffer += `\x1b[${row + 1};1H\x1b[2K`;
-			}
-			for (let row = 0; row < height; row++) {
-				if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row]) continue;
-				if (isImageLine(preparedKittyScreen.lines[row] ?? "")) continue;
-				buffer += `\x1b[${row + 1};1H${preparedKittyScreen.lines[row] ?? ""}`;
-			}
-			for (let row = 0; row < height; row++) {
-				if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row]) continue;
-				if (!isImageLine(preparedKittyScreen.lines[row] ?? "")) continue;
-				buffer += `\x1b[${row + 1};1H${preparedKittyScreen.lines[row] ?? ""}`;
-			}
-		} else {
-			for (let row = 0; row < height; row++) {
-				if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row]) continue;
-				buffer += `\x1b[${row + 1};1H${overwriteRow(preparedKittyScreen.lines[row] ?? "", width)}`;
+		// WezTerm erases Kitty placements if we subsequently write to a covered row.
+		// Defer only the placements; text rows should never go blank between frames.
+		const drawKittyImagesLast = this.imageProtocol === "kitty" && isWezTerm;
+		let placements = "";
+		for (let row = 0; row < height; row++) {
+			if (!redrawImages && !changedRows[row]) continue;
+			const position = `\x1b[${row + 1};1H`;
+			const line = preparedKittyScreen.lines[row] ?? "";
+			buffer += position;
+			if (isImageLine(line)) {
+				buffer += "\x1b[2K";
+				if (drawKittyImagesLast) placements += position + line;
+				else buffer += line;
+			} else {
+				buffer += line;
+				// With autowrap off, erase-to-end after a full row would erase its last cell.
+				if (visibleWidth(line) < width) buffer += "\x1b[K";
 			}
 		}
+		buffer += placements;
 
 		if (cursorPos) {
 			buffer += `\x1b[${cursorPos.row + 1};${Math.min(width, cursorPos.col) + 1}H`;
