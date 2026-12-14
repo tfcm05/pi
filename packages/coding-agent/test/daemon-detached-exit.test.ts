@@ -93,6 +93,52 @@ console.log(overlap ? "overlap" : "serial");
 	assert.match(child.stdout, /serial/);
 });
 
+test("RPC returns to the daemon after EOF, extension shutdown or a signal without leaking handlers", () => {
+	const rpc = new URL("../src/modes/rpc/rpc-mode.ts", import.meta.url).href;
+	const guard = new URL("../src/utils/storage/output-guard.ts", import.meta.url).href;
+	const child = runChild(`
+import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
+import { installDetachedExitGuard, runWithCapturedExit } from ${JSON.stringify(daemonModule)};
+import { runRpcMode } from ${JSON.stringify(rpc)};
+import { flushCliStdio } from ${JSON.stringify(guard)};
+installDetachedExitGuard();
+const signals = () => ["SIGTERM", "SIGHUP", "SIGINT"].map((name) => process.listeners(name));
+const before = signals();
+for (const [action, expected] of Object.entries({ eof: 0, shutdown: 0, SIGHUP: 129, SIGINT: 130, SIGTERM: 143 })) {
+	const input = new PassThrough();
+	Object.defineProperty(process, "stdin", { configurable: true, value: input });
+	let disposed = 0;
+	const code = await runWithCapturedExit(() => runRpcMode({
+		session: {
+			isIdle: true, messages: [], subscribe() {}, agent: { subscribe() {} },
+			bindExtensions({ shutdownHandler }) {
+				if (action === "eof") input.end(JSON.stringify({ type: "get_messages", id: action }));
+				else if (action === "shutdown") shutdownHandler();
+				else setImmediate(() => process.emit(action));
+			},
+		},
+		setRebindSession() {},
+		async dispose() {
+			if (action === "eof") process.emit("SIGTERM");
+			await new Promise((resolve) => setImmediate(resolve));
+			disposed++;
+		},
+	}));
+	await flushCliStdio();
+	assert.equal(code, expected);
+	assert.equal(disposed, 1);
+	assert.deepEqual(signals(), before);
+	assert.equal(input.listenerCount("end"), 0);
+	assert.equal(input.listenerCount("data"), 0);
+}
+`);
+	assert.equal(child.status, 0, child.stderr);
+	assert.deepEqual(JSON.parse(child.stdout), {
+		id: "eof", type: "response", command: "get_messages", success: true, data: { messages: [] },
+	});
+});
+
 test("run() does not hang past shutdown", () => {
 	const script = `
 import { getUserInput, releaseUserInput } from ${JSON.stringify(renderModule)};

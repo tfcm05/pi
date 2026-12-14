@@ -58,9 +58,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
+	let outputClosed = false;
 
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
-		writeRawStdout(serializeJsonLine(obj));
+		// A command interrupted by EOF must not write into a later daemon request.
+		if (!outputClosed) writeRawStdout(serializeJsonLine(obj));
 	};
 
 	const success = <T extends RpcCommand["type"]>(
@@ -90,8 +92,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let shuttingDown = false;
 	let inputReady = false;
 	let activeCommands = 0;
-	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during shutdown.
-	let signalCount = 0;
 
 	/** Helper for dialog methods with signal/timeout support */
 	function createDialogPromise<T>(
@@ -350,29 +350,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		});
 	};
 
-	const registerSignalHandlers = (): void => {
-		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
-
-		for (const signal of signals) {
-			const exitCode = signal === "SIGHUP" ? 129 : 143;
-			// Handlers stay registered until exit: without one, a signal during shutdown would kill
-			// the process before dispose() finishes (for example a pending MCP token refresh).
-			process.on(signal, () => {
-				signalCount++;
-				killTrackedDetachedChildren();
-				if (!shuttingDown) {
-					void shutdown(exitCode, signal);
-				} else if (signalCount > 1) {
-					// Process managers often close stdin and send SIGTERM together, so one signal
-					// during shutdown is not a request to skip cleanup; a repeated one is.
-					process.exit(exitCode);
-				}
-			});
-		}
-	};
-
 	await rebindSession();
-	registerSignalHandlers();
 
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
@@ -699,25 +677,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 	};
 
-	/**
-	 * Check if shutdown was requested and perform shutdown if so.
-	 * Called after handling each command when waiting for the next command.
-	 */
-	let detachInput = () => {};
-
-	/** Dispose the runtime and exit. Runs once; later calls (stdin EOF after a signal) do nothing. */
+	// The daemon captures process.exit as a throw. Exit from the awaited run, not a detached callback.
+	const stopped = Promise.withResolvers<number>();
+	const input = process.stdin;
 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
 		if (shuttingDown) return;
 		shuttingDown = true;
-		unsubscribe?.();
-		unsubscribeBackpressure?.();
-		await runtimeHost.dispose();
-		detachInput();
-		process.stdin.pause();
-		if (signal !== "SIGTERM") {
-			await flushRawStdout();
+		try {
+			unsubscribe?.();
+			unsubscribeBackpressure?.();
+			await runtimeHost.dispose();
+			if (outputClosed) return; // A second signal already forced the request to finish.
+			input.pause();
+			if (signal !== "SIGTERM") await flushRawStdout();
+			stopped.resolve(exitCode);
+		} catch (error) {
+			stopped.reject(error);
 		}
-		process.exit(exitCode);
 	}
 
 	/**
@@ -788,25 +764,33 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 	};
 
-	const onInputEnd = () => {
-		void shutdown();
-	};
-	process.stdin.on("end", onInputEnd);
-
-	detachInput = (() => {
-		const detachJsonl = attachJsonlLineReader(process.stdin, (line) => {
-			void handleInputLine(line);
-		});
-		return () => {
-			detachJsonl();
-			process.stdin.off("end", onInputEnd);
+	// The daemon forwards a client interrupt or disconnect as SIGINT, even with stdin open.
+	const signals = [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]] as const;
+	let signalCount = 0;
+	const removeSignalHandlers = signals.map(([signal, code]) => {
+		const handler = () => {
+			killTrackedDetachedChildren();
+			// EOF and one signal can arrive together. Only a repeated signal skips disposal.
+			if (++signalCount > 1) stopped.resolve(code);
+			else void shutdown(code, signal);
 		};
-	})();
-
-	inputReady = true;
-	// Handle a shutdown requested during startup (e.g. from session_start).
-	checkShutdownRequested();
-
-	// Keep process alive forever
-	return new Promise(() => {});
+		process.on(signal, handler);
+		return () => process.off(signal, handler);
+	});
+	const onInputEnd = () => void shutdown();
+	// Let the reader emit a final unterminated record before starting disposal.
+	const detachInput = attachJsonlLineReader(input, (line) => void handleInputLine(line));
+	input.on("end", onInputEnd);
+	let exitCode: number;
+	try {
+		inputReady = true;
+		checkShutdownRequested();
+		exitCode = await stopped.promise;
+	} finally {
+		outputClosed = true;
+		detachInput();
+		input.off("end", onInputEnd);
+		for (const remove of removeSignalHandlers) remove();
+	}
+	process.exit(exitCode);
 }
