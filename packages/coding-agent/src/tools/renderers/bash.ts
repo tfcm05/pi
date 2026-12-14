@@ -6,7 +6,7 @@
  * tool definition, so the tool's public shape is unchanged.
  */
 
-import { Container, Spacer, Text } from "pi-tui";
+import { Container, Spacer, Text } from "pi-tui/dist/runtime.js";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import { VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
 import { theme } from "../../ui-kit/theme/theme-access.ts";

@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import { pathToFileURL } from "node:url";
-import { getCapabilities, getImageDimensions, hyperlink, imageFallback, Text } from "pi-tui";
+import { getCapabilities, getImageDimensions, hyperlink, imageFallback, Text } from "pi-tui/dist/runtime.js";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { stripAnsi } from "../../utils/render/ansi.ts";

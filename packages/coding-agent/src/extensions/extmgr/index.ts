@@ -26,8 +26,8 @@
  * SOFTWARE.
  */
 import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/index.ts";
-import { Key } from "pi-tui";
-import { lazyModule } from "../../utils/lazy.ts";
+import { Key } from "pi-tui/dist/runtime.js";
+import { lazyModule, needsEsmPreload } from "../../utils/lazy.ts";
 import { getExtensionsAutocompleteItems } from "./commands/completion.ts";
 import type * as Commands from "./commands/registry.ts";
 import { invalidatePackageCatalog } from "./packages/catalog.ts";
@@ -43,13 +43,18 @@ const loadCommands = lazyModule<typeof Commands>(
   import.meta.url
 );
 
+async function execute(args: string, ctx: ExtensionCommandContext): Promise<void> {
+  if (needsEsmPreload) await loadCommands.preload("extmgr-commands");
+  await loadCommands().executeExtensionsCommand(args, ctx);
+}
+
 export default function extensionsManager(pi: ExtensionAPI) {
   let getPackages: () => readonly string[] = () => [];
 
   pi.registerCommand("extensions", {
     description: "Manage local extensions and installed packages",
     getArgumentCompletions: (prefix) => getExtensionsAutocompleteItems(prefix, getPackages),
-    handler: (args, ctx) => loadCommands().executeExtensionsCommand(args, ctx),
+    handler: execute,
   });
 
   pi.registerShortcut(Key.ctrlAlt("e"), {
@@ -57,7 +62,7 @@ export default function extensionsManager(pi: ExtensionAPI) {
     handler: async (ctx) => {
       // Shortcut contexts satisfy everything the manager uses at runtime
       // (ui, cwd, trust); command-only members like reload() are guarded.
-      await loadCommands().executeExtensionsCommand("", ctx as ExtensionCommandContext);
+      await execute("", ctx as ExtensionCommandContext);
     },
   });
 

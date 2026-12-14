@@ -8,7 +8,7 @@
 
 import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from "node:path";
 import type { ImageContent, TextContent } from "pi-ai";
-import { Text } from "pi-tui";
+import { Text } from "pi-tui/dist/runtime.js";
 import { getPackageDir } from "../../utils/storage/config.ts";
 import { keyHint, keyText } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";

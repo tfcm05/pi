@@ -2,7 +2,7 @@
  * Utilities for formatting keybinding hints in the UI.
  */
 
-import { getKeybindings, type Keybinding, type KeyId } from "pi-tui";
+import { getKeybindings, type Keybinding, type KeyId } from "pi-tui/dist/runtime.js";
 import { theme } from "./theme/theme-access.ts";
 
 export interface KeyTextFormatOptions {

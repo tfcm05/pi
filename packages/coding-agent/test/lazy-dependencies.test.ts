@@ -4,20 +4,24 @@ import { createRequire, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import * as runtimeTui from "pi-tui/dist/runtime.js";
 import type { ExtensionCommandContext } from "../src/core/extensions/contract/types.ts";
 import { createExtensionRuntime, loadExtensionFromFactory, loadExtensionsCached } from "../src/core/extensions/host/loader.ts";
 import { setExtensionHostProvider } from "../src/core/extensions/host/registrations.ts";
 import extensionsManager from "../src/extensions/extmgr/index.ts";
+import { ModelConfig } from "../src/models/catalog/model-config.ts";
 import { DefaultPackageManager } from "../src/packages/package-manager.ts";
+import { DefaultResourceLoader } from "../src/resources/resource-loader.ts";
 import { SettingsManager } from "../src/settings/settings-manager.ts";
 import { generateDiffString, generateEditDiff, generateUnifiedPatch } from "../src/tools/files/edit-diff.ts";
 import { renderDiff } from "../src/ui-kit/diff.ts";
 import { CodeHighlighter, highlightCode } from "../src/ui-kit/theme/theme-highlight.ts";
-import { getMarkdownTheme, initTheme, setTheme, theme } from "../src/ui-kit/theme/theme.ts";
+import { configureCliTheme, themeRuntime } from "../src/ui-kit/theme/theme-runtime.ts";
+import { getMarkdownTheme, initTheme, setTheme, Theme, theme } from "../src/ui-kit/theme/theme.ts";
 import { createEventBus } from "../src/utils/event-bus.ts";
 import { parseGitUrl } from "../src/utils/git.ts";
 import { loadSyntaxHighlight } from "../src/utils/lazy.ts";
-import { ENV_AGENT_DIR, getExtensionHostPath, LEGACY_PACKAGE_SCOPES } from "../src/utils/storage/config.ts";
+import { ENV_AGENT_DIR, getExtensionHostPath, getThemesDir, LEGACY_PACKAGE_SCOPES } from "../src/utils/storage/config.ts";
 import { parseFrontmatter } from "../src/utils/storage/frontmatter.ts";
 
 const require = createRequire(import.meta.url);
@@ -41,6 +45,55 @@ test("plain resources and unversioned packages leave optional work off the start
 		body: "body",
 	});
 	assert.throws(() => parseFrontmatter("---\nbroken: [\n---\nbody"));
+});
+
+test("built-in themes leave validation cold; resource files use the CLI validator and Theme class", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-theme-start-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const schema = require.resolve("../src/ui-kit/theme/theme-schema.ts");
+	await configureCliTheme();
+	initTheme("dark");
+	assert.equal(themeRuntime().Theme, Theme);
+	assert.equal(require.cache[schema], undefined);
+
+	const invalid = join(root, "invalid.json");
+	writeFileSync(invalid, JSON.stringify({ name: "invalid", colors: {} }));
+	const loader = new DefaultResourceLoader({
+		cwd: root,
+		agentDir: root,
+		settingsManager: SettingsManager.inMemory(),
+		additionalThemePaths: [join(getThemesDir(), "dark.json"), invalid],
+	});
+	await loader.reload();
+	const { themes, diagnostics } = loader.getThemes();
+	assert.ok(require.cache[schema]);
+	assert.equal(themes.length, 1);
+	assert.ok(themes[0] instanceof Theme);
+	assert.equal(diagnostics.length, 1);
+	assert.match(diagnostics[0].message, /Missing required color tokens/);
+});
+
+test("models.json reuses validation, not file contents, and only allows partial costs in overrides", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-model-start-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const path = join(root, "models.json");
+	assert.deepEqual((await ModelConfig.load(path)).getProviderIds(), []);
+	const provider = {
+		models: [{ id: "demo", input: ["image"] }],
+		modelOverrides: { demo: { cost: { input: 1 } } },
+		extra: true,
+	};
+	writeFileSync(path, JSON.stringify({ providers: { test: provider } }));
+	const valid = await ModelConfig.load(path);
+	assert.equal(valid.getError(), undefined);
+	const input: ("text" | "image")[] | undefined = valid.getProvider("test")?.models?.[0].input;
+	assert.deepEqual(input, ["image"]);
+
+	const models = [{ id: "demo", cost: { input: 1 } }];
+	writeFileSync(path, JSON.stringify({ providers: { test: { models } } }));
+	const invalid = await ModelConfig.load(path);
+	assert.match(invalid.getError() ?? "", /providers\.test\.models\.0\.cost\.output/);
+	assert.deepEqual(valid.getProvider("test"), provider);
 });
 
 test("first edit produces the same display and patch as a whole-file diff", () => {
@@ -118,7 +171,7 @@ test("extension manager completes without the UI and refreshes sources on sessio
 	assert.match(String(output.mock.calls.at(-1)?.arguments[0]), /local extensions/i);
 });
 
-test("extension type imports and pi-tui leave the host and validators cold until a runtime import", async (t) => {
+test("extension imports evaluate the TUI, host and validators independently and share their bindings", async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "pi-lazy-host-"));
 	const saved = process.env[ENV_AGENT_DIR];
 	const loaded = new Set<string>();
@@ -140,10 +193,10 @@ test("extension type imports and pi-tui leave the host and validators cold until
 	setExtensionHostProvider(hostFile);
 	const entry = join(root, "extension.ts");
 	writeFileSync(entry, `import type { ExtensionAPI } from "pi-coding-agent";
-		import { Text } from "pi-tui";
+		import type { Text } from "pi-tui";
 		import { Type } from "typebox";
 		export default (pi: ExtensionAPI) => {
-			if (Text && Type) pi.on("session_start", name => import(name));
+			if (Type) pi.on("session_start", name => import(name));
 		};`);
 	const result = await loadExtensionsCached([entry], root);
 	assert.deepEqual(result.errors, []);
@@ -154,6 +207,15 @@ test("extension type imports and pi-tui leave the host and validators cold until
 	const hostUrl = new URL("../src/api/extension-entry.ts", import.meta.url).href;
 	const compileUrl = import.meta.resolve("typebox/compile");
 	const valueUrl = import.meta.resolve("typebox/value");
+	assert.ok(!loaded.has(hostUrl) && !loaded.has(compileUrl) && !loaded.has(valueUrl));
+	const tuiUrl = import.meta.resolve("pi-tui");
+	assert.ok(!loaded.has(tuiUrl));
+	const tui = await load("pi-tui");
+	assert.ok(loaded.has(tuiUrl));
+	assert.equal(typeof tui.Editor, "function");
+	assert.equal(typeof tui.Markdown, "function");
+	for (const [name, binding] of Object.entries(runtimeTui)) assert.equal(tui[name], binding, name);
+	assert.equal((await load(`${LEGACY_PACKAGE_SCOPES[0]}pi-tui`)).Text, runtimeTui.Text);
 	assert.ok(!loaded.has(hostUrl) && !loaded.has(compileUrl) && !loaded.has(valueUrl));
 
 	const api = await load(`${LEGACY_PACKAGE_SCOPES[0]}pi-coding-agent/compat`);

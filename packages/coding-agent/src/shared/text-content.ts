@@ -1,6 +1,14 @@
 import type { Message } from "pi-ai";
 import { PATH_KEYS } from "./tool-args.ts";
 
+let wordSegmenter: Intl.Segmenter | undefined;
+
+/** Tool search and compaction share one segmenter, initialized only when needed. */
+export function segmentWords(text: string): Intl.Segments {
+  wordSegmenter ??= new Intl.Segmenter(undefined, { granularity: "word" });
+  return wordSegmenter.segment(text);
+}
+
 export const clip = (text: string, max = 200): string => {
   if (text.length <= max) return text;
   // Try to cut at a word boundary

@@ -1,5 +1,5 @@
 import type { NormalizedBlock } from "../types.ts";
-import { clip } from "../../../../shared/text-content.ts";
+import { clip, segmentWords } from "../../../../shared/text-content.ts";
 import { SKILL_BLOCK_RE } from "../skill-collapse.ts";
 
 /** Each user message becomes one item, clipped to this many characters. */
@@ -9,12 +9,10 @@ export const EARLY_REQUESTS_KEPT = 3;
 /** [User Messages] keeps this many of the newest messages. */
 const USER_MESSAGES_KEPT = 15;
 
-const segmenter = new Intl.Segmenter(undefined, { granularity: "word" });
-
 /** Words in any script: Intl.Segmenter splits CJK and Thai too. */
 const wordCount = (text: string): number => {
   let n = 0;
-  for (const seg of segmenter.segment(text)) if (/[\p{L}\p{N}]/u.test(seg.segment)) n++;
+  for (const seg of segmentWords(text)) if (/[\p{L}\p{N}]/u.test(seg.segment)) n++;
   return n;
 };
 

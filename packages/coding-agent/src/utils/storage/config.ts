@@ -28,10 +28,15 @@ export const isBundledNode = typeof PI_BUNDLED_NODE !== "undefined" && PI_BUNDLE
 // Package Asset Paths (shipped with executable)
 // =============================================================================
 
+/** Named entries in the Node bundle share the chunk graph and live one level above this module. */
+export function getBundleEntryUrl(name: string): string {
+	return new URL(`../${name}.js`, import.meta.url).href;
+}
+
 /** The Node CLI can synchronously load its own ESM entry on first use. Never use another install. */
 export function getExtensionHostPath(): string | undefined {
 	if (isBunBinary || !process.features.require_module) return undefined;
-	if (isBundledNode) return fileURLToPath(new URL("../extension-entry.js", import.meta.url));
+	if (isBundledNode) return fileURLToPath(getBundleEntryUrl("extension-entry"));
 	if (import.meta.url.endsWith(".ts")) return fileURLToPath(new URL("../../api/extension-entry.ts", import.meta.url));
 	return undefined;
 }

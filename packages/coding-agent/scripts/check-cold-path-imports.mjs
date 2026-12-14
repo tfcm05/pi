@@ -62,7 +62,8 @@ const BUDGETS = new Map([
 	// Overflow and tool-execution decisions were later folded into this same module;
 	// the extract stayed one module.
 	// AgentSession is already on this path, so the extract costs one module.
-	["rpc-entry.ts", 177],
+	// 177 → 176: models.json uses pi-ai's schemas directly; the shared TypeBox adapter is gone.
+	["rpc-entry.ts", 176],
 	["cli.ts", 2],
 ]);
 

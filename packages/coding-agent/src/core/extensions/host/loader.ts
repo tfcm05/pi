@@ -67,13 +67,7 @@ function getVirtualModules(): Promise<Record<string, unknown>> {
 	virtualModulesPromise ??= (async () => {
 		const virtual = await import("./virtual-modules.ts");
 		const loadHost = await resolveExtensionHost();
-		// With --no-experimental-require-module even the validator getters cannot load ESM.
-		if (isTypeScriptSourceRuntime && !process.features.require_module) {
-			const jiti = (await getCreateJiti())(import.meta.url, { interopDefault: false });
-			const compile = await jiti.import<object>("typebox/compile");
-			const value = await jiti.import<object>("typebox/value");
-			return virtual.createVirtualModules(loadHost, { compile, value });
-		}
+		await virtual.preloadVirtualModules();
 		// Keep the table stable across loads. Spreading it would evaluate every lazy getter.
 		return virtual.createVirtualModules(loadHost);
 	})();

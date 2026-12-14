@@ -1,5 +1,5 @@
 import type { NormalizedBlock } from "./types.ts";
-import { clip } from "../../../shared/text-content.ts";
+import { clip, segmentWords } from "../../../shared/text-content.ts";
 import { extractPaths } from "../../../shared/tool-args.ts";
 import { collapseSkillText } from "./skill-collapse.ts";
 
@@ -21,9 +21,6 @@ const isNoiseUser = (text: string): boolean => {
 };
 
 // ── truncation ──
-
-// Unicode-aware word segmentation via Intl.Segmenter (built-in, zero dependency)
-const segmenter = new Intl.Segmenter(undefined, { granularity: "word" });
 
 /** Check if segment is a word (Bun's isWordLike is unreliable for alphanumeric tokens) */
 const isWord = (seg: { segment: string; isWordLike?: boolean }): boolean =>
@@ -57,7 +54,7 @@ const truncateTokens = (text: string, limit: number): string => {
   const flat = normalizeForTokenBudget(text);
   let count = 0;
   let lastEnd = 0;
-  for (const seg of segmenter.segment(flat)) {
+  for (const seg of segmentWords(flat)) {
     if (isWord(seg)) {
       if (!STOP_WORDS.has(seg.segment.toLowerCase())) {
         count++;
@@ -73,7 +70,7 @@ const truncateTokens = (text: string, limit: number): string => {
 
 const significantWordSpans = (flat: string): { start: number; end: number }[] => {
   const words: { start: number; end: number }[] = [];
-  for (const seg of segmenter.segment(flat)) {
+  for (const seg of segmentWords(flat)) {
     if (!isWord(seg)) continue;
     if (STOP_WORDS.has(seg.segment.toLowerCase())) continue;
     words.push({ start: seg.index, end: seg.index + seg.segment.length });

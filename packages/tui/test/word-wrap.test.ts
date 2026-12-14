@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { wordWrapLine } from "../src/components/input/text-layout.ts";
+import { graphemeWidth, visibleWidth } from "../src/text/width.ts";
+
+test("short and multi-codepoint emoji keep their cell widths alongside text", () => {
+	const short = ["\u231a", "\u{1f431}", "\u2764\ufe0f"];
+	const sequences = ["1\ufe0f\u20e3", "\u{1f1e8}\u{1f1f3}", "\u{1f44d}\u{1f3fd}", "\u{1f469}\u200d\u{1f4bb}"];
+	assert.equal(visibleWidth("A\u2764\u2713"), 3);
+	for (const cluster of [...short, ...sequences]) assert.equal(graphemeWidth(cluster), 2);
+	assert.equal(visibleWidth(short.join("") + sequences.join("")), 14);
+	assert.equal(graphemeWidth("e\u0301\u0300"), 1);
+});
 
 test("a grapheme wider than maxWidth gets a line of its own instead of recursing", () => {
 	assert.deepEqual(wordWrapLine("猫", 1), [{ text: "猫", startIndex: 0, endIndex: 1 }]);

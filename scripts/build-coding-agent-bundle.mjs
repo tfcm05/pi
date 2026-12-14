@@ -17,6 +17,31 @@ const banner = {
 };
 const allowedExternalPackages = new Set(["@silvia-odwyer/photon-node", "jiti"]);
 
+// A literal require(ESM) makes esbuild wrap the whole transitive graph in __esm
+// initializers, even for shared imports like TypeBox. Give synchronous lazy loads
+// their own entries in the same split graph and let Node evaluate them on demand.
+const syncEntries = {
+	"extmgr-commands": join(codingAgentDistDir, "extensions/extmgr/commands/registry.js"),
+	"syntax-highlight": join(codingAgentDistDir, "utils/render/syntax-highlight.js"),
+	theme: join(codingAgentDistDir, "ui-kit/theme/theme.js"),
+	"theme-schema": join(codingAgentDistDir, "ui-kit/theme/theme-schema.js"),
+	"typebox-tools": join(codingAgentDistDir, "core/extensions/host/typebox-tools.js"),
+	"tui-entry": join(repoRoot, "packages/tui/dist/index.js"),
+};
+const syncPaths = new Map(Object.entries(syncEntries).map(([name, file]) => [file, `../${name}.js`]));
+const syncImports = new Set(syncPaths.values());
+const syncEntryPlugin = {
+	name: "sync-entries",
+	setup(build) {
+		build.onResolve({ filter: /^(?:\.\/.*\.js|pi-tui)$/ }, ({ kind, path, resolveDir }) => {
+			if (kind !== "require-call") return;
+			const target = path === "pi-tui" ? syncEntries["tui-entry"] : resolve(resolveDir, path);
+			const entry = syncPaths.get(target);
+			if (entry) return { path: entry, external: true };
+		});
+	},
+};
+
 const lazyJitiPlugin = {
 	name: "lazy-jiti-transform",
 	setup(build) {
@@ -77,6 +102,7 @@ function validateExternalImports(metafiles) {
 				if (!imported.external || isBuiltin(imported.path) || allowedExternalPackages.has(imported.path)) {
 					continue;
 				}
+				if (imported.kind === "require-call" && syncImports.has(imported.path)) continue;
 				unexpected.add(imported.path);
 			}
 		}
@@ -123,6 +149,7 @@ const mainResult = await build({
 	...commonBuildOptions(),
 	entryNames: "[name]",
 	entryPoints: {
+		...syncEntries,
 		"cli-runtime": join(codingAgentDistDir, "cli.js"),
 		index: join(codingAgentDistDir, "index.js"),
 		"rpc-entry": join(codingAgentDistDir, "rpc-entry.js"),
@@ -130,17 +157,32 @@ const mainResult = await build({
 		// split graph, not as a standalone sidecar: classes must be shared with main.
 		"extension-entry": join(codingAgentDistDir, "api", "extension-entry.js"),
 	},
+	plugins: [lazyJitiPlugin, syncEntryPlugin],
 	outdir: bundleDir,
 	chunkNames: "chunks/[name]-[hash]",
 	splitting: true,
 });
+
+// Native requires resolve from chunks/, not from the original source file. Catch
+// a moved caller or a missed split before shipping a broken lazy path.
+const missingSyncImports = new Set(syncImports);
+for (const [file, output] of Object.entries(mainResult.metafile.outputs)) {
+	for (const imported of output.imports) {
+		if (!imported.external || !syncImports.has(imported.path)) continue;
+		const target = resolve(repoRoot, dirname(file), imported.path);
+		if (dirname(target) !== bundleDir || !existsSync(target)) {
+			throw new Error(`Broken synchronous bundle import: ${file} -> ${imported.path}`);
+		}
+		missingSyncImports.delete(imported.path);
+	}
+}
+if (missingSyncImports.size) throw new Error(`Unused synchronous bundle entries: ${[...missingSyncImports].join(", ")}`);
 
 // Bedrock / AWS lazy API was removed from this fork; anchor lazy sidecars on the
 // OAuth loader chunk that still ships with the main split bundle.
 const oauthLoaderOutput = findContainingOutput(mainResult.metafile, "packages/ai/dist/auth/oauth/load.js");
 const imageResizeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/image/image-resize.js");
 const configOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/storage/config.js");
-const themeRuntimeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/ui-kit/theme/theme-runtime.js");
 const lazyOutDir = dirname(oauthLoaderOutput);
 
 // These implementations are reached through variable-specifier imports or a
@@ -150,12 +192,6 @@ const lazyEntryPoints = {
 	anthropic: join(aiDistDir, "auth", "oauth", "anthropic.js"),
 	"image-resize-worker": join(codingAgentDistDir, "utils", "image", "image-resize-worker.js"),
 	"openai-chatgpt": join(aiDistDir, "auth", "oauth", "openai-chatgpt.js"),
-	// theme.ts: reached through theme-runtime.ts, which resolves "./theme.js" at
-	// runtime so print/rpc never evaluate chalk / cli-highlight. A variable
-	// specifier cannot be followed by the bundler, so ship the implementation as
-	// its own file beside the chunk that requires it. Without this sidecar the
-	// require throws MODULE_NOT_FOUND and every theme.json load fails.
-	theme: join(codingAgentDistDir, "ui-kit", "theme", "theme.js"),
 };
 
 // Every OAuth flow loaded through importOAuthModule() must have a lazy entry,
@@ -210,17 +246,6 @@ if (dirname(configOutput) !== lazyOutDir) {
 // getExtensionHostPath() resolves the shared host one level above the config chunk.
 if (dirname(dirname(configOutput)) !== bundleDir || !existsSync(join(bundleDir, "extension-entry.js"))) {
 	throw new Error("The extension host entry must be emitted one level above the config chunk");
-}
-// theme-runtime.ts resolves "./theme.js" relative to import.meta.url, so the
-// sidecar must land in the same directory as the chunk carrying it.
-if (dirname(themeRuntimeOutput) !== lazyOutDir) {
-	throw new Error(
-		`theme-runtime.ts (${relative(repoRoot, dirname(themeRuntimeOutput))}) and the theme sidecar (${relative(repoRoot, lazyOutDir)}) must share a directory`,
-	);
-}
-const themeSidecar = resolve(lazyOutDir, "theme.js");
-if (!existsSync(themeSidecar)) {
-	throw new Error("Theme implementation sidecar was not emitted; theme loading would fail at runtime");
 }
 
 const metafiles = [mainResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];

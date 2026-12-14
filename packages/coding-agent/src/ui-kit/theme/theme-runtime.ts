@@ -1,40 +1,35 @@
-/**
- * Sync lazy loader for the theme.ts implementation.
- *
- * Keeps the static import graph of print/rpc free of theme.ts until the first
- * theme is actually loaded, which is what check-cold-path-imports.mjs asserts.
- *
- * Under Node the implementation is a sibling file resolved through require():
- * the build emits a self-contained dist/ui-kit/theme/theme.js, and the bundler
- * emits a theme.js sidecar next to the chunk that carries this module (see
- * scripts/build-coding-agent-bundle.mjs). Any other layout throws a self-
- * explanatory error instead of a bare MODULE_NOT_FOUND.
- */
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { lazyModule, loadSyntaxHighlight, needsEsmPreload } from "../../utils/lazy.ts";
+import type * as ThemeSchema from "./theme-schema.ts";
+import type * as Theme from "./theme.ts";
 
-const require = createRequire(import.meta.url);
+// The resource loader is synchronous. Bundle these in the same graph as the CLI and
+// extensions so they share both the Theme class and the installed JSON validator.
+const loadTheme = lazyModule<typeof Theme>("./theme.js", () => require("./theme.js"), import.meta.url);
+const loadThemeSchema = lazyModule<typeof ThemeSchema>(
+	"./theme-schema.js",
+	() => require("./theme-schema.js"),
+	import.meta.url,
+);
 
-type ThemeModule = typeof import("./theme.ts");
+let cliTheme: typeof Theme | undefined;
 
-let cached: ThemeModule | undefined;
+export function themeRuntime(): typeof Theme {
+	return loadTheme();
+}
 
-/** Load theme.ts on first use (sync). Source (.ts) under bun; dist (.js) under node. */
-export function themeRuntime(): ThemeModule {
-	if (!cached) {
-		const self = fileURLToPath(import.meta.url);
-		const spec = self.endsWith(".ts") ? "./theme.ts" : "./theme.js";
-		try {
-			cached = require(spec) as ThemeModule;
-		} catch (error) {
-			if ((error as { code?: string }).code !== "MODULE_NOT_FOUND") throw error;
-			throw new Error(
-				`Theme implementation not found at ${spec} (resolved against ${self}). ` +
-					"The build must emit a theme.js sidecar beside the chunk that contains theme-runtime; " +
-					"rerun the bundle build.",
-				{ cause: error },
-			);
-		}
+/** The CLI installs validation; SDK callers may supply their own validator. */
+export async function configureCliTheme(): Promise<void> {
+	if (needsEsmPreload) {
+		await Promise.all([
+			loadTheme.preload("theme"),
+			loadThemeSchema.preload("theme-schema"),
+			loadSyntaxHighlight.preload("syntax-highlight"),
+		]);
 	}
-	return cached;
+	cliTheme = loadTheme();
+	cliTheme.setThemeJsonValidator((label, json) => loadThemeSchema().validateThemeJson(label, json));
+}
+
+export function stopThemeWatcher(): void {
+	cliTheme?.stopThemeWatcher();
 }

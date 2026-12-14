@@ -6,7 +6,7 @@
  * definition, so the tool's public shape is unchanged.
  */
 
-import { Container, Text } from "pi-tui";
+import { Container, Text } from "pi-tui/dist/runtime.js";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { CodeHighlighter, getLanguageFromPath, highlightCode } from "../../ui-kit/theme/theme-highlight.ts";

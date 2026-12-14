@@ -1,21 +1,37 @@
 import { createRequire } from "node:module";
 import type * as Diff from "diff";
+import type { createJiti, Jiti } from "jiti";
 import type * as SyntaxHighlight from "./render/syntax-highlight.ts";
-import { isBunBinary, isBundledNode } from "./storage/config.ts";
+import { getBundleEntryUrl, isBunBinary, isBundledNode } from "./storage/config.ts";
+
+export const needsEsmPreload = !isBunBinary && !process.features.require_module;
+let fallback: Jiti | undefined;
 
 /**
  * Synchronous APIs cannot await a dynamic import. Node ESM needs a module-local
  * require, while esbuild and Bun must see a literal require to embed the target.
  * Resolve only on first use and cache successful loads, not failures.
  */
-export function lazyModule<T>(id: string, bundled: () => T, from = import.meta.url): () => T {
+export function lazyModule<T>(id: string, bundled: () => T, from = import.meta.url) {
 	let cached: T | undefined;
-	return () => {
+	const specifier = id.startsWith(".") && from.endsWith(".ts") ? id.replace(/\.js$/, ".ts") : id;
+	function load(): T {
 		if (cached !== undefined) return cached;
-		if (isBundledNode || isBunBinary) return (cached = bundled());
-		const specifier = id.startsWith(".") && from.endsWith(".ts") ? id.replace(/\.js$/, ".ts") : id;
-		return (cached = createRequire(from)(specifier) as T);
+		return (cached = isBundledNode || isBunBinary ? bundled() : (createRequire(from)(specifier) as T));
+	}
+	// With --no-experimental-require-module, populate the same cache before synchronous callers run.
+	load.preload = async (entry: string): Promise<void> => {
+		if (cached !== undefined) return;
+		if (!fallback) {
+			const jiti = createRequire(import.meta.url)("jiti") as { createJiti: typeof createJiti };
+			fallback = jiti.createJiti(import.meta.url, { interopDefault: false, tryNative: true });
+		}
+		const url = isBundledNode
+			? getBundleEntryUrl(entry)
+			: specifier.startsWith(".") ? new URL(specifier, from).href : import.meta.resolve(specifier);
+		cached = await fallback.import<T>(url);
 	};
+	return load;
 }
 
 export const loadDiff = /* @__PURE__ */ lazyModule<typeof Diff>("diff", () => require("diff"));

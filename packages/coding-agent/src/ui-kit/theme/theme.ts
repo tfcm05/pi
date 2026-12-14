@@ -1,25 +1,22 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ThinkingLevel } from "pi-agent-core";
+import type { EditorTheme, MarkdownTheme, SelectListTheme, SettingsListTheme } from "pi-tui";
 import {
 	backgroundAnsi,
 	type Color,
 	colorToOklch,
-	type EditorTheme,
 	foregroundAnsi,
 	getTerminalColorMode,
-	type MarkdownTheme,
 	mixColors,
 	parseColor,
 	type RgbColor,
 	rgbColor,
-	type SelectListTheme,
-	type SettingsListTheme,
 	styleTextWithAnsi,
 	type TerminalColorMode,
 	type TerminalColors,
 	type TextAttributes,
-} from "pi-tui";
+} from "pi-tui/dist/runtime.js";
 import type { TerminalTheme, ThemeAppearance } from "./theme-appearance.ts";
 import chalk from "chalk";
 import { getCustomThemesDir, getThemesDir } from "../../utils/storage/config.ts";

@@ -3,23 +3,27 @@ import * as bundledPiAiCompat from "pi-ai/compat";
 import * as bundledPiAiModels from "pi-ai/models";
 import * as bundledPiAiOauth from "pi-ai/oauth";
 import * as bundledPiAiProviders from "pi-ai/providers/all";
-import * as bundledPiTui from "pi-tui";
+import type * as PiTui from "pi-tui";
 import * as bundledTypebox from "typebox";
-import { lazyModule } from "../../../utils/lazy.ts";
+import { lazyModule, needsEsmPreload } from "../../../utils/lazy.ts";
 import { LEGACY_PACKAGE_SCOPES } from "../../../utils/storage/config.ts";
 import type * as TypeboxTools from "./typebox-tools.ts";
 
+const loadTui = lazyModule<typeof PiTui>("pi-tui", () => require("pi-tui"));
 const loadTypeboxTools = lazyModule<typeof TypeboxTools>(
 	"./typebox-tools.js",
 	() => require("./typebox-tools.js"),
 	import.meta.url,
 );
 
-/** Only the extension's actual imports should evaluate the CLI facade and TypeBox validators. */
-export function createVirtualModules(
-	loadHost: () => object,
-	tools?: { compile: object; value: object },
-): Record<string, object> {
+export async function preloadVirtualModules(): Promise<void> {
+	if (needsEsmPreload) {
+		await Promise.all([loadTui.preload("tui-entry"), loadTypeboxTools.preload("typebox-tools")]);
+	}
+}
+
+/** Only runtime imports should evaluate the CLI facade, interactive TUI or TypeBox validators. */
+export function createVirtualModules(loadHost: () => object): Record<string, object> {
 	let host: object | undefined;
 	const modules: Record<string, object> = {
 		get "pi-coding-agent"() {
@@ -30,13 +34,15 @@ export function createVirtualModules(
 		},
 		typebox: bundledTypebox,
 		get "typebox/compile"() {
-			return (tools ?? loadTypeboxTools()).compile;
+			return loadTypeboxTools().compile;
 		},
 		get "typebox/value"() {
-			return (tools ?? loadTypeboxTools()).value;
+			return loadTypeboxTools().value;
 		},
 		"pi-agent-core": bundledPiAgentCore,
-		"pi-tui": bundledPiTui,
+		get "pi-tui"() {
+			return loadTui();
+		},
 		// The pi-ai root includes the legacy global API for extensions.
 		"pi-ai": bundledPiAiCompat,
 		"pi-ai/compat": bundledPiAiCompat,

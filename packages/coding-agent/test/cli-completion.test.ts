@@ -35,11 +35,15 @@ test("standalone version flags are fast paths, combined flags still get validate
 test("a file extension sees the same host modules in CLI help and the RPC entry", (t) => {
 	const options = isolated(t);
 	const extension = join(options.cwd, "example.ts");
-	writeFileSync(extension, `import { VERSION, SessionManager, type ExtensionAPI } from "pi-coding-agent";
+	writeFileSync(extension, `import { CustomEditor, VERSION, SessionManager, type ExtensionAPI } from "pi-coding-agent";
 		import { SessionManager as Compat } from "pi-coding-agent/compat";
-		import { visibleWidth } from "pi-tui";
+		import { Editor, visibleWidth } from "pi-tui";
+		import { Type } from "typebox";
+		import { Compile } from "typebox/compile";
 		export default function example(pi: ExtensionAPI) {
 			if (SessionManager !== Compat || visibleWidth("pi") !== 2) throw new Error("wrong host");
+			if (!(CustomEditor.prototype instanceof Editor)) throw new Error("duplicate TUI");
+			if (!Compile(Type.String()).Check(VERSION)) throw new Error("missing validator");
 			pi.registerFlag("fixture-flag", { type: "boolean", description: "host-" + VERSION });
 			pi.registerCommand("fixture-command", { description: "host-" + VERSION, handler: async () => {} });
 		}`);
@@ -50,15 +54,18 @@ test("a file extension sees the same host modules in CLI help and the RPC entry"
 	assert.equal(help.status, 0, help.stderr);
 	assert.ok(help.stdout.split("\n").some((line) => line.includes("--fixture-flag") && line.includes(`host-${VERSION}`)));
 	const rpc = fileURLToPath(new URL("../src/rpc-entry.ts", import.meta.url));
-	const result = spawnSync(process.execPath, [...args, rpc, "-e", extension, "--no-session"], {
-		...options, encoding: "utf8", timeout: 15_000, input: '{"type":"get_commands","id":"probe"}\n',
-	});
-	assert.equal(result.status, 0, result.stderr);
-	const response = result.stdout.trim().split("\n").map((line) => JSON.parse(line)).find((row) => row.id === "probe");
-	assert.ok(response?.success, result.stdout);
-	const commands = response.data.commands.filter((command: { name: string }) => command.name === "fixture-command");
-	assert.equal(commands.length, 1);
-	assert.equal(commands[0].description, `host-${VERSION}`);
+	for (const flags of [[], ["--no-experimental-require-module"]]) {
+		const result = spawnSync(process.execPath, [...flags, ...args, rpc, "-e", extension, "--no-session"], {
+			...options, encoding: "utf8", timeout: 15_000, input: '{"type":"get_commands","id":"probe"}\n',
+		});
+		assert.ifError(result.error);
+		assert.equal(result.status, 0, result.stderr);
+		const response = result.stdout.trim().split("\n").map((line) => JSON.parse(line)).find((row) => row.id === "probe");
+		assert.ok(response?.success, result.stdout);
+		const commands = response.data.commands.filter((command: { name: string }) => command.name === "fixture-command");
+		assert.equal(commands.length, 1, result.stderr);
+		assert.equal(commands[0].description, `host-${VERSION}`);
+	}
 });
 
 test("compat main returns to the host on auth help but exits for version", (t) => {

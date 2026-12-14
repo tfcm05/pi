@@ -2,23 +2,16 @@
 import { eastAsianWidth } from "get-east-asian-width";
 import { AnsiCodeTracker, ansiCodeLength, asciiVisibleWidth, extractAnsiCode, updateTrackerFromText } from "./ansi.ts";
 
-// segmenters (shared instance)
-export const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+// The first segmenter initializes ICU. Keep it off the CLI and printable ASCII paths.
+let graphemeSegmenter: Intl.Segmenter | undefined;
+let wordSegmenter: Intl.Segmenter | undefined;
 
-const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
-
-/**
- * Get the shared grapheme segmenter instance.
- */
 export function getGraphemeSegmenter(): Intl.Segmenter {
-	return graphemeSegmenter;
+	return graphemeSegmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
 }
 
-/**
- * Get the shared word segmenter instance.
- */
 export function getWordSegmenter(): Intl.Segmenter {
-	return wordSegmenter;
+	return wordSegmenter ??= new Intl.Segmenter(undefined, { granularity: "word" });
 }
 
 /**
@@ -53,7 +46,8 @@ const markCharRegex = /^\p{Mark}$/v;
 const terminalSpacingMarkRegex =
 	/^(?:[\p{Spacing_Mark}--[\u1734\u302E\u302F]]|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/v;
 
-const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
+let basicEmojiRegex: RegExp | undefined;
+let rgiEmojiRegex: RegExp | undefined;
 
 // Unicode whitespace, matching what `String.prototype.trim` removes.
 const unicodeSpaceRegex = /^\s+$/;
@@ -120,9 +114,13 @@ export function graphemeWidth(segment: string): number {
 		return 0;
 	}
 
-	// Emoji check with pre-filter
-	if (couldBeEmoji(segment) && rgiEmojiRegex.test(segment)) {
-		return 2;
+	// V8 expands the full RGI set into thousands of strings. Flags, keycaps, modifiers,
+	// tags and ZWJ sequences all take at least three UTF-16 units; shorter matches are Basic_Emoji.
+	if (couldBeEmoji(segment)) {
+		const emoji = segment.length <= 2
+			? (basicEmojiRegex ??= /^\p{Basic_Emoji}$/v)
+			: (rgiEmojiRegex ??= /^\p{RGI_Emoji}$/v);
+		if (emoji.test(segment)) return 2;
 	}
 
 	// Get base visible codepoint
@@ -217,7 +215,7 @@ export function visibleWidth(str: string): number {
 
 	// Calculate width
 	let width = 0;
-	for (const { segment } of graphemeSegmenter.segment(clean)) {
+	for (const { segment } of getGraphemeSegmenter().segment(clean)) {
 		width += graphemeWidth(segment);
 	}
 
@@ -257,7 +255,7 @@ export function getGraphemeCellRange(line: string, column: number): GraphemeCell
 		}
 		let textEnd = i;
 		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of graphemeSegmenter.segment(line.slice(i, textEnd))) {
+		for (const { segment } of getGraphemeSegmenter().segment(line.slice(i, textEnd))) {
 			const width = graphemeWidth(segment);
 			if (width > 0 && column >= currentCol && column < currentCol + width) {
 				return { start: currentCol, end: currentCol + width };
@@ -284,7 +282,7 @@ export function getOsc8LinkAtColumn(line: string, column: number): string | unde
 		}
 		let textEnd = i;
 		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of graphemeSegmenter.segment(line.slice(i, textEnd))) {
+		for (const { segment } of getGraphemeSegmenter().segment(line.slice(i, textEnd))) {
 			const width = segment === "\t" ? 3 : graphemeWidth(segment);
 			if (column >= currentCol && column < currentCol + width) return activeUrl;
 			currentCol += width;
@@ -338,7 +336,7 @@ export function getActiveBackgroundAnsi(text: string): string {
 }
 
 export function* graphemeSegments(text: string): Generator<string> {
-	for (const { segment } of graphemeSegmenter.segment(text)) yield segment;
+	for (const { segment } of getGraphemeSegmenter().segment(text)) yield segment;
 }
 
 /** True for a single grapheme that JS `trim()` removes (ASCII space/tab and Unicode spaces such as U+3000). */

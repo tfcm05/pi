@@ -17,6 +17,7 @@ import type {
 	ToolInfo,
 	ToolNamespace,
 } from "../../core/extensions/contract/types.ts";
+import { segmentWords } from "../../shared/text-content.ts";
 import { isRecord } from "../../utils/render/text.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
@@ -40,8 +41,6 @@ export interface ToolSearchMatch {
 export interface ToolRanker {
 	rank(query: string, documents: readonly ToolSearchDocument[], limit: number): ToolSearchMatch[];
 }
-
-const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
 
 const STOP_WORDS: ReadonlySet<string> = new Set([
 	"a",
@@ -87,7 +86,7 @@ export function tokenize(text: string): string[] {
 	// text, such as Chinese written without spaces, goes through it.
 	const words = /^[a-z0-9 ]*$/.test(normalized)
 		? normalized.split(" ")
-		: Array.from(wordSegmenter.segment(normalized), (segment) => (segment.isWordLike ? segment.segment : ""));
+		: Array.from(segmentWords(normalized), (segment) => (segment.isWordLike ? segment.segment : ""));
 	return words
 		.filter((word) => word.length > 0 && !STOP_WORDS.has(word))
 		.map((word) => (/^[a-z0-9]+$/.test(word) ? stem(word) : word));

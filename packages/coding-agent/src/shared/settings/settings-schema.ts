@@ -1,6 +1,11 @@
-import { ModelThinkingLevelSchema } from "../schema/pi-ai-schemas.ts";
+import {
+	type ModelThinkingLevel,
+	ModelThinkingLevelSchema as ModelThinkingLevelJsonSchema,
+} from "pi-ai/providers/model-schema";
 import { type Static, type TSchemaOptions, Type } from "typebox";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
+
+const ModelThinkingLevelSchema = Type.Unsafe<ModelThinkingLevel>(ModelThinkingLevelJsonSchema);
 
 function nonNegativeSafeInteger(options: TSchemaOptions & { default?: number } = {}) {
 	return Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, ...options });

@@ -1,127 +1,124 @@
 /** Immutable, credential-blind models.json snapshot. */
 
 import { readFile } from "node:fs/promises";
+import { ProviderCompatSchema } from "pi-ai/providers/compat-schema";
 import {
+	type ModelCost,
 	ModelCostSchema,
 	ModelInputLimitsSchema,
+	type ModelInputModality,
 	ModelInputModalitySchema,
 	ModelPromptCacheSchema,
-	PartialModelCostSchema,
-	ProviderCompatSchema,
 	ThinkingLevelMapSchema,
-} from "../../shared/schema/pi-ai-schemas.ts";
-import { compile, type ValidationError } from "pi-schema";
-import { type Static, Type } from "typebox";
+} from "pi-ai/providers/model-schema";
+import { openObject, stringRecord } from "pi-ai/providers/schema-builders";
+import {
+	arr,
+	bool,
+	compile,
+	num,
+	opt,
+	type Schema,
+	type Static,
+	str,
+	unknown,
+	type ValidationError,
+	type Validator,
+} from "pi-schema";
 import { normalizePath } from "../../utils/storage/paths.ts";
 import { stripBom } from "../../utils/render/text.ts";
 
-const SamplingParamsSchema = Type.Record(Type.String(), Type.Unknown());
-const SamplingParamsByThinkingLevelSchema = Type.Object(
+// Use pi-ai's open objects and string records directly. Wrapping the shared compat schema
+// in TypeBox optional fields would deep-clone it for each provider, model and override.
+const SamplingParamsSchema = stringRecord(unknown());
+const SamplingParamsByThinkingLevelSchema = openObject(
 	{
-		off: Type.Optional(SamplingParamsSchema),
-		minimal: Type.Optional(SamplingParamsSchema),
-		low: Type.Optional(SamplingParamsSchema),
-		medium: Type.Optional(SamplingParamsSchema),
-		high: Type.Optional(SamplingParamsSchema),
-		xhigh: Type.Optional(SamplingParamsSchema),
-		max: Type.Optional(SamplingParamsSchema),
+		off: opt(SamplingParamsSchema),
+		minimal: opt(SamplingParamsSchema),
+		low: opt(SamplingParamsSchema),
+		medium: opt(SamplingParamsSchema),
+		high: opt(SamplingParamsSchema),
+		xhigh: opt(SamplingParamsSchema),
+		max: opt(SamplingParamsSchema),
 	},
 	{ description: "samplingParams per thinking level, merged over samplingParams." },
 );
 
-const SamplingParamsFieldSchema = Type.Record(Type.String(), Type.Unknown(), {
+const SamplingParamsFieldSchema = stringRecord(unknown(), {
 	description: "Fields merged into every request body. Applies only to OpenAI-compatible APIs.",
 });
-const HeadersSchema = Type.Record(Type.String(), Type.String(), {
-	description: "Request headers. Values resolve like apiKey.",
+const HeadersSchema = stringRecord(str(), { description: "Request headers. Values resolve like apiKey." });
+const requestFields = { headers: opt(HeadersSchema), compat: opt(ProviderCompatSchema) };
+const modelRequestFields = {
+	samplingParams: opt(SamplingParamsFieldSchema),
+	samplingParamsByThinkingLevel: opt(SamplingParamsByThinkingLevelSchema),
+	...requestFields,
+};
+
+// Overrides can change just one rate, but tiers still require every rate.
+const { required: _required, ...partialCost } = ModelCostSchema;
+const PartialModelCostSchema: Schema<Partial<ModelCost>> = partialCost;
+const modelName = opt(str({ minLength: 1, description: "Display name, also matched by --model patterns." }));
+const reasoning = { description: "Whether the model supports thinking." };
+const contextWindow = { exclusiveMinimum: 0, description: "Context window in tokens." };
+const maxTokens = { exclusiveMinimum: 0, description: "Maximum output tokens." };
+
+const ModelDefinitionSchema = openObject({
+	id: str({ minLength: 1, description: "Model ID sent to the API." }),
+	name: modelName,
+	api: opt(str({ minLength: 1, description: "Overrides the provider api." })),
+	baseUrl: opt(str({ minLength: 1, description: "Overrides the provider baseUrl." })),
+	reasoning: opt(bool({ ...reasoning, default: false })),
+	thinkingLevelMap: opt(ThinkingLevelMapSchema),
+	input: opt(arr<ModelInputModality>(ModelInputModalitySchema, { default: ["text"] })),
+	inputLimits: opt(ModelInputLimitsSchema),
+	cost: opt(ModelCostSchema),
+	promptCache: opt(ModelPromptCacheSchema),
+	contextWindow: opt(num({ ...contextWindow, default: 128000 })),
+	maxTokens: opt(num({ ...maxTokens, default: 16384 })),
+	...modelRequestFields,
 });
 
-/** Model fields shared by models entries and modelOverrides entries. Defaults apply only to models entries. */
-const ModelFieldDescriptions = {
-	name: "Display name, also matched by --model patterns.",
-	reasoning: "Whether the model supports thinking.",
-	contextWindow: "Context window in tokens.",
-	maxTokens: "Maximum output tokens.",
-} as const;
-
-const ModelDefinitionSchema = Type.Object({
-	id: Type.String({ minLength: 1, description: "Model ID sent to the API." }),
-	name: Type.Optional(Type.String({ minLength: 1, description: ModelFieldDescriptions.name })),
-	api: Type.Optional(Type.String({ minLength: 1, description: "Overrides the provider api." })),
-	baseUrl: Type.Optional(Type.String({ minLength: 1, description: "Overrides the provider baseUrl." })),
-	reasoning: Type.Optional(Type.Boolean({ default: false, description: ModelFieldDescriptions.reasoning })),
-	thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
-	input: Type.Optional(Type.Array(ModelInputModalitySchema, { default: ["text"] })),
-	inputLimits: Type.Optional(ModelInputLimitsSchema),
-	cost: Type.Optional(ModelCostSchema),
-	promptCache: Type.Optional(ModelPromptCacheSchema),
-	contextWindow: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, default: 128000, description: ModelFieldDescriptions.contextWindow }),
-	),
-	maxTokens: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, default: 16384, description: ModelFieldDescriptions.maxTokens }),
-	),
-	samplingParams: Type.Optional(SamplingParamsFieldSchema),
-	samplingParamsByThinkingLevel: Type.Optional(SamplingParamsByThinkingLevelSchema),
-	headers: Type.Optional(HeadersSchema),
-	compat: Type.Optional(ProviderCompatSchema),
+const ModelOverrideSchema = openObject({
+	name: modelName,
+	reasoning: opt(bool(reasoning)),
+	thinkingLevelMap: opt(ThinkingLevelMapSchema),
+	input: opt(arr(ModelInputModalitySchema)),
+	inputLimits: opt(ModelInputLimitsSchema),
+	cost: opt(PartialModelCostSchema),
+	promptCache: opt(ModelPromptCacheSchema),
+	contextWindow: opt(num(contextWindow)),
+	maxTokens: opt(num(maxTokens)),
+	...modelRequestFields,
 });
 
-const ModelOverrideSchema = Type.Object({
-	name: Type.Optional(Type.String({ minLength: 1, description: ModelFieldDescriptions.name })),
-	reasoning: Type.Optional(Type.Boolean({ description: ModelFieldDescriptions.reasoning })),
-	thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
-	input: Type.Optional(Type.Array(ModelInputModalitySchema)),
-	inputLimits: Type.Optional(ModelInputLimitsSchema),
-	cost: Type.Optional(PartialModelCostSchema),
-	promptCache: Type.Optional(ModelPromptCacheSchema),
-	contextWindow: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, description: ModelFieldDescriptions.contextWindow }),
+const ProviderConfigSchema = openObject({
+	name: opt(str({ minLength: 1, description: "Display name." })),
+	baseUrl: opt(str({ minLength: 1, description: "API base URL. Also applies to the provider's built-in models." })),
+	apiKey: opt(
+		str({ minLength: 1, description: 'Literal key, "$NAME" environment interpolation, or "!command" output.' }),
 	),
-	maxTokens: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: ModelFieldDescriptions.maxTokens })),
-	samplingParams: Type.Optional(SamplingParamsFieldSchema),
-	samplingParamsByThinkingLevel: Type.Optional(SamplingParamsByThinkingLevelSchema),
-	headers: Type.Optional(HeadersSchema),
-	compat: Type.Optional(ProviderCompatSchema),
-});
-
-const ProviderConfigSchema = Type.Object({
-	name: Type.Optional(Type.String({ minLength: 1, description: "Display name." })),
-	baseUrl: Type.Optional(
-		Type.String({ minLength: 1, description: "API base URL. Also applies to the provider's built-in models." }),
-	),
-	apiKey: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description: 'Literal key, "$NAME" environment interpolation, or "!command" output.',
-		}),
-	),
-	api: Type.Optional(
-		Type.String({
+	api: opt(
+		str({
 			minLength: 1,
 			description:
 				'API for the provider\'s models, such as "openai-completions", "openai-responses", "anthropic-messages", or "google-generative-ai".',
 		}),
 	),
-	headers: Type.Optional(HeadersSchema),
-	compat: Type.Optional(ProviderCompatSchema),
-	authHeader: Type.Optional(
-		Type.Boolean({ default: false, description: "Whether to send the resolved API key as Authorization: Bearer." }),
+	...requestFields,
+	authHeader: opt(
+		bool({ default: false, description: "Whether to send the resolved API key as Authorization: Bearer." }),
 	),
-	models: Type.Optional(Type.Array(ModelDefinitionSchema)),
-	modelOverrides: Type.Optional(Type.Record(Type.String(), ModelOverrideSchema)),
+	models: opt(arr(ModelDefinitionSchema)),
+	modelOverrides: opt(stringRecord(ModelOverrideSchema)),
 });
 
-const ModelsConfigProperties = {
-	providers: Type.Record(Type.String(), ProviderConfigSchema),
-};
-
-export const ModelsConfigSchema = Type.Object({
-	$schema: Type.Optional(Type.String()),
-	...ModelsConfigProperties,
+export const ModelsConfigSchema = openObject({
+	$schema: opt(str()),
+	providers: stringRecord(ProviderConfigSchema),
 });
 
-const validateModelsConfig = compile(ModelsConfigSchema);
+let validateModelsConfig: Validator<Static<typeof ModelsConfigSchema>> | undefined;
 
 export type ModelsJsonModel = Static<typeof ModelDefinitionSchema>;
 export type ModelsJsonModelOverride = Static<typeof ModelOverrideSchema>;
@@ -176,6 +173,7 @@ export class ModelConfig {
 			);
 		}
 
+		validateModelsConfig ??= compile(ModelsConfigSchema);
 		if (!validateModelsConfig.check(parsed)) {
 			const errors =
 				validateModelsConfig

@@ -10,7 +10,7 @@ import type { AgentSessionRuntimeDiagnostic } from "./shared/view/diagnostics.ts
 import { isTruthyEnvFlag, setCliAgentEnv } from "./utils/process/env.ts";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "pi-ai";
-import { setCapabilityOverrides, takeProgramResumeToken } from "pi-tui";
+import { setCapabilityOverrides, takeProgramResumeToken } from "pi-tui/dist/runtime.js";
 import chalk from "chalk";
 import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/input/args.ts";
 import {
@@ -72,17 +72,7 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./settings
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/transport/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
-type ThemeApi = typeof import("./ui-kit/theme/theme.ts");
-let themeApi: ThemeApi | undefined;
-
-async function ensureThemeApi(): Promise<ThemeApi> {
-	themeApi ??= await import("./ui-kit/theme/theme.ts");
-	return themeApi;
-}
-
-function stopThemeWatcher(): void {
-	themeApi?.stopThemeWatcher();
-}
+import { configureCliTheme, stopThemeWatcher, themeRuntime } from "./ui-kit/theme/theme-runtime.ts";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/storage/paths.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
@@ -610,9 +600,7 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 
 	// Commands and startup selectors can load user-authored themes before runtime creation.
-	const themeMod = await ensureThemeApi();
-	const { validateThemeJson } = await import("./ui-kit/theme/theme-schema.ts");
-	themeMod.setThemeJsonValidator(validateThemeJson);
+	await configureCliTheme();
 	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
 
 	// Package commands start with a positional word. Normal flag-only starts don't need the config UI.
@@ -935,7 +923,7 @@ export async function main(args: string[], options?: MainOptions) {
 
 	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, stdinContent);
 	time("prepareInitialMessage");
-	themeMod.initTheme(settingsManager.getTheme(), appMode === "interactive");
+	themeRuntime().initTheme(settingsManager.getTheme(), appMode === "interactive");
 	time("initTheme");
 
 	// Show deprecation warnings in interactive mode

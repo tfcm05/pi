@@ -3,7 +3,7 @@
  */
 
 import type { Api, Model } from "pi-ai";
-import { fuzzyFilter } from "pi-tui";
+import { fuzzyFilter } from "pi-tui/dist/runtime.js";
 import chalk from "chalk";
 import { formatNoModelsAvailableMessage } from "../../models/auth/auth-guidance.ts";
 import type { ModelRuntime } from "../../models/routing/model-runtime.ts";

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "pi-tui";
+import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "pi-tui/dist/runtime.js";
 import chalk from "chalk";
 import { readDirEntries } from "../utils/storage/dir.ts";
 import { CONFIG_DIR_NAME, LEGACY_PACKAGE_SCOPES } from "../utils/storage/config.ts";

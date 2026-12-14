@@ -2,7 +2,7 @@
 import { AnsiCodeTracker, ansiCodeLength, extractAnsiCode, extractAnsiCodes, updateTrackerFromText } from "./ansi.ts";
 import {
 	cjkBreakRegex,
-	graphemeSegmenter,
+	getGraphemeSegmenter,
 	graphemeSegments,
 	graphemeWidth,
 	isPrintableAscii,
@@ -405,7 +405,7 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 			}
 			// Segment this non-ANSI portion into graphemes
 			const textPortion = word.slice(i, end);
-			for (const seg of graphemeSegmenter.segment(textPortion)) {
+			for (const seg of getGraphemeSegmenter().segment(textPortion)) {
 				segments.push({ type: "grapheme", value: seg.segment });
 			}
 			i = end;

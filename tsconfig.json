@@ -26,6 +26,7 @@
 			"pi-coding-agent/*": ["./packages/coding-agent/src/*"],
 			"typebox": ["./node_modules/typebox"],
 			"pi-tui": ["./packages/tui/src/index.ts"],
+			"pi-tui/dist/runtime.js": ["./packages/tui/src/runtime.ts"],
 			"pi-tui/*": ["./packages/tui/src/*"]
 		}
 	},

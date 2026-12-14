@@ -6,7 +6,7 @@
  * definition, so the tool's public shape is unchanged.
  */
 
-import { Box, Container, Spacer, Text } from "pi-tui";
+import { Box, Container, Spacer, Text } from "pi-tui/dist/runtime.js";
 import { renderDiff } from "../../ui-kit/diff.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import type { ToolDefinition } from "../tool-protocol.ts";

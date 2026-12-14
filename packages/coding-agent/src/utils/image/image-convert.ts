@@ -1,4 +1,4 @@
-import { getCapabilities, type ImageTranscoder, setImageTranscoder } from "pi-tui";
+import { getCapabilities, type ImageTranscoder, setImageTranscoder } from "pi-tui/dist/runtime.js";
 import { applyExifOrientation } from "./image-resize.ts";
 import { loadPhoton } from "../photon.ts";
 

@@ -7,7 +7,7 @@
  * Nested calls are not separate tool rows because they never reach the model as tool calls.
  */
 
-import { Container, Spacer, Text } from "pi-tui";
+import { Container, Spacer, Text } from "pi-tui/dist/runtime.js";
 import type { ToolDefinition } from "../../core/extensions/contract/types.ts";
 import { getTextOutput, replaceTabs, startToolTimer, str, toolTimerText } from "../../tools/renderers/render-utils.ts";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";

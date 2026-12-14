@@ -29,7 +29,7 @@ import {
 	oklchColor,
 	type RgbColor,
 	rgbColor,
-} from "pi-tui";
+} from "pi-tui/dist/runtime.js";
 import type { ThemeAppearance } from "./theme-appearance.ts";
 import type { ThemeBg, ThemeColor, ThemeToken } from "./theme-tokens.ts";
 

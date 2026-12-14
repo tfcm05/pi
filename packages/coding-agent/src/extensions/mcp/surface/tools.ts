@@ -22,7 +22,7 @@ import {
 	normalizeMcpInputSchema,
 	toLlmContent,
 } from "pi-mcp";
-import { Container, Spacer, Text } from "pi-tui";
+import { Container, Spacer, Text } from "pi-tui/dist/runtime.js";
 import type { TSchema } from "typebox";
 import type {
 	ToolAnnotations,
