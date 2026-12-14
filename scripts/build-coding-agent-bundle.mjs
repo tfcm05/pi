@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,17 +28,18 @@ const syncEntries = {
 	"typebox-tools": join(codingAgentDistDir, "core/extensions/host/typebox-tools.js"),
 	"tui-entry": join(repoRoot, "packages/tui/dist/index.js"),
 };
-const syncPaths = new Map(Object.entries(syncEntries).map(([name, file]) => [file, `../${name}.js`]));
-const undiciImport = "../undici.cjs";
-const syncImports = new Set([...syncPaths.values(), undiciImport]);
+const cjsPackages = ["diff", "hosted-git-info", "semver", "undici", "yaml"];
+const syncPaths = new Map([
+	...Object.entries(syncEntries).map(([name, file]) => [name === "tui-entry" ? "pi-tui" : file, `../${name}.js`]),
+	...cjsPackages.map((name) => [name, `../${name}.cjs`]),
+]);
+const syncImports = new Set(syncPaths.values());
 const syncEntryPlugin = {
 	name: "sync-entries",
 	setup(build) {
-		build.onResolve({ filter: /^(?:\.\/.*\.js|pi-tui|undici)$/ }, ({ kind, path, resolveDir }) => {
-			if (kind !== "require-call") return;
-			if (path === "undici") return { path: undiciImport, external: true };
-			const target = path === "pi-tui" ? syncEntries["tui-entry"] : resolve(resolveDir, path);
-			const entry = syncPaths.get(target);
+		build.onResolve({ filter: /^(?:\.\/.*\.js|[\w-]+)$/ }, ({ kind, path, resolveDir }) => {
+			if (kind !== "require-call" || !resolveDir.startsWith(codingAgentDistDir)) return;
+			const entry = syncPaths.get(path.startsWith(".") ? resolve(resolveDir, path) : path);
 			if (entry) return { path: entry, external: true };
 		});
 	},
@@ -120,20 +121,23 @@ for (const entry of [
 rmSync(bundleDir, { force: true, recursive: true });
 mkdirSync(bundleDir, { recursive: true });
 
-// Keep the CommonJS dependency out of the settings chunk, including on Node without require(ESM).
-const undiciResult = await build({
+// A bundled require defers execution, not loading the containing chunk. Keep each optional
+// package in its own file and use its require entry even on Node without require(ESM).
+const agentRequire = createRequire(join(codingAgentDir, "package.json"));
+const cjsResult = await build({
 	...commonBuildOptions(),
 	banner: undefined,
 	format: "cjs",
-	entryPoints: [createRequire(join(codingAgentDir, "package.json")).resolve("undici")],
-	outfile: join(bundleDir, "undici.cjs"),
+	entryPoints: Object.fromEntries(cjsPackages.map((name) => [name, agentRequire.resolve(name)])),
+	outExtension: { ".js": ".cjs" },
+	outdir: bundleDir,
 });
 const mainResult = await build({
 	...commonBuildOptions(),
 	entryNames: "[name]",
 	entryPoints: {
 		...syncEntries,
-		"cli-runtime": join(codingAgentDistDir, "cli.js"),
+		cli: join(codingAgentDistDir, "cli.js"),
 		index: join(codingAgentDistDir, "index.js"),
 		"rpc-entry": join(codingAgentDistDir, "rpc-entry.js"),
 		// Give the synchronous extension resolver a stable filename. Build it in this
@@ -231,19 +235,11 @@ if (dirname(dirname(configOutput)) !== bundleDir || !existsSync(join(bundleDir, 
 	throw new Error("The extension host entry must be emitted one level above the config chunk");
 }
 
-const metafiles = [mainResult.metafile, undiciResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
+const metafiles = [mainResult.metafile, cjsResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
 validateExternalImports(metafiles);
-const cliLauncher = `#!/usr/bin/env node
-import { createRequire, enableCompileCache } from "node:module";
-
-enableCompileCache();
-const require = createRequire(import.meta.url);
-require("./cli-runtime.js");
-`;
-writeFileSync(join(bundleDir, "cli.js"), cliLauncher);
 chmodSync(join(bundleDir, "cli.js"), 0o755);
 chmodSync(join(bundleDir, "rpc-entry.js"), 0o755);
 
-const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size + 1;
-const mib = (outputBytes(metafiles) + cliLauncher.length) / (1024 * 1024);
+const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size;
+const mib = outputBytes(metafiles) / (1024 * 1024);
 console.log(`Built ${relative(repoRoot, bundleDir)} (${files} files, ${mib.toFixed(1)} MiB)`);

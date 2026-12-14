@@ -10,7 +10,7 @@ async function runFullCli(): Promise<void> {
 		process.exit(2);
 	}
 
-	// Match the bundled Node launcher's cache in source mode, without affecting SDK imports.
+	// Enable caching before loading the CLI graph, without affecting SDK imports.
 	nodeModule.enableCompileCache?.();
 	const { printStaticMetadata } = await import("./cli/commands/setup.ts");
 	if (!worker && !isTruthyEnvFlag(process.env.PI_PERF_PROBE) && printStaticMetadata(args)) return;
