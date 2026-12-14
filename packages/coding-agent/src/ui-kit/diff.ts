@@ -1,4 +1,4 @@
-import * as Diff from "diff";
+import { loadDiff } from "../utils/lazy.ts";
 import { theme } from "./theme/theme-access.ts";
 
 /**
@@ -33,7 +33,7 @@ function renderIntraLineDiff(oldContent: string, newContent: string): { removedL
 	}
 
 	const commonIndent = oldContent.slice(0, commonIndentLength);
-	const wordDiff = Diff.diffWords(oldContent.slice(commonIndentLength), newContent.slice(commonIndentLength));
+	const wordDiff = loadDiff().diffWords(oldContent.slice(commonIndentLength), newContent.slice(commonIndentLength));
 	let removedLine = commonIndent;
 	let addedLine = commonIndent;
 	let isFirstRemoved = true;

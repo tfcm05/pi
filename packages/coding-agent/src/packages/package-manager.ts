@@ -24,8 +24,8 @@ function getEnv(): NodeJS.ProcessEnv {
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import ignore from "ignore";
-
-import { gt, maxSatisfying, rcompare, satisfies, valid, validRange } from "semver";
+import type * as Semver from "semver";
+import { lazyModule } from "../utils/lazy.ts";
 import { CONFIG_DIR_NAME } from "../utils/storage/config.ts";
 import { type ChildProcess, type ChildProcessByStdio, spawn, spawnSync } from "node:child_process";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
@@ -44,14 +44,7 @@ const NETWORK_TIMEOUT_MS = 10000;
 const UPDATE_CHECK_CONCURRENCY = 4;
 const GIT_UPDATE_CONCURRENCY = 4;
 
-
-function isExactNpmVersion(version: string | undefined): boolean {
-	return valid(version ?? "") !== null;
-}
-
-function getNpmVersionRange(version: string | undefined): string | undefined {
-	return version ? (validRange(version) ?? undefined) : undefined;
-}
+const loadSemver = lazyModule<typeof Semver>("semver", () => require("semver"));
 
 /** Provenance of a resolved package resource, aliased to the `shared/` declaration. */
 export type PathMetadata = SourcePathMetadata;
@@ -654,7 +647,7 @@ export class DefaultPackageManager implements PackageManager {
 
 		try {
 			const targetVersion = await this.getLatestNpmVersion(source.version ? source.spec : source.name, source.range);
-			return gt(targetVersion, installedVersion);
+			return loadSemver().gt(targetVersion, installedVersion);
 		} catch {
 			// Preserve existing update behavior when version lookup fails.
 			return true;
@@ -948,13 +941,14 @@ export class DefaultPackageManager implements PackageManager {
 		if (source.startsWith("npm:")) {
 			const spec = source.slice("npm:".length).trim();
 			const { name, version } = this.parseNpmSpec(spec);
+			const semver = version ? loadSemver() : undefined;
 			return {
 				type: "npm",
 				spec,
 				name,
 				version,
-				range: getNpmVersionRange(version),
-				pinned: isExactNpmVersion(version),
+				range: semver?.validRange(version) ?? undefined,
+				pinned: semver?.valid(version) != null,
 			};
 		}
 
@@ -976,7 +970,7 @@ export class DefaultPackageManager implements PackageManager {
 		if (!installedVersion) {
 			return false;
 		}
-		return source.range ? satisfies(installedVersion, source.range) : true;
+		return source.range ? loadSemver().satisfies(installedVersion, source.range) : true;
 	}
 
 	private async npmHasAvailableUpdate(source: NpmSource, installedPath: string): Promise<boolean> {
@@ -991,7 +985,7 @@ export class DefaultPackageManager implements PackageManager {
 
 		try {
 			const targetVersion = await this.getLatestNpmVersion(source.version ? source.spec : source.name, source.range);
-			return gt(targetVersion, installedVersion);
+			return loadSemver().gt(targetVersion, installedVersion);
 		} catch {
 			return false;
 		}
@@ -1024,7 +1018,8 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		if (Array.isArray(parsed)) {
 			const versions = parsed.filter((value): value is string => typeof value === "string" && value.length > 0);
-			const latest = range ? maxSatisfying(versions, range) : [...versions].sort(rcompare)[0];
+			const { maxSatisfying, rcompare } = loadSemver();
+			const latest = range ? maxSatisfying(versions, range) : versions.sort(rcompare)[0];
 			if (latest) return latest;
 		}
 		throw new Error("Unexpected response from npm view");

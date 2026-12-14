@@ -2,9 +2,10 @@
  * Shared diff computation utilities for the edit and similar tools.
  */
 
-import * as Diff from "diff";
+import type { ChangeObject, StructuredPatchHunk } from "diff";
 import { constants } from "fs";
 import { access, readFile } from "fs/promises";
+import { loadDiff } from "../../utils/lazy.ts";
 import { splitBom } from "../../utils/render/text.ts";
 import { resolveToCwd } from "./path-utils.ts";
 
@@ -407,6 +408,7 @@ export function applyEditsToNormalizedContent(
 
 /** Generate a standard unified patch. */
 export function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines = 4): string {
+	const Diff = loadDiff();
 	return Diff.createTwoFilesPatch(path, path, oldContent, newContent, undefined, undefined, {
 		context: contextLines,
 		headerOptions: Diff.FILE_HEADERS_ONLY,
@@ -424,7 +426,7 @@ export function generateDiffString(
 ): { diff: string; firstChangedLine: number | undefined } {
 	const lineNumWidth = String(Math.max(countLines(oldContent), countLines(newContent))).length;
 	const { output, firstChangedLine } = formatDisplayDiff(
-		Diff.diffLines(oldContent, newContent),
+		loadDiff().diffLines(oldContent, newContent),
 		1,
 		1,
 		lineNumWidth,
@@ -448,7 +450,7 @@ function countLineFeeds(text: string, start: number, end: number): number {
 
 /** Format jsdiff line parts as display diff lines, numbering from the given 1-based old and new lines. */
 function formatDisplayDiff(
-	parts: Diff.ChangeObject<string>[],
+	parts: ChangeObject<string>[],
 	oldStartLine: number,
 	newStartLine: number,
 	lineNumWidth: number,
@@ -593,10 +595,11 @@ export function generateEditDiff(
 	replacements: TextReplacement[],
 	contextLines = 4,
 ): EditDiff {
+	const Diff = loadDiff();
 	const lineNumWidth = String(Math.max(countLines(baseContent), countLines(newContent))).length;
 	const skipMarker = ` ${"".padStart(lineNumWidth, " ")} ...`;
 	const output: string[] = [];
-	const hunks: Diff.StructuredPatchHunk[] = [];
+	const hunks: StructuredPatchHunk[] = [];
 	let firstChangedLine: number | undefined;
 	for (const window of getDiffWindows(baseContent, replacements)) {
 		const oldText = baseContent.slice(window.oldStart, window.oldEnd);

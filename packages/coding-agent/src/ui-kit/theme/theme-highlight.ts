@@ -1,17 +1,21 @@
-/**
- * Syntax highlight helpers for tool renderers.
- * Uses theme-access (cold-path safe) instead of importing theme.ts.
- */
-import { getHighlightLanguageCount, highlight, supportsLanguage } from "../../utils/render/syntax-highlight.ts";
-import { theme, type Theme } from "./theme-access.ts";
+/** Shared by Markdown and tool renderers without importing the theme implementation. */
+import { loadSyntaxHighlight } from "../../utils/lazy.ts";
 import { readGlobalTheme } from "./theme-global.ts";
+import type { ThemeColor } from "./theme-tokens.ts";
+
+interface CodeTheme {
+	fg(color: ThemeColor, text: string): string;
+	italic(text: string): string;
+	bold(text: string): string;
+	underline(text: string): string;
+}
 
 type CliHighlightTheme = Record<string, (s: string) => string>;
 
-let cachedHighlightThemeFor: Theme | undefined;
+let cachedHighlightThemeFor: CodeTheme | undefined;
 let cachedCliHighlightTheme: CliHighlightTheme | undefined;
 
-function buildCliHighlightTheme(t: Theme): CliHighlightTheme {
+function buildCliHighlightTheme(t: CodeTheme): CliHighlightTheme {
 	return {
 		keyword: (s: string) => t.fg("syntaxKeyword", s),
 		built_in: (s: string) => t.fg("syntaxType", s),
@@ -42,7 +46,7 @@ function buildCliHighlightTheme(t: Theme): CliHighlightTheme {
 	};
 }
 
-function getCliHighlightTheme(t: Theme): CliHighlightTheme {
+function getCliHighlightTheme(t: CodeTheme): CliHighlightTheme {
 	if (cachedHighlightThemeFor !== t || !cachedCliHighlightTheme) {
 		cachedHighlightThemeFor = t;
 		cachedCliHighlightTheme = buildCliHighlightTheme(t);
@@ -55,20 +59,19 @@ function getCliHighlightTheme(t: Theme): CliHighlightTheme {
  * Returns array of highlighted lines.
  */
 export function highlightCode(code: string, lang?: string): string[] {
-	const validLang = lang && supportsLanguage(lang) ? lang : undefined;
-	if (!validLang) {
-		return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
+	const theme = readGlobalTheme<CodeTheme>();
+	if (!theme) throw new Error("Theme not initialized. Call initTheme() first.");
+	// Avoid auto-detecting prose as code or asking highlight.js to log unknown languages.
+	const syntax = lang ? loadSyntaxHighlight() : undefined;
+	if (lang && syntax?.supportsLanguage(lang)) {
+		try {
+			const options = { language: lang, ignoreIllegals: true, theme: getCliHighlightTheme(theme) };
+			return syntax.highlight(code, options).split("\n");
+		} catch {
+			// Invalid snippets fall back to the same style as plaintext.
+		}
 	}
-	const opts = {
-		language: validLang,
-		ignoreIllegals: true,
-		theme: getCliHighlightTheme(theme),
-	};
-	try {
-		return highlight(code, opts).split("\n");
-	} catch {
-		return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
-	}
+	return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
 }
 
 /**
@@ -156,7 +159,7 @@ export class CodeHighlighter {
 		| {
 				code: string;
 				lang: string | undefined;
-				theme: Theme | undefined;
+				theme: CodeTheme | undefined;
 				languageCount: number;
 				lines: readonly string[];
 		  }
@@ -165,8 +168,8 @@ export class CodeHighlighter {
 	/** Like {@link highlightCode}. The result is shared with later calls, so callers must not modify it. */
 	highlight(code: string, lang: string | undefined): readonly string[] {
 		// Renderers cannot tell a theme change from any other redraw, so the highlighter checks what its result depends on.
-		const currentTheme = readGlobalTheme<Theme>();
-		const languageCount = getHighlightLanguageCount();
+		const currentTheme = readGlobalTheme<CodeTheme>();
+		const languageCount = lang ? loadSyntaxHighlight().getHighlightLanguageCount() : 0;
 		const last = this.last;
 		if (
 			last?.code === code &&

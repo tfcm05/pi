@@ -1,4 +1,7 @@
-import hostedGitInfo from "hosted-git-info";
+import type HostedGitInfo from "hosted-git-info";
+import { lazyModule } from "./lazy.ts";
+
+const loadHostedGitInfo = lazyModule<typeof HostedGitInfo>("hosted-git-info", () => require("hosted-git-info"));
 
 /**
  * Parsed git URL information.
@@ -179,6 +182,7 @@ export function parseGitUrl(source: string): GitSource | null {
 	}
 
 	const split = splitRef(url);
+	const hostedGitInfo = loadHostedGitInfo();
 
 	const hostedCandidates = [split.ref ? `${split.repo}#${split.ref}` : undefined, url].filter(
 		(value): value is string => Boolean(value),

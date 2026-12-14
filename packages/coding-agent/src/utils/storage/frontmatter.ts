@@ -1,5 +1,8 @@
-import { parse } from "yaml";
+import type * as Yaml from "yaml";
+import { lazyModule } from "../lazy.ts";
 import { stripBom } from "../render/text.ts";
+
+const loadYaml = lazyModule<typeof Yaml>("yaml", () => require("yaml"));
 
 type ParsedFrontmatter<T extends Record<string, unknown>> = {
 	frontmatter: T;
@@ -33,7 +36,7 @@ export const parseFrontmatter = <T extends Record<string, unknown> = Record<stri
 	if (!yamlString) {
 		return { frontmatter: {} as T, body };
 	}
-	const parsed = parse(yamlString);
+	const parsed = loadYaml().parse(yamlString);
 	return { frontmatter: (parsed ?? {}) as T, body };
 };
 

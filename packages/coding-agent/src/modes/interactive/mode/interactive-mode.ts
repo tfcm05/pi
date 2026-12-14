@@ -69,10 +69,7 @@ import type { SourceInfo } from "../../../shared/view/source-info.ts";
 
 import { parseGitUrl } from "../../../utils/git.ts";
 import { ensurePngTranscoder } from "../../../utils/image/image-convert.ts";
-
-
-
-import { loadAllHighlightLanguages } from "../../../utils/render/syntax-highlight.ts";
+import { loadSyntaxHighlight } from "../../../utils/lazy.ts";
 import { ensureTool } from "../../../utils/tools-manager.ts";
 import { createChatViewport } from "../view/chat-viewport.ts";
 
@@ -878,7 +875,7 @@ export class InteractiveMode {
 
 		// Flush the completed startup state before loading the remaining syntax grammars.
 		this.ui.renderNow();
-		void loadAllHighlightLanguages().then(() => {
+		void loadSyntaxHighlight().loadAllHighlightLanguages().then(() => {
 			if (!this.isInitialized) return;
 			this.ui.invalidate();
 			this.ui.requestRender();
