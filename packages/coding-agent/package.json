@@ -45,7 +45,6 @@
 	},
 	"dependencies": {
 		"@silvia-odwyer/photon-node": "0.3.4",
-		"brace-expansion": "5.0.12",
 		"chalk": "6.0.0",
 		"diff": "8.0.4",
 		"highlight.js": "10.7.3",
@@ -67,15 +66,11 @@
 		"undici": "8.12.4",
 		"yaml": "2.9.0"
 	},
-	"overrides": {
-		"protobufjs": "7.6.6"
-	},
 	"devDependencies": {
 		"@types/hosted-git-info": "3.0.5",
 		"@types/node": "22.19.19",
 		"@types/proper-lockfile": "4.1.4",
-		"@types/semver": "7.7.1",
-		"marked": "18.0.11"
+		"@types/semver": "7.7.1"
 	},
 	"keywords": [
 		"coding-agent",
