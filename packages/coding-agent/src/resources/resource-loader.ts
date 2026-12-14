@@ -14,7 +14,6 @@ import { canonicalizePath, isLocalPath, isUnderPath, resolvePath } from "../util
 import { stripBom } from "../utils/render/text.ts";
 import { createEventBus, type EventBus } from "../utils/event-bus.ts";
 import {
-	clearExtensionCache,
 	createExtensionRuntime,
 	loadExtensionFromFactory,
 	loadExtensionsCached,
@@ -368,7 +367,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private resourceMetadataByPath: Map<string, PathMetadata>;
 	private lastPromptPaths: string[];
 	private lastThemePaths: string[];
-	private loaded: boolean;
 
 	constructor(options: DefaultResourceLoaderOptions) {
 		this.cwd = resolvePath(options.cwd);
@@ -421,7 +419,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.resourceMetadataByPath = new Map();
 		this.lastPromptPaths = [];
 		this.lastThemePaths = [];
-		this.loaded = false;
 	}
 
 	getExtensions(): LoadExtensionsResult {
@@ -510,10 +507,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 	async reload(options?: ResourceLoaderReloadOptions): Promise<void> {
 		resetTimings("extensions");
-
-		if (this.loaded) {
-			clearExtensionCache();
-		}
 
 		let preTrustExtensions: LoadExtensionsResult | undefined;
 		if (options?.resolveProjectTrust) {
@@ -673,7 +666,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.appendSystemPromptSourcePaths = appendSources
 			.filter((source) => existsSync(source))
 			.map((source) => resolvePath(source));
-		this.loaded = true;
 	}
 
 	private async loadCurrentExtensionSet(options: { includeInlineFactories: boolean }): Promise<LoadExtensionsResult> {

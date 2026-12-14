@@ -259,7 +259,7 @@ static napi_value init(napi_env env, napi_value exports) {
 		napi_callback cb;
 	} fns[] = {
 		{ "closeFd", napi_close_fd },
-			{ "reply", napi_reply },
+		{ "reply", napi_reply },
 		{ "notify", napi_notify },
 		{ "dup", napi_dup },
 		{ "dup2", napi_dup2 },
@@ -282,7 +282,10 @@ static napi_value init(napi_env env, napi_value exports) {
 	napi_set_named_property(env, exports, "OP_PING", op_ping);
 	napi_set_named_property(env, exports, "OP_INTERRUPT", op_interrupt);
 	napi_set_named_property(env, exports, "OP_WINCH", op_winch);
+	napi_value busy;
+	napi_create_int32(env, PI_REPLY_BUSY, &busy);
+	napi_set_named_property(env, exports, "REPLY_BUSY", busy);
 	return exports;
 }
 
-NAPI_MODULE(pi_daemon_sock, init)
+NAPI_MODULE(pi_daemon_sock, init);

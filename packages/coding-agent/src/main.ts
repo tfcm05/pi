@@ -7,7 +7,7 @@
 
 
 import type { AgentSessionRuntimeDiagnostic } from "./shared/view/diagnostics.ts";
-import { isTruthyEnvFlag } from "./utils/process/env.ts";
+import { isTruthyEnvFlag, setCliAgentEnv } from "./utils/process/env.ts";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "pi-ai";
 import { setCapabilityOverrides, takeProgramResumeToken } from "pi-tui";
@@ -576,8 +576,7 @@ async function promptForMissingSessionCwd(
 export function setupCli(hostProvider: () => Promise<object>, title = APP_NAME): void {
 	setExtensionHostProvider(hostProvider);
 	process.title = title;
-	process.env.PI_CODING_AGENT = "true";
-	process.env.AI_AGENT = "pi";
+	setCliAgentEnv();
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
 	// Auth commands may contact providers before settings are loaded.
 	configureHttpDispatcher();

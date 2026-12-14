@@ -17,7 +17,7 @@ import {
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { after, before, test } from "node:test";
 
@@ -332,12 +332,85 @@ test("a command issued while the daemon is still starting execs and does not han
 test("explicit pi daemon start waits until ready", async () => {
 	const dir = testDir("start-waits");
 	try {
-		const started = await runStub(dir, ["daemon", "start"], { timeoutMs: 15000 });
+		const marker = join(dir, "worker-ready");
+		const started = await runStub(dir, ["daemon", "start"], { env: { PI_TEST_START_MARKER: marker } });
 		assert.equal(started.code, 0, started.stderr);
 		assert.match(started.stdout, /已启动 pid=/);
+		assert.ok(existsSync(marker), "start returned before the worker finished booting");
+		const pid = Number(readFileSync(marker, "utf8"));
+		for (const args of [["one", "two words"], ["three"]]) {
+			const run = await runStub(dir, args, { env: { PI_DAEMON: "1", AI_AGENT: "parent", PI_CODING_AGENT: "0" } });
+			assert.equal(run.code, 0, run.stderr);
+			const result = JSON.parse(run.stdout);
+			assert.equal(result.pid, pid);
+			assert.deepEqual(result.processArgs, args);
+			assert.equal(result.agent, "pi");
+			assert.equal(result.codingAgent, "true");
+		}
 		const status = await runStub(dir, ["daemon", "status"]);
 		assert.equal(status.code, 0, status.stderr);
 		assert.match(status.stdout, /运行中 pid=/);
+	} finally {
+		await stopDaemon(dir);
+	}
+});
+
+test("file extensions reuse only a matching worker without leaked listeners or timers", async () => {
+	const dir = testDir("extension-isolation");
+	const project = join(dir, "other");
+	mkdirSync(project);
+	const entry = join(dir, "probe.ts");
+	const marker = join(dir, "state");
+	const env = {
+		PI_DAEMON: "1",
+		PI_REAL_BIN: join(pkgDir, "src/cli.ts"),
+		PI_CODING_AGENT_DIR: join(dir, "agent"),
+		PI_DAEMON_SOCK: join(dir, "daemon.sock"),
+		HOME: dir,
+		XDG_RUNTIME_DIR: join(dir, "runtime"),
+		PI_OFFLINE: "1",
+		NODE_OPTIONS: `--import=${pathToFileURL(join(pkgDir, "src/experimental/source-resolver.ts")).href}`,
+	};
+	writeFileSync(entry, `
+		import { writeFileSync } from "node:fs";
+		const previous = process.listenerCount("pi-test-listener");
+		if (process.env.PI_TEST_FOO === "dirty") process.on("pi-test-listener", () => {});
+		if (process.env.PI_TEST_FOO === "timer") setInterval(() => {}, 60000);
+		const snapshot = { cwd: process.cwd(), value: process.env.PI_TEST_FOO, pid: process.pid, previous };
+		export default () => writeFileSync(${JSON.stringify(marker)}, JSON.stringify(snapshot));
+	`);
+	try {
+		const start = await runStub(dir, ["daemon", "start"], { env });
+		assert.equal(start.code, 0, start.stderr);
+		const probe = async (cwd: string, value: string, ...args: string[]): Promise<number> => {
+			await waitForDaemon(dir);
+			rmSync(marker, { force: true });
+			const result = await runStub(cwd, ["--help", "-e", entry, ...args], { env: { ...env, PI_TEST_FOO: value } });
+			assert.equal(result.code, 0, result.stderr);
+			const state = JSON.parse(readFileSync(marker, "utf8"));
+			assert.equal(state.cwd, realpathSync(cwd));
+			assert.equal(state.value, value);
+			assert.equal(state.previous, 0, "a process listener escaped its request");
+			return state.pid;
+		};
+		const first = await probe(dir, "one");
+		assert.equal(await probe(dir, "one"), first, "a clean, matching worker should stay warm");
+		assert.notEqual(await probe(dir, "two"), first);
+		assert.notEqual(await probe(dir, "clean"), await probe(project, "clean"));
+		assert.notEqual(await probe(dir, "args"), await probe(dir, "args", "--no-session"));
+		assert.notEqual(await probe(dir, "dirty"), await probe(dir, "dirty"));
+		assert.notEqual(await probe(dir, "timer"), await probe(dir, "timer"));
+	} finally {
+		await stopDaemon(dir);
+	}
+});
+
+test("daemon start reports a worker that fails before readiness", async () => {
+	const dir = testDir("start-worker-fails");
+	try {
+		const result = await runStub(dir, ["daemon", "start"], { env: { PI_NODE: "/bin/false" }, timeoutMs: 3000 });
+		assert.notEqual(result.code, 0, result.stdout);
+		assert.equal((await runStub(dir, ["daemon", "status"])).code, 1);
 	} finally {
 		await stopDaemon(dir);
 	}
@@ -571,9 +644,34 @@ test("a client that connects and sends nothing does not stall the daemon", async
 		const started = Date.now();
 		const result = await runStub(dir, ["two"], { env: { PI_DAEMON: "1" }, timeoutMs: 15000 });
 		assert.equal(result.code, 0, result.stderr);
-		assert.ok(Date.now() - started < 8000, "an answered request must not wait for idle peers");
+		assert.ok(Date.now() - started < 650, "idle peers must not serialize their read timeouts");
 	} finally {
 		for (const socket of sockets) socket.destroy();
+		await stopDaemon(dir);
+	}
+});
+
+test("an incomplete client header expires without holding up a healthy request", async () => {
+	const dir = testDir("partial-header");
+	const start = await runStub(dir, ["daemon", "start"]);
+	assert.equal(start.code, 0, start.stderr);
+	const socket = connect({ path: join(dir, "daemon.sock") });
+	try {
+		const closed = new Promise<void>((resolve, reject) => {
+			socket.once("close", () => resolve());
+			socket.once("error", reject);
+		});
+		socket.write(Buffer.alloc(1));
+		const status = await runStub(dir, ["daemon", "status"], { timeoutMs: 1500 });
+		assert.equal(status.code, 0, status.stderr);
+		const timeout = setTimeout(() => socket.destroy(new Error("incomplete frame did not expire")), 1500);
+		try {
+			await closed;
+		} finally {
+			clearTimeout(timeout);
+		}
+	} finally {
+		socket.destroy();
 		await stopDaemon(dir);
 	}
 });

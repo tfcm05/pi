@@ -436,7 +436,7 @@ int pi_listen_unix(const char *path, char *err, size_t errlen) {
 		return set_errf(err, errlen, "cannot stat socket", path);
 	}
 
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (fd < 0) return set_errf(err, errlen, "socket", NULL);
 
 	struct sockaddr_un addr;
@@ -505,20 +505,19 @@ static int send_all(int fd, const void *buf, size_t len) {
 	return 0;
 }
 
-static int read_all(int fd, void *buf, size_t len) {
-	char *p = buf;
-	while (len > 0) {
-		ssize_t n = read(fd, p, len);
+static int read_remaining(int fd, unsigned char *buf, size_t len, size_t *offset, int flags) {
+	while (*offset < len) {
+		ssize_t n = recv(fd, buf + *offset, len - *offset, flags);
 		if (n < 0) {
 			if (errno == EINTR) continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
 			return -1;
 		}
 		if (n == 0) {
 			errno = ECONNRESET;
 			return -1;
 		}
-		p += n;
-		len -= (size_t)n;
+		*offset += (size_t)n;
 	}
 	return 0;
 }
@@ -755,17 +754,14 @@ int pi_frame_send(int fd, const pi_frame *frame, char *err, size_t errlen) {
 	return 0;
 }
 
-int pi_frame_recv(int fd, int timeout_ms, pi_frame *frame, char *err, size_t errlen) {
+/* Only the initial recvmsg takes ownership of SCM_RIGHTS. Never read ahead
+ * into the interrupt or window-change frames that belong to the worker. */
+static int recv_first(int fd, pi_frame_reader *reader, int flags, char *err, size_t errlen) {
+	pi_frame *frame = &reader->frame;
 	pi_frame_init(frame);
-	if (timeout_ms >= 0) {
-		int pr = poll_fd(fd, timeout_ms, err, errlen);
-		if (pr != 0) return pr;
-	}
-
-	unsigned char header[16];
 	unsigned char cmsgbuf[CMSG_SPACE(sizeof(int) * PI_MAX_FRAME_FDS)];
 	memset(cmsgbuf, 0, sizeof(cmsgbuf));
-	struct iovec iov = { .iov_base = header, .iov_len = sizeof(header) };
+	struct iovec iov = { .iov_base = reader->header, .iov_len = sizeof(reader->header) };
 	struct msghdr msg;
 	memset(&msg, 0, sizeof(msg));
 	msg.msg_iov = &iov;
@@ -775,8 +771,9 @@ int pi_frame_recv(int fd, int timeout_ms, pi_frame *frame, char *err, size_t err
 
 	ssize_t n;
 	do {
-		n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+		n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | flags);
 	} while (n < 0 && errno == EINTR);
+	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
 	if (n < 0) return set_errf(err, errlen, "recvmsg", NULL);
 	if (n == 0) {
 		if (err && errlen) err[0] = '\0';
@@ -799,54 +796,60 @@ int pi_frame_recv(int fd, int timeout_ms, pi_frame *frame, char *err, size_t err
 		close_fd_list(fds, nfd);
 		return set_err(err, errlen, "truncated fd message");
 	}
-	if ((size_t)n < sizeof(header) && read_all(fd, header + n, sizeof(header) - (size_t)n) != 0) {
-		close_fd_list(fds, nfd);
-		return set_err(err, errlen, "read frame header");
-	}
-
-	uint32_t len = get_u32(header + 0);
-	uint32_t magic = get_u32(header + 4);
-	uint32_t proto = get_u32(header + 8);
-	uint32_t op = get_u32(header + 12);
-	if (magic != PI_DAEMON_MAGIC) {
-		close_fd_list(fds, nfd);
-		return set_err(err, errlen, "invalid daemon protocol magic");
-	}
-	if (proto != PI_DAEMON_PROTO) {
-		close_fd_list(fds, nfd);
-		return set_err(err, errlen, "unsupported daemon protocol version");
-	}
-	if (len > PI_MAX_PAYLOAD) {
-		close_fd_list(fds, nfd);
-		return set_err(err, errlen, "frame payload is too large");
-	}
-	if (len == 0 && op == PI_OP_RUN) {
-		close_fd_list(fds, nfd);
-		return set_err(err, errlen, "run frame has no payload");
-	}
-
-	unsigned char *payload = NULL;
-	if (len > 0) {
-		payload = malloc(len);
-		if (!payload) {
-			close_fd_list(fds, nfd);
-			return set_err(err, errlen, "out of memory");
-		}
-		if (read_all(fd, payload, len) != 0) {
-			free(payload);
-			close_fd_list(fds, nfd);
-			return set_err(err, errlen, "read frame payload");
-		}
-	}
-
-	frame->op = op;
-	frame->payload = payload;
-	frame->payload_len = len;
+	reader->header_read = (size_t)n;
 	if (nfd > 0) frame->stdin_fd = fds[0];
 	if (nfd > 1) frame->stdout_fd = fds[1];
 	if (nfd > 2) frame->stderr_fd = fds[2];
 	if (nfd > 3) frame->client_fd = fds[3];
 	return 0;
+}
+
+static int read_frame(int fd, pi_frame_reader *reader, int from_client, char *err, size_t errlen) {
+	const int flags = from_client ? MSG_DONTWAIT : 0;
+	pi_frame *frame = &reader->frame;
+	if (!reader->header_read) {
+		int rc = recv_first(fd, reader, flags, err, errlen);
+		if (rc != 0) return rc;
+	}
+	if (!frame->payload) {
+		unsigned char *header = reader->header;
+		int rc = read_remaining(fd, header, sizeof(reader->header), &reader->header_read, flags);
+		if (rc != 0) return rc == -2 ? rc : set_err(err, errlen, "read frame header");
+		if (get_u32(header + 4) != PI_DAEMON_MAGIC) return set_err(err, errlen, "invalid daemon protocol magic");
+		if (get_u32(header + 8) != PI_DAEMON_PROTO) return set_err(err, errlen, "unsupported daemon protocol version");
+		frame->op = get_u32(header + 12);
+		frame->payload_len = get_u32(header);
+		if (frame->payload_len > PI_MAX_PAYLOAD) return set_err(err, errlen, "frame payload is too large");
+		if (from_client) {
+			/* Reject invalid envelopes before allocating a payload for a pending client. */
+			if (frame->op == PI_OP_RUN) {
+				if (frame->stderr_fd < 0 || frame->client_fd >= 0) return set_err(err, errlen, "expected three stdio fds");
+			} else if ((frame->op != PI_OP_PING && frame->op != PI_OP_STOP) || frame->stdin_fd >= 0 || frame->payload_len) {
+				return set_err(err, errlen, "invalid daemon request");
+			}
+		}
+		if (!frame->payload_len) {
+			if (frame->op == PI_OP_RUN) return set_err(err, errlen, "run frame has no payload");
+			return 0;
+		}
+		frame->payload = malloc(frame->payload_len);
+		if (!frame->payload) return set_err(err, errlen, "out of memory");
+	}
+	int rc = read_remaining(fd, frame->payload, frame->payload_len, &reader->payload_read, flags);
+	return rc == -1 ? set_err(err, errlen, "read frame payload") : rc;
+}
+
+int pi_frame_recv(int fd, int timeout_ms, pi_frame *frame, char *err, size_t errlen) {
+	pi_frame_init(frame);
+	if (timeout_ms >= 0) {
+		int pr = poll_fd(fd, timeout_ms, err, errlen);
+		if (pr != 0) return pr;
+	}
+	pi_frame_reader reader = {0};
+	int rc = read_frame(fd, &reader, 0, err, errlen);
+	if (rc == 0) *frame = reader.frame;
+	else pi_frame_free(&reader.frame);
+	return rc;
 }
 
 int pi_send_run(int fd, const pi_request *req, char *err, size_t errlen) {
@@ -872,40 +875,20 @@ int pi_send_op(int fd, uint32_t op, char *err, size_t errlen) {
 	return pi_frame_send(fd, &frame, err, errlen);
 }
 
-int pi_accept_frame(int listen_fd, int timeout_ms, pi_frame *frame, char *err, size_t errlen) {
-	pi_frame_init(frame);
-	if (timeout_ms >= 0) {
-		int pr = poll_fd(listen_fd, timeout_ms, err, errlen);
-		if (pr != 0) return pr;
-	}
-
+int pi_accept_client(int listen_fd, char *err, size_t errlen) {
 	int client = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
 	if (client < 0) return set_errf(err, errlen, "accept", NULL);
 	if (check_peercred(client, err, errlen) != 0) {
 		close(client);
 		return -1;
 	}
+	return client;
+}
 
-	int rc = pi_frame_recv(client, PI_CLIENT_READ_TIMEOUT_MS, frame, err, errlen);
-	if (rc == -2 || rc == -3) {
-		close(client);
-		pi_frame_free(frame);
-		return set_err(err, errlen, rc == -2 ? "client sent no request before the read timeout" : "client closed before sending a request");
-	}
-	if (rc != 0) {
-		close(client);
-		pi_frame_free(frame);
-		return rc;
-	}
-	/* A RUN carries its three stdio descriptors and nothing else; the accepted
-	 * connection is the client fd the worker replies on. */
-	if (frame->client_fd >= 0 || (frame->op == PI_OP_RUN) != (frame->stdin_fd >= 0)) {
-		close(client);
-		pi_frame_free(frame);
-		return set_err(err, errlen, "request frame carried unexpected descriptors");
-	}
-	frame->client_fd = client;
-	return 0;
+int pi_read_client(int fd, pi_frame_reader *reader, char *err, size_t errlen) {
+	int rc = read_frame(fd, reader, 1, err, errlen);
+	if (rc == 0) reader->frame.client_fd = fd;
+	return rc;
 }
 
 int pi_recv_op(int fd, int timeout_ms, uint32_t *op, char *err, size_t errlen) {

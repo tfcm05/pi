@@ -326,7 +326,7 @@ static int try_connect(char *err, size_t errlen) {
 }
 
 
-static int ping_daemon(int fd, pid_t *pid, char *err, size_t errlen);
+static int ping_daemon(int fd, pid_t *pid, int64_t deadline, char *err, size_t errlen);
 
 /* Redirect stdio so a detached waiter or daemon child cannot write
  * to the client's terminal after this process has exec'd the real CLI. */
@@ -450,51 +450,32 @@ static int spawn_daemon(int *lock_fd, char *err, size_t errlen) {
 		_exit(127);
 	}
 
-	int64_t timeout = pi_parse_int(getenv("PI_DAEMON_TIMEOUT_MS"), PI_SPAWN_TIMEOUT_MS_DEFAULT, 1, 300000);
-	int64_t start = pi_now_ms();
-	int64_t deadline = start + timeout;
+	int64_t deadline = pi_now_ms() + pi_parse_int(getenv("PI_DAEMON_TIMEOUT_MS"), PI_SPAWN_TIMEOUT_MS_DEFAULT, 1, 300000);
 	char conn_err[256];
-	/* The lock only serializes starters; readiness is the PING below, which also
-	 * detects a child that died before binding. */
-	for (;;) {
-		int64_t elapsed = pi_now_ms() - start;
-		if (elapsed < 0) elapsed = 0;
-		if (elapsed > timeout) break;
+	/* Serialize only the listener handoff. Explicit start waits for a worker below. */
+	while (pi_now_ms() < deadline) {
 		int status = 0;
 		pid_t ended = waitpid(pid, &status, WNOHANG);
 		if (ended == pid) return supervisor_start_failed(status, err, errlen);
 		int fd = try_connect(conn_err, sizeof(conn_err));
 		if (fd >= 0) {
-			/* A successful connect is not enough: the accept loop may not
-			 * be running yet. PING is the readiness check, bounded by the
-			 * remaining spawn timeout. */
-			int64_t remain = deadline - pi_now_ms();
-			if (remain < 20) remain = 20;
-			struct timeval tv = {
-				.tv_sec = (time_t)(remain / 1000),
-				.tv_usec = (suseconds_t)((remain % 1000) * 1000),
-			};
-			(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-			(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-			int ready = ping_daemon(fd, NULL, conn_err, sizeof(conn_err));
+			int ready = ping_daemon(fd, NULL, deadline, conn_err, sizeof(conn_err));
 			close(fd);
-			if (ready == 0) {
+			if (ready == 0 || ready == PI_REPLY_STARTING) {
 				release_daemon_lock(lock_fd);
 				return 0;
 			}
-		} else {
-			usleep(20 * 1000);
 		}
+		usleep(20 * 1000);
 	}
 	release_daemon_lock(lock_fd);
 	snprintf(err, errlen, "等待守护进程就绪超时");
 	return -1;
 }
 
-static int connect_or_spawn(int spawn_if_needed, char *err, size_t errlen) {
+static int connect_or_spawn(int *spawned, char *err, size_t errlen) {
 	int fd = try_connect(err, errlen);
 	if (fd >= 0) return fd;
-	if (!spawn_if_needed) return -1;
 
 	char dir[PI_PATH_MAX];
 	if (pi_daemon_dir_path(dir, sizeof(dir)) != 0) {
@@ -514,6 +495,7 @@ static int connect_or_spawn(int spawn_if_needed, char *err, size_t errlen) {
 		release_daemon_lock(&lock);
 		return -1;
 	}
+	*spawned = 1;
 	fd = try_connect(err, errlen);
 	release_daemon_lock(&lock);
 	return fd;
@@ -559,7 +541,12 @@ static int spawn_daemon_background(char *err, size_t errlen) {
 	_exit(rc == 0 ? 0 : 127);
 }
 
-static int ping_daemon(int fd, pid_t *pid, char *err, size_t errlen) {
+static int ping_daemon(int fd, pid_t *pid, int64_t deadline, char *err, size_t errlen) {
+	int64_t remain = deadline - pi_now_ms();
+	if (remain < 1) remain = 1;
+	struct timeval tv = { .tv_sec = (time_t)(remain / 1000), .tv_usec = (suseconds_t)((remain % 1000) * 1000) };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	if (pi_send_op(fd, PI_OP_PING, err, errlen) != 0) return -1;
 	int32_t code = 1;
 	if (pi_recv_reply(fd, &code, err, errlen) != 0) {
@@ -570,20 +557,13 @@ static int ping_daemon(int fd, pid_t *pid, char *err, size_t errlen) {
 		snprintf(err, errlen, "%s（若是旧版本 daemon 残留，先 pi daemon stop 或 kill 掉它）", why);
 		return -1;
 	}
+	if (code == PI_REPLY_STARTING) return PI_REPLY_STARTING;
 	if (code != 0) {
 		snprintf(err, errlen, "守护进程 ping 失败，退出码 %d", (int)code);
 		return -1;
 	}
 	if (pid && pi_peer_pid(fd, pid, err, errlen) != 0) return -1;
 	return 0;
-}
-
-static int instance_pid(const char *sock, pid_t *pid, char *err, size_t errlen) {
-	int fd = pi_connect_unix(sock, err, errlen);
-	if (fd < 0) return -1;
-	int rc = ping_daemon(fd, pid, err, errlen);
-	close(fd);
-	return rc;
 }
 
 static int cmd_status(void) {
@@ -594,7 +574,14 @@ static int cmd_status(void) {
 		return 1;
 	}
 	pid_t pid = 0;
-	if (instance_pid(sock, &pid, err, sizeof(err)) != 0) {
+	int fd = pi_connect_unix(sock, err, sizeof(err));
+	int rc = fd < 0 ? -1 : ping_daemon(fd, &pid, pi_now_ms() + 1000, err, sizeof(err));
+	pi_close_fd(&fd);
+	if (rc == PI_REPLY_STARTING) {
+		printf("启动中\n");
+		return 1;
+	}
+	if (rc != 0) {
 		printf("未运行\n");
 		return 1;
 	}
@@ -607,17 +594,20 @@ static int cmd_start(void) {
 	char sock[PI_PATH_MAX];
 	if (pi_daemon_sock_path(sock, sizeof(sock)) != 0) dief(1, "无法解析套接字路径", sock_path_error());
 	pid_t pid = 0;
-	if (instance_pid(sock, &pid, err, sizeof(err)) == 0) {
-		printf("守护进程已在运行 pid=%ld sock=%s\n", (long)pid, sock);
-		return 0;
+	int spawned = 0;
+	int64_t deadline = pi_now_ms() + pi_parse_int(getenv("PI_DAEMON_TIMEOUT_MS"), PI_SPAWN_TIMEOUT_MS_DEFAULT, 1, 300000);
+	int fd = connect_or_spawn(&spawned, err, sizeof(err));
+	for (;;) {
+		if (fd < 0) dief(1, "无法启动守护进程", err);
+		int rc = ping_daemon(fd, &pid, deadline, err, sizeof(err));
+		close(fd);
+		if (rc == 0) break;
+		if (rc != PI_REPLY_STARTING) dief(1, "守护进程已启动但未响应", err);
+		if (pi_now_ms() >= deadline) die(1, "等待守护进程就绪超时");
+		usleep(10 * 1000);
+		fd = pi_connect_unix(sock, err, sizeof(err));
 	}
-	int fd = connect_or_spawn(1, err, sizeof(err));
-	if (fd < 0) dief(1, "无法启动守护进程", err);
-	close(fd);
-	if (instance_pid(sock, &pid, err, sizeof(err)) != 0) {
-		dief(1, "守护进程已启动但未响应", err);
-	}
-	printf("已启动 pid=%ld sock=%s\n", (long)pid, sock);
+	printf("%s pid=%ld sock=%s\n", spawned ? "已启动" : "守护进程已在运行", (long)pid, sock);
 	return 0;
 }
 

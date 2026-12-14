@@ -6,13 +6,16 @@
  * PI_DAEMON_WORKER is truthy; the addon is opened here, not at import time.
  */
 import { Console } from "node:console";
-import { EventEmitter } from "node:events";
+import { hash } from "node:crypto";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import tty from "node:tty";
+import { isDeepStrictEqual } from "node:util";
+import { extensionHostState } from "../core/extensions/host/registrations.ts";
+import { setCliAgentEnv } from "../utils/process/env.ts";
 import { flushCliStdio } from "../utils/storage/output-guard.ts";
 
 export interface DaemonAddon {
@@ -29,6 +32,7 @@ export interface DaemonAddon {
 	OP_PING: number;
 	OP_INTERRUPT: number;
 	OP_WINCH: number;
+	REPLY_BUSY: number;
 }
 
 export interface DaemonRequest {
@@ -161,13 +165,9 @@ export async function runWithCapturedExit(fn: () => Promise<void>): Promise<numb
 	}
 }
 
-function snapshotEnv(): Record<string, string | undefined> {
-	return { ...process.env };
-}
-
 function restoreEnv(snapshot: Record<string, string | undefined>): void {
 	for (const key of Object.keys(process.env)) {
-		if (!(key in snapshot)) delete process.env[key];
+		if (!Object.hasOwn(snapshot, key)) delete process.env[key];
 	}
 	for (const [key, value] of Object.entries(snapshot)) {
 		if (value === undefined) delete process.env[key];
@@ -184,8 +184,7 @@ function applyClientEnv(pairs: string[]): void {
 		if (key === "PI_DAEMON_WORKER" || key === "PI_DAEMON_WORKER_FD") continue;
 		process.env[key] = pair.slice(eq + 1);
 	}
-	delete process.env.PI_DAEMON_WORKER;
-	delete process.env.PI_DAEMON_WORKER_FD;
+	setCliAgentEnv();
 }
 
 type StdioProperty = "stdin" | "stdout" | "stderr";
@@ -385,7 +384,6 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 	}
 
 	let stopping = false;
-	const requestControl = new EventEmitter();
 	let abortingRequest = false;
 	const abortRequest = () => {
 		abortingRequest = true;
@@ -395,7 +393,6 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 			abortingRequest = false;
 		}
 	};
-	requestControl.on("abort", abortRequest);
 
 	const stop = () => {
 		if (abortingRequest) return;
@@ -404,6 +401,11 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 	process.on("SIGINT", stop);
 	process.on("SIGTERM", stop);
 	process.on("SIGHUP", stop);
+
+	// ESM caches module-level snapshots. Retain a digest, not another copy of client secrets.
+	let extensionContext: string | undefined;
+	const listeners = () => process.eventNames().map((name) => [name, ...process.rawListeners(name)]);
+	const hostListeners = listeners();
 
 	try {
 		addon.notify(controlFd);
@@ -442,7 +444,27 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 				continue;
 			}
 
-			const envSnapshot = snapshotEnv();
+			const context = hash("sha256", JSON.stringify([req.cwd, req.argv, req.env]));
+			if (
+				extensionContext &&
+				(extensionContext !== context ||
+					process.getActiveResourcesInfo().length > 0 ||
+					!isDeepStrictEqual(hostListeners, listeners()))
+			) {
+				// Decline before adopting any client state or consuming stdin. The stub can
+				// safely exec locally, and closing the worker channel triggers replacement.
+				try {
+					addon.reply(req.clientFd, addon.REPLY_BUSY);
+				} catch {
+					/* client already gone */
+				} finally {
+					for (const fd of [req.stdinFd, req.stdoutFd, req.stderrFd, req.clientFd]) addon.closeFd(fd);
+				}
+				break;
+			}
+
+			const envSnapshot = { ...process.env };
+			const argvSnapshot = process.argv;
 			const cwdSnapshot = process.cwd();
 			const adopted = adoptStdio(addon, req.stdinFd, req.stdoutFd, req.stderrFd);
 			let exitCode = 1;
@@ -457,16 +479,17 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 					}
 					/* Abort only this run. Keep watching after an interrupt so a later
 					 * peer close can abort a run that ignored SIGINT. */
-					requestControl.emit("abort");
+					abortRequest();
 				},
 				() => {
 					if (!watching) return;
 					watching = false;
-					requestControl.emit("abort");
+					abortRequest();
 				},
 			);
 			try {
 				applyClientEnv(req.env);
+				process.argv = [...argvSnapshot.slice(0, 2), ...req.argv];
 				if (req.cwd) process.chdir(req.cwd);
 				exitCode = await run(req.argv);
 			} catch (error) {
@@ -481,24 +504,37 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 				watching = false;
 				try {
 					await flushCliStdio();
-					restoreStdio(addon, adopted);
-				} catch (error) {
-					console.error(`pi-daemon: failed to restore stdio: ${error instanceof Error ? error.message : error}`);
+				} catch {
+					stopping = true;
 				}
 				try {
+					restoreStdio(addon, adopted);
+				} catch {
+					stopping = true;
+				}
+				try {
+					process.argv = argvSnapshot;
+					restoreEnv(envSnapshot);
 					process.chdir(cwdSnapshot);
 				} catch {
-					/* original cwd may have disappeared */
+					// A damaged process must not be advertised as ready for another client.
+					stopping = true;
 				}
-				restoreEnv(envSnapshot);
 				try {
 					addon.reply(req.clientFd, exitCode);
 				} catch {
 					/* client already gone */
 				}
 				control.close();
+				if (extensionHostState.fileModuleLoaded) {
+					extensionContext = context;
+					// Stdio callbacks are still closing here. Check for other referenced
+					// handles at the next dispatch, after libuv has drained them.
+					stopping ||= exitCode !== 0 || !isDeepStrictEqual(hostListeners, listeners()) ||
+						process.getActiveResourcesInfo().includes("Timeout");
+				}
 				try {
-					addon.notify(controlFd);
+					if (!stopping) addon.notify(controlFd);
 				} catch {
 					stopping = true;
 				}
@@ -511,4 +547,6 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 			/* already closed */
 		}
 	}
+	// An extension may have left referenced handles that would keep a retired worker alive.
+	if (extensionHostState.fileModuleLoaded) nativeExit(0);
 }

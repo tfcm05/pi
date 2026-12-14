@@ -5,11 +5,13 @@
  */
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import * as host from "../src/api/extension-entry.ts";
 import * as rootContract from "../src/index.ts";
-import { getAliases } from "../src/core/extensions/host/loader.ts";
+import { getAliases, loadExtensionsCached } from "../src/core/extensions/host/loader.ts";
 import { VIRTUAL_MODULES, bindCodingAgentModule } from "../src/core/extensions/host/virtual-modules.ts";
 import { HOST_PROVIDED_EXTENSION_PACKAGES } from "../src/resources/resource-loader.ts";
 import { THEME_KEYS } from "../src/ui-kit/theme/theme-global.ts";
@@ -139,5 +141,20 @@ test("coding-agent aliases resolve to the superset entry, /compat to the long ta
 		assert.equal(VIRTUAL_MODULES[`${scope}pi-coding-agent/compat`], host);
 		assert.match(aliases[`${scope}pi-coding-agent`], /api[\\/]extension-entry\.js$/);
 		assert.match(aliases[`${scope}pi-coding-agent/compat`], /api[\\/]compat-surface\.js$/);
+	}
+});
+
+test("a new load in the same project sees edits without resetting a process-wide factory cache", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-ext-factory-"));
+	const entry = join(cwd, "extension.ts");
+	try {
+		for (const name of ["before", "after"]) {
+			writeFileSync(entry, `export default (pi) => pi.registerFlag("${name}", { type: "boolean" });`);
+			const result = await loadExtensionsCached([entry], cwd);
+			assert.deepEqual(result.errors, []);
+			assert.deepEqual([...result.extensions[0].flags.keys()], [name]);
+		}
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
 	}
 });

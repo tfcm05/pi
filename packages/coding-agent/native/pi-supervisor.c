@@ -31,6 +31,13 @@
 #define PI_SURPLUS_GRACE_MS_DEFAULT 30000
 #define PI_SURPLUS_GRACE_MS_MAX 3600000
 #define PI_FP_MAX_FILES 256
+#define PI_PENDING_CLIENT_CAP 16
+
+typedef struct {
+	int fd;
+	int64_t deadline_ms;
+	pi_frame_reader reader;
+} pending_client;
 
 typedef struct {
 	pid_t pid;
@@ -260,13 +267,12 @@ static pool_worker *find_idle_worker(void) {
 	return NULL;
 }
 
-static pool_worker *find_starting_worker(void) {
+static int has_ready_worker(void) {
+	/* A busy worker has also finished booting. A full pool is not a failed start. */
 	for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
-		if (workers[i].alive && !workers[i].ready && !workers[i].has_pending) {
-			return &workers[i];
-		}
+		if (workers[i].alive && workers[i].ready) return 1;
 	}
-	return NULL;
+	return 0;
 }
 
 static pool_worker *alloc_slot(void) {
@@ -480,28 +486,8 @@ static int take_or_spawn(pi_frame *frame) {
 		idle->idle_since_ms = 0;
 		return dispatch_to_worker(idle, frame);
 	}
-	pool_worker *starting = find_starting_worker();
-	if (starting) {
-		starting->pending = *frame;
-		starting->has_pending = 1;
-		starting->busy = 1;
-		pi_frame_init(frame);
-		return 0;
-	}
-	if (alive_count() >= worker_cap) {
-		close_frame_stdio(frame);
-		reply_and_close(&frame->client_fd, PI_REPLY_BUSY);
-		pi_frame_free(frame);
-		return 0;
-	}
-	pool_worker *slot = alloc_slot();
-	if (!slot) {
-		close_frame_stdio(frame);
-		reply_and_close(&frame->client_fd, PI_REPLY_BUSY);
-		pi_frame_free(frame);
-		return 0;
-	}
-	if (spawn_worker(slot) != 0) {
+	pool_worker *slot = alive_count() < worker_cap ? alloc_slot() : NULL;
+	if (!slot || spawn_worker(slot) != 0) {
 		close_frame_stdio(frame);
 		reply_and_close(&frame->client_fd, PI_REPLY_BUSY);
 		pi_frame_free(frame);
@@ -544,7 +530,7 @@ static void handle_worker_io(pool_worker *w) {
 
 static void handle_client(pi_frame *frame) {
 	if (frame->op == PI_OP_PING) {
-		reply_and_close(&frame->client_fd, 0);
+		reply_and_close(&frame->client_fd, has_ready_worker() ? 0 : PI_REPLY_STARTING);
 		pi_frame_free(frame);
 		return;
 	}
@@ -571,7 +557,7 @@ static void handle_client(pi_frame *frame) {
 		if (in_flight() == 0) request_stop();
 		return;
 	}
-	if (pending_stop || stopping) {
+	if (pending_stop || stopping || !has_ready_worker()) {
 		close_frame_stdio(frame);
 		reply_and_close(&frame->client_fd, PI_REPLY_BUSY);
 		pi_frame_free(frame);
@@ -580,6 +566,30 @@ static void handle_client(pi_frame *frame) {
 	disarm_idle();
 	(void)take_or_spawn(frame);
 	if (can_idle()) arm_idle();
+}
+
+static void discard_client(pending_client *client) {
+	pi_frame_free(&client->reader.frame);
+	pi_close_fd(&client->fd);
+}
+
+static void read_client(pending_client *client) {
+	char err[256];
+	int rc = pi_read_client(client->fd, &client->reader, err, sizeof(err));
+	if (rc == -2) return; /* Wait for the next POLLIN without renewing the deadline. */
+	if (rc != 0) {
+		if (rc != -3) daemon_log("invalid client request: %s", err);
+		discard_client(client);
+		return;
+	}
+	client->fd = -1; /* handle_client now owns the socket and all received descriptors. */
+	handle_client(&client->reader.frame);
+}
+
+static void limit_wait(int *timeout, int64_t now, int64_t deadline) {
+	if (deadline <= 0) return;
+	int64_t remaining = deadline - now;
+	if (remaining < *timeout) *timeout = remaining > 0 ? (int)remaining : 0;
 }
 
 static void prewarm(void) {
@@ -698,6 +708,8 @@ void pi_supervisor_run(const char *node_path, const char *real_bin, const char *
 	last_build_check_ms = pi_now_ms();
 	arm_idle();
 	prewarm();
+	pending_client clients[PI_PENDING_CLIENT_CAP];
+	for (int i = 0; i < PI_PENDING_CLIENT_CAP; i++) clients[i].fd = -1;
 
 	while (!stopping) {
 		if (stop_requested) {
@@ -716,6 +728,8 @@ void pi_supervisor_run(const char *node_path, const char *real_bin, const char *
 			retire_worker(w);
 		}
 		shrink_workers();
+		/* A failed first boot must not leave a live listener reporting success. */
+		if (!alive_count()) cleanup_and_exit(1);
 		if (pending_stop && in_flight() == 0) {
 			request_stop();
 			break;
@@ -726,76 +740,55 @@ void pi_supervisor_run(const char *node_path, const char *real_bin, const char *
 			break;
 		}
 
-		struct pollfd pfds[1 + PI_WORKER_CAP_MAX];
-		int map[1 + PI_WORKER_CAP_MAX];
-		int nfds = 0;
-		int listen_idx = -1;
-		if (listen_fd >= 0) {
-			listen_idx = nfds;
-			pfds[nfds].fd = listen_fd;
-			pfds[nfds].events = POLLIN;
-			pfds[nfds].revents = 0;
-			map[nfds] = -1;
-			nfds++;
-		}
-		for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
-			if (!workers[i].alive || workers[i].fd < 0) continue;
-			pfds[nfds].fd = workers[i].fd;
-			pfds[nfds].events = POLLIN;
-			pfds[nfds].revents = 0;
-			map[nfds] = i;
-			nfds++;
-		}
-		if (nfds == 0) break;
-
+		/* Stable slots keep the poll result mapped to its owner. poll ignores fd=-1. */
+		struct pollfd pfds[1 + PI_WORKER_CAP_MAX + PI_PENDING_CLIENT_CAP];
+		struct pollfd *worker_fds = pfds + 1;
+		struct pollfd *client_fds = worker_fds + PI_WORKER_CAP_MAX;
 		int timeout = PI_ACCEPT_POLL_MS;
-		int64_t now_poll = pi_now_ms();
-		if (idle_deadline_ms > 0) {
-			int64_t remain = idle_deadline_ms - now_poll;
-			if (remain < 0) remain = 0;
-			if (remain < timeout) timeout = (int)remain;
-		}
-		int64_t shrink_at = shrink_deadline_ms();
-		if (shrink_at > 0) {
-			int64_t remain = shrink_at - now_poll;
-			if (remain < 0) remain = 0;
-			if (remain < timeout) timeout = (int)remain;
-		}
+		now = pi_now_ms();
+		limit_wait(&timeout, now, idle_deadline_ms);
+		limit_wait(&timeout, now, shrink_deadline_ms());
 		for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
-			if (!workers[i].alive || workers[i].ready || workers[i].ready_deadline_ms <= 0) continue;
-			int64_t remain = workers[i].ready_deadline_ms - now_poll;
-			if (remain < 0) remain = 0;
-			if (remain < timeout) timeout = (int)remain;
+			pool_worker *w = &workers[i];
+			worker_fds[i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
+			if (w->alive && !w->ready) limit_wait(&timeout, now, w->ready_deadline_ms);
 		}
-		int pr = poll(pfds, (nfds_t)nfds, timeout);
+		pending_client *slot = NULL;
+		for (int i = 0; i < PI_PENDING_CLIENT_CAP; i++) {
+			pending_client *c = &clients[i];
+			if (c->fd >= 0 && c->deadline_ms <= now) discard_client(c);
+			if (c->fd < 0) slot = c;
+			else limit_wait(&timeout, now, c->deadline_ms);
+			client_fds[i] = (struct pollfd){ .fd = c->fd, .events = POLLIN };
+		}
+		pfds[0] = (struct pollfd){ .fd = slot ? listen_fd : -1, .events = POLLIN };
+		int pr = poll(pfds, sizeof(pfds) / sizeof(pfds[0]), timeout);
 		if (pr < 0) {
 			if (errno == EINTR) continue;
 			daemon_log("poll failed: %s", strerror(errno));
 			break;
 		}
 
-		for (int i = 0; i < nfds; i++) {
-			if (map[i] < 0) continue;
-			if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-				if (workers[map[i]].alive) handle_worker_io(&workers[map[i]]);
-			}
+		for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
+			if (worker_fds[i].revents && workers[i].alive) handle_worker_io(&workers[i]);
 		}
-
-		if (listen_idx >= 0 && (pfds[listen_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
-		    !(pfds[listen_idx].revents & POLLIN)) {
-			break;
+		for (int i = 0; i < PI_PENDING_CLIENT_CAP && !stopping; i++) {
+			if (!client_fds[i].revents) continue;
+			if (pi_now_ms() >= clients[i].deadline_ms) discard_client(&clients[i]);
+			else read_client(&clients[i]);
 		}
-		if (listen_idx >= 0 && (pfds[listen_idx].revents & POLLIN)) {
-			pi_frame frame;
-			int rc = pi_accept_frame(listen_fd, 0, &frame, err, sizeof(err));
-			if (rc == 0) {
-				handle_client(&frame);
-			} else if (rc != -2) {
-				if (stopping) break;
-				if (err[0]) daemon_log("accept failed: %s", err);
-			}
+		if (listen_fd < 0 || !slot || !pfds[0].revents) continue;
+		if (!(pfds[0].revents & POLLIN)) break;
+		int fd = pi_accept_client(listen_fd, err, sizeof(err));
+		if (fd < 0) {
+			if (errno != EINTR && errno != EAGAIN) daemon_log("accept failed: %s", err);
+			continue;
 		}
+		*slot = (pending_client){ .fd = fd, .deadline_ms = pi_now_ms() + PI_CLIENT_READ_TIMEOUT_MS };
+		read_client(slot);
 	}
-
+	for (int i = 0; i < PI_PENDING_CLIENT_CAP; i++) {
+		if (clients[i].fd >= 0) discard_client(&clients[i]);
+	}
 	cleanup_and_exit(0);
 }

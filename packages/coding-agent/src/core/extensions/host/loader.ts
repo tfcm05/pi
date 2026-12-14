@@ -38,6 +38,7 @@ import type {
 	ToolRendererResolver,
 } from "../contract/types.ts";
 import { STALE_EXTENSION_CTX_MESSAGE } from "../contract/extension-values.ts";
+import { extensionHostState } from "./registrations.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -73,7 +74,9 @@ function getVirtualModules(): Promise<Record<string, unknown>> {
 		// Binding stays deferred until an extension resolves `pi-coding-agent`, so cold
 		// paths never evaluate the API surface, and core carries no api/ edge.
 		await virtual.bindHostViaProvider();
-		return virtual.VIRTUAL_MODULES;
+		// Snapshot the bound namespaces, not their contents. The mirror can fingerprint
+		// this immutable table once without freezing the host or its exported values.
+		return Object.freeze({ ...virtual.VIRTUAL_MODULES });
 	})();
 	return virtualModulesPromise;
 }
@@ -161,30 +164,6 @@ function buildAliases(): Record<string, string> {
 }
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
-
-let extensionCacheCwd: string | undefined;
-let extensionCacheGeneration = 0;
-const extensionCache = new Map<string, ExtensionFactory>();
-
-interface ExtensionCacheToken {
-	cwd: string;
-	generation: number;
-}
-
-export function clearExtensionCache(): void {
-	extensionCache.clear();
-	extensionCacheCwd = undefined;
-	extensionCacheGeneration++;
-}
-
-function useExtensionCacheCwd(cwd: string): ExtensionCacheToken {
-	const resolvedCwd = resolvePath(cwd);
-	if (extensionCacheCwd !== undefined && extensionCacheCwd !== resolvedCwd) {
-		clearExtensionCache();
-	}
-	extensionCacheCwd = resolvedCwd;
-	return { cwd: resolvedCwd, generation: extensionCacheGeneration };
-}
 
 /**
  * Create a runtime with throwing stubs for action methods.
@@ -591,22 +570,8 @@ function createExtensionAPI(
 	};
 }
 
-function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cacheToken is ExtensionCacheToken {
-	return (
-		cacheToken !== undefined &&
-		extensionCacheCwd === cacheToken.cwd &&
-		extensionCacheGeneration === cacheToken.generation
-	);
-}
-
-async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
-	if (isCurrentCacheToken(cacheToken)) {
-		const cachedFactory = extensionCache.get(extensionPath);
-		if (cachedFactory) {
-			return cachedFactory;
-		}
-	}
-
+async function loadExtensionModule(extensionPath: string): Promise<ExtensionFactory | undefined> {
+	extensionHostState.fileModuleLoaded = true;
 	/* Extension packages are thousands of modules of TypeScript; the cache mirrors
 	 * the graph as plain ESM so Node resolves it natively instead of jiti probing
 	 * every candidate path (~88k stat calls per start). Embedded-module runtimes
@@ -623,7 +588,6 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 		});
 		const cachedFactory = (cached as { default?: unknown } | undefined)?.default;
 		if (typeof cachedFactory === "function") {
-			if (isCurrentCacheToken(cacheToken)) extensionCache.set(extensionPath, cachedFactory as ExtensionFactory);
 			return cachedFactory as ExtensionFactory;
 		}
 	}
@@ -641,15 +605,8 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 		...resolutionOptions,
 	});
 
-	const module = await jiti.import(canonicalizePath(extensionPath), { default: true });
-	const factory = module as ExtensionFactory;
-	if (typeof factory !== "function") {
-		return undefined;
-	}
-	if (isCurrentCacheToken(cacheToken)) {
-		extensionCache.set(extensionPath, factory);
-	}
-	return factory;
+	const factory = await jiti.import(canonicalizePath(extensionPath), { default: true });
+	return typeof factory === "function" ? (factory as ExtensionFactory) : undefined;
 }
 
 /**
@@ -699,17 +656,17 @@ async function loadExtension(
 	cwd: string,
 	eventBus: EventBus,
 	runtime: ExtensionRuntime,
-	cacheToken?: ExtensionCacheToken,
+	factories: Map<string, ExtensionFactory>,
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	const resolvedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
 
 	try {
-		const factory = await loadExtensionModule(resolvedPath, cacheToken);
+		const factory = factories.get(resolvedPath) ?? (await loadExtensionModule(resolvedPath));
 		time(`${extensionPath} module import`, "extensions");
 		if (!factory) {
 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
 		}
-
+		factories.set(resolvedPath, factory);
 		const extension = await initializeExtension(factory, extensionPath, resolvedPath, cwd, eventBus, runtime);
 
 		return { extension, error: null };
@@ -733,21 +690,18 @@ export async function loadExtensionFromFactory(
 	return initializeExtension(factory, extensionPath, extensionPath, resolvedCwd, eventBus, runtime);
 }
 
-/**
- * Load extensions from paths.
- */
-async function loadExtensionsInternal(
+/** Deduplicate factories within one load only. Later loads must revalidate the module graph. */
+export async function loadExtensionsCached(
 	paths: string[],
 	cwd: string,
 	eventBus?: EventBus,
 	runtime?: ExtensionRuntime,
-	useCache = false,
 ): Promise<LoadExtensionsResult> {
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
 	const warnings: Array<{ path: string; warning: string }> = [];
-	const cacheToken = useCache ? useExtensionCacheCwd(cwd) : undefined;
-	const resolvedCwd = cacheToken?.cwd ?? resolvePath(cwd);
+	const factories = new Map<string, ExtensionFactory>();
+	const resolvedCwd = resolvePath(cwd);
 	const resolvedEventBus = eventBus ?? createEventBus();
 	const resolvedRuntime = runtime ?? createExtensionRuntime();
 
@@ -757,7 +711,7 @@ async function loadExtensionsInternal(
 			resolvedCwd,
 			resolvedEventBus,
 			resolvedRuntime,
-			cacheToken,
+			factories,
 		);
 
 		if (error) {
@@ -776,15 +730,6 @@ async function loadExtensionsInternal(
 		warnings,
 		runtime: resolvedRuntime,
 	};
-}
-
-export async function loadExtensionsCached(
-	paths: string[],
-	cwd: string,
-	eventBus?: EventBus,
-	runtime?: ExtensionRuntime,
-): Promise<LoadExtensionsResult> {
-	return loadExtensionsInternal(paths, cwd, eventBus, runtime, true);
 }
 
 function isExtensionFile(name: string): boolean {
@@ -894,5 +839,5 @@ export async function discoverAndLoadExtensions(
 		addPaths([resolved]);
 	}
 
-	return loadExtensionsInternal(allPaths, resolvedCwd, eventBus);
+	return loadExtensionsCached(allPaths, resolvedCwd, eventBus);
 }

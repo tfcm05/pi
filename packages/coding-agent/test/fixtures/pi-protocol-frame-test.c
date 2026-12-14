@@ -2,16 +2,63 @@
 #define _GNU_SOURCE
 #endif
 
-#include "pi-protocol.h"
+#include "../../native/pi-protocol.h"
 
+#include <assert.h>
+#include <endian.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* Fragment both parts of a RUN. The worker must still receive the rights and
+ * the following control frame on its own connection. */
+static void fragmented_request(void) {
+	int pair[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	char err[256];
+	pi_frame_reader reader = {0};
+	assert(pi_read_client(pair[1], &reader, err, sizeof(err)) == -2);
+	uint32_t header[] = { htole32(4), htole32(PI_DAEMON_MAGIC), htole32(PI_DAEMON_PROTO), htole32(PI_OP_RUN) };
+	struct iovec iov = { .iov_base = header, .iov_len = 1 };
+	int fd = open("/dev/null", O_RDWR);
+	assert(fd >= 0);
+	int rights[] = { fd, fd, fd };
+	unsigned char control[CMSG_SPACE(sizeof(rights))] = {0};
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
+	struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+	cmsg->cmsg_level = SOL_SOCKET;
+	cmsg->cmsg_type = SCM_RIGHTS;
+	cmsg->cmsg_len = CMSG_LEN(sizeof(rights));
+	memcpy(CMSG_DATA(cmsg), rights, sizeof(rights));
+	assert(sendmsg(pair[0], &msg, 0) == 1);
+	close(fd);
+	assert(pi_read_client(pair[1], &reader, err, sizeof(err)) == -2);
+	assert(write(pair[0], (unsigned char *)header + 1, sizeof(header) - 1) == 15);
+	assert(write(pair[0], "ab", 2) == 2);
+	assert(pi_read_client(pair[1], &reader, err, sizeof(err)) == -2);
+	assert(write(pair[0], "cd", 2) == 2);
+	assert(pi_send_op(pair[0], PI_OP_INTERRUPT, err, sizeof(err)) == 0);
+	assert(pi_read_client(pair[1], &reader, err, sizeof(err)) == 0);
+	pi_frame *frame = &reader.frame;
+	assert(frame->client_fd == pair[1] && frame->op == PI_OP_RUN);
+	assert(frame->payload_len == 4 && memcmp(frame->payload, "abcd", 4) == 0);
+	int received[] = { frame->stdin_fd, frame->stdout_fd, frame->stderr_fd };
+	for (int i = 0; i < 3; i++) assert(fcntl(received[i], F_GETFD) == FD_CLOEXEC);
+	uint32_t op = 0;
+	assert(pi_recv_op(frame->client_fd, 0, &op, err, sizeof(err)) == 0 && op == PI_OP_INTERRUPT);
+	pi_frame_free(frame);
+	for (int i = 0; i < 3; i++) assert(fcntl(received[i], F_GETFD) == -1);
+	close(pair[0]);
+}
 
 /* A 1 MiB environment entry must survive the run payload codec byte for byte,
  * and a payload with trailing bytes must be rejected. */
 
 int main(void) {
+	fragmented_request();
 	const size_t big_len = 1024 * 1024;
 	char *big = malloc(big_len + 1);
 	char *env_entry = malloc(big_len + 16);

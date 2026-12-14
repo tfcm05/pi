@@ -98,6 +98,9 @@ async function runCli(args: string[]): Promise<void> {
 	} else {
 		const payload = {
 			argv: args,
+			processArgs: process.argv.slice(2),
+			agent: process.env.AI_AGENT,
+			codingAgent: process.env.PI_CODING_AGENT,
 			cwd: currentCwd(),
 			foo: process.env.PI_TEST_FOO ?? null,
 			pid: process.pid,
@@ -120,6 +123,10 @@ const daemonRun = (args: string[]) =>
 	});
 
 if (isTruthyEnvFlag(process.env.PI_DAEMON_WORKER)) {
+	if (process.env.PI_TEST_START_MARKER) {
+		await new Promise((resolve) => setTimeout(resolve, 180));
+		appendFileSync(process.env.PI_TEST_START_MARKER, `${process.pid}\n`);
+	}
 	void runDaemonWorker({
 		preloadInteractive: false,
 		run: daemonRun,

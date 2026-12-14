@@ -7,3 +7,9 @@ export function isTruthyEnvFlag(value: string | undefined): boolean {
 	if (!value) return false;
 	return value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "yes";
 }
+
+/** Apply after adopting the caller's environment, just as on a direct CLI launch. */
+export function setCliAgentEnv(): void {
+	process.env.PI_CODING_AGENT = "true";
+	process.env.AI_AGENT = "pi";
+}

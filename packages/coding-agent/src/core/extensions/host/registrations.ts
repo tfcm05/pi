@@ -3,6 +3,9 @@ import type { ExtensionError, ExtensionRuntime } from "../contract/types.ts";
 /** Root entries register the host without loading the virtual module table or its SDKs. */
 let hostProvider: (() => Promise<object>) | undefined;
 
+/** Monotonic: even a failed file import can leave ESM state and process listeners behind. */
+export const extensionHostState = { fileModuleLoaded: false };
+
 export function setExtensionHostProvider(provider: () => Promise<object>): void {
 	hostProvider = provider;
 }

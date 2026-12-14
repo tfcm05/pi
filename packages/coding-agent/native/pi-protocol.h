@@ -19,6 +19,7 @@
 /* Reply exit codes below zero are protocol results, never a process exit status. */
 #define PI_REPLY_BUSY (-3)          /* daemon is serving another request */
 #define PI_REPLY_STOP_DEFERRED (-4) /* stop takes effect after the current run */
+#define PI_REPLY_STARTING (-5)      /* listener up, no worker has reported ready */
 
 #define PI_SOCK_NAME "daemon.sock"
 #define PI_LOCK_NAME "daemon.lock"
@@ -29,9 +30,7 @@
 
 /* A frame carries the three stdio descriptors, then the relayed client connection. */
 #define PI_MAX_FRAME_FDS 4
-/* The client writes its register within microseconds of connecting: this only bounds stalled peers. */
-/* A client that connects but never finishes its frame must not stall the
- * single-threaded accept loop for longer than this. */
+/* One deadline from accept through the last payload byte, not per read. */
 #define PI_CLIENT_READ_TIMEOUT_MS 250
 
 typedef struct {
@@ -95,25 +94,27 @@ int pi_payload_parse(const unsigned char *payload, size_t len, pi_request *req, 
 
 /* Header plus optional payload plus every non-negative fd, in field order. */
 int pi_frame_send(int fd, const pi_frame *frame, char *err, size_t errlen);
-/* timeout_ms < 0 waits forever. Returns 0, -1 on error, or -2 on timeout or a
- * clean EOF before any frame byte. Received fds are stored in frame fields. */
+/* Blocking worker/reply path. timeout_ms bounds the initial poll (-1 skips it).
+ * Returns 0 on success, -1 on error, -2 on timeout, -3 on clean EOF. */
 int pi_frame_recv(int fd, int timeout_ms, pi_frame *frame, char *err, size_t errlen);
 
 /* Client side: one RUN with stdio, or a bare op. */
 int pi_send_run(int fd, const pi_request *req, char *err, size_t errlen);
 int pi_send_op(int fd, uint32_t op, char *err, size_t errlen);
 
-/* Supervisor side: accept one client and read its frame. frame->client_fd is the
- * accepted connection. timeout_ms < 0 waits forever; -2 means no client arrived. */
-int pi_accept_frame(int listen_fd, int timeout_ms, pi_frame *frame, char *err, size_t errlen);
+/* A reader owns its frame (including any received rights) until dispatch or timeout. */
+typedef struct {
+	unsigned char header[16];
+	size_t header_read;
+	size_t payload_read;
+	pi_frame frame;
+} pi_frame_reader;
 
-/*
- * Worker side. Poll the in-flight client connection. Returns 1 if an interrupt
- * frame arrived, 2 if the peer closed, 3 if a window-change frame arrived, -2 on
- * timeout, or -1 on error.
- */
-/* timeout_ms < 0 waits forever. Returns 0, -1 on error, or -2 on timeout or a
- * clean EOF before any frame byte. */
+int pi_accept_client(int listen_fd, char *err, size_t errlen);
+/* Zero-initialize once. Returns 0 for a full frame, -2 for more input, -3 for clean EOF. */
+int pi_read_client(int fd, pi_frame_reader *reader, char *err, size_t errlen);
+
+/* Worker side: -2 for a poll timeout, -1 for errors or a closed channel. */
 int pi_recv_work(int fd, int timeout_ms, pi_request *req, char *err, size_t errlen);
 
 /* A final answer to a client connection: op PI_OP_ACK with a 4-byte code payload. */
