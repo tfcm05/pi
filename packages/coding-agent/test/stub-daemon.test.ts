@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { after, before, test } from "node:test";
@@ -355,6 +355,31 @@ test("explicit pi daemon start waits until ready", async () => {
 	}
 });
 
+test("removing the launch directory does not retire the worker or break a relative CLI entry", async () => {
+	const dir = testDir("removed-launch-dir");
+	const launch = join(dir, "launch");
+	mkdirSync(launch);
+	const env = { PI_DAEMON: "1", PI_DAEMON_SOCK: join(dir, "daemon.sock") };
+	try {
+		const start = await runStub(launch, ["daemon", "start"], {
+			env: { ...env, PI_REAL_BIN: relative(launch, fixtureCli) },
+		});
+		assert.equal(start.code, 0, start.stderr);
+		const before = await runStub(dir, ["probe"], { env });
+		assert.equal(before.code, 0, before.stderr);
+		const pid = JSON.parse(before.stdout).pid;
+		rmSync(launch, { recursive: true });
+		for (let i = 0; i < 2; i++) {
+			const after = await runStub(dir, ["probe"], { env });
+			assert.equal(after.code, 0, after.stderr);
+			assert.equal(JSON.parse(after.stdout).cwd, realpathSync(dir));
+			assert.equal(JSON.parse(after.stdout).pid, pid);
+		}
+	} finally {
+		await stopDaemon(dir);
+	}
+});
+
 test("file extensions reuse only a matching worker without leaked listeners or timers", async () => {
 	const dir = testDir("extension-isolation");
 	const project = join(dir, "other");
@@ -380,6 +405,8 @@ test("file extensions reuse only a matching worker without leaked listeners or t
 		const previous = process.listenerCount("pi-test-listener");
 		if (process.env.PI_TEST_FOO === "dirty") process.on("pi-test-listener", () => {});
 		if (process.env.PI_TEST_FOO === "timer") setInterval(() => {}, 60000);
+		if (process.env.PI_TEST_FOO === "unref") setTimeout(() => process.stdout.write("late"), 60000).unref();
+		clearTimeout(setTimeout(() => {}, 60000).unref());
 		const snapshot = { cwd: process.cwd(), value: process.env.PI_TEST_FOO, pid: process.pid, previous, revision };
 		export default () => writeFileSync(${JSON.stringify(marker)}, JSON.stringify(snapshot));
 	`);
@@ -410,6 +437,7 @@ test("file extensions reuse only a matching worker without leaked listeners or t
 		assert.notEqual(await probe(dir, "args"), await probe(dir, "args", "--no-session"));
 		assert.notEqual(await probe(dir, "dirty"), await probe(dir, "dirty"));
 		assert.notEqual(await probe(dir, "timer"), await probe(dir, "timer"));
+		assert.notEqual(await probe(dir, "unref"), await probe(dir, "unref"));
 	} finally {
 		await stopDaemon(dir);
 	}
@@ -624,6 +652,12 @@ test("concurrent invocations are served by separate workers on one daemon", asyn
 			second.every((result) => firstPids.has(result.pid)),
 			`later requests should reuse warm workers, got ${second.map((result) => result.pid).join(",")} after ${[...firstPids].join(",")}`,
 		);
+		// When both are idle, a serial call should not always land on slot zero.
+		for (const [index, arg] of ["a", "b"].entries()) {
+			const run = await runStub(dir, [arg], { env: { ...env, PI_TEST_SLEEP_MS: "400" } });
+			assert.equal(run.code, 0, run.stderr);
+			assert.equal(Number(run.stdout.match(/runner (\d+)/)?.[1]), second[index].pid);
+		}
 		const status = await runStub(dir, ["daemon", "status"], { env });
 		assert.equal(status.code, 0, status.stderr);
 		assert.match(status.stdout, new RegExp(`运行中 pid=${supervisorPid}`));

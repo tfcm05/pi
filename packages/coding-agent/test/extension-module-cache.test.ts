@@ -36,7 +36,7 @@ function createFixture(t: TestContext, files: Record<string, string>, entryRel =
 const EXTENSION_FILES = {
 	"src/index.ts": `
 import { greet } from "./greet";
-import { label } from "./nested/label.ts";
+import { label } from "./nested/module.ts";
 type Ignored = { nope: string };
 enum Mode { Fast = "fast" }
 export default async function extension() {
@@ -44,7 +44,7 @@ export default async function extension() {
 	return [greet, label, lazy.value, Mode.Fast, import.meta.url, null as Ignored | null];
 }`,
 	"src/greet.ts": `export const greet: string = "hello";`,
-	"src/nested/label.ts": `export const label = "nested";`,
+	"src/nested/module.ts": `export const label = "nested";`,
 	"src/lazy.ts": `export const value = "lazy";`,
 };
 
@@ -93,6 +93,115 @@ for (const loose of [true, false]) {
 		assert.equal((await load()).default(), "three", "a newly created .js file takes precedence over .ts");
 	});
 }
+
+test("local CommonJS and JSON imports refresh independently without changing older instances", async (t) => {
+	const { load, write } = createFixture(t, {
+		"src/index.ts": `import config from "./config.json" with { type: "json" };
+			import helper, { label } from "./helper.cjs";
+			export default () => [config.name, helper.label, label];`,
+		"src/config.json": `{"name":"v1"}`,
+		"src/helper.cjs": `exports.label = "a";`,
+	});
+	const first = await load();
+	assert.deepEqual(first.default(), ["v1", "a", "a"]);
+	assert.equal(await load(), first);
+	write("src/config.json", `{"name":"v2"}`);
+	const second = await load();
+	assert.deepEqual(second.default(), ["v2", "a", "a"]);
+	write("src/helper.cjs", `exports.label = "b";`);
+	assert.deepEqual((await load()).default(), ["v2", "b", "b"]);
+	assert.deepEqual(second.default(), ["v2", "a", "a"]);
+	assert.deepEqual(first.default(), ["v1", "a", "a"]);
+});
+
+test("nested CommonJS requires are refreshed when only a local JSON dependency changes", async (t) => {
+	const { load, write } = createFixture(t, {
+		"src/index.ts": `import value from "./helper.cjs"; export default () => value;`,
+		"src/helper.cjs": `module.exports = require("./value.json").name;`,
+		"src/value.json": `{"name":"before"}`,
+	});
+	const first = await load();
+	assert.equal(first.default(), "before");
+	write("src/value.json", `{"name":"after"}`);
+	assert.equal((await load()).default(), "after");
+	assert.equal(first.default(), "before");
+});
+
+test("createRequire refreshes local dependencies without evicting installed packages", async (t) => {
+	const { load, write } = createFixture(t, {
+		"src/index.ts": `import { createRequire } from "node:module";
+			const require = createRequire(import.meta.url);
+			const value = require("./helper.cjs");
+			export default () => [value, require("dependency")];`,
+		"src/helper.cjs": `module.exports = require("./value.json").name;`,
+		"src/value.json": `{"name":"before"}`,
+		"node_modules/dependency/index.js": `module.exports = {};`,
+	});
+	const first = await load();
+	const [before, dependency] = first.default() as unknown[];
+	assert.equal(before, "before");
+	assert.equal(await load(), first);
+	write("src/value.json", `{"name":"after"}`);
+	const [after, sameDependency] = (await load()).default() as unknown[];
+	assert.equal(after, "after");
+	assert.equal(sameDependency, dependency);
+	assert.deepEqual(first.default(), ["before", dependency]);
+});
+
+test("CommonJS entries and dependencies resolve host aliases and recheck local requires", async (t) => {
+	const { load, write, root } = createFixture(t, {
+		"src/index.ts": `import read from "./entry.cjs"; export default read;`,
+		"src/entry.cjs": `"use strict";
+			const api = require("api");
+			const value = require("./data.json");
+			module.exports = function () { return [api.token, value.name, this === undefined]; };`,
+		"src/data.json": `{"name":"before"}`,
+	});
+	const virtualModules = { api: { token: "host" } };
+	for (const name of ["before", "after"]) {
+		write("src/data.json", JSON.stringify({ name }));
+		for (const file of ["index.ts", "entry.cjs"]) {
+			const { default: read } = await load({ virtualModules }, path.join(root, "src", file));
+			assert.deepEqual(read(), ["host", name, true]);
+		}
+	}
+});
+
+test("deferred CommonJS and JSON preserve the bytes pinned by each revision", async (t) => {
+	const { load, write } = createFixture(t, {
+		"src/index.ts": `export default async () => [
+			(await import("./data.json", { with: { type: "json" } })).default.name,
+			(await import("./value.cjs")).default,
+			(await import("./nested.cjs")).default,
+		];`,
+		"src/data.json": `{"name":"old"}`,
+		"src/value.cjs": `module.exports = 1;`,
+		"src/nested.cjs": `module.exports = require("./data.json").name;`,
+	});
+	const old = await load();
+	write("src/data.json", `{"name":"new"}`);
+	write("src/value.cjs", `module.exports = 2;`);
+	const latest = await load();
+	assert.deepEqual(await latest.default(), ["new", 2, "new"]);
+	assert.deepEqual(await old.default(), ["old", 1, "old"]);
+	assert.deepEqual(await latest.default(), ["new", 2, "new"]);
+});
+
+test("revisions can share deferred text without consuming another revision's snapshot", async (t) => {
+	const { load, write, root } = createFixture(t, {
+		"src/index.ts": `export default async () => (await import("./lazy.js")).value;`,
+		"src/lazy.ts": `export const value = "old";`,
+	});
+	const first = await load();
+	write("src/index.ts", `export default async () => "second:" + (await import("./lazy.js")).value;`);
+	const second = await load();
+	write("src/lazy.ts", `export const value = "new";`);
+	const third = await load();
+	fs.rmSync(path.join(root, "src"), { recursive: true });
+	assert.equal(await second.default(), "second:old");
+	assert.equal(await first.default(), "old");
+	assert.equal(await third.default(), "second:new");
+});
 
 test("literal lazy imports and their transitive dependencies survive upgrades and cache removal", async (t) => {
 	const { entry, load, cacheRoot, root } = createFixture(t, {
@@ -249,7 +358,7 @@ test("the cache can be disabled and unsupported modules request jiti", async (t)
 		if (previous === undefined) delete process.env.PI_EXTENSION_CACHE;
 		else process.env.PI_EXTENSION_CACHE = previous;
 	}
-	for (const ext of ["cts", "tsx", "cjs"]) {
+	for (const ext of ["cts", "tsx", "jsx"]) {
 		write(`src/other.${ext}`, `module.exports = () => 2;`);
 		assert.equal(await importExtensionModuleWithCache(path.join(root, `src/other.${ext}`), { cacheRoot }), undefined);
 	}

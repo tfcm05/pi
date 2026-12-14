@@ -48,6 +48,7 @@ typedef struct {
 	int has_pending;
 	int64_t ready_deadline_ms;
 	int64_t idle_since_ms;
+	uint64_t last_request;
 	pi_frame pending;
 } pool_worker;
 
@@ -258,13 +259,19 @@ static int build_changed(void) {
 	return 1;
 }
 
-static pool_worker *find_idle_worker(void) {
+static int worker_idle(const pool_worker *w) {
+	return w->alive && w->ready && !w->busy && !w->has_pending;
+}
+
+static pool_worker *find_idle_worker(uint64_t hint) {
+	pool_worker *first = NULL;
 	for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
-		if (workers[i].alive && workers[i].ready && !workers[i].busy && !workers[i].has_pending) {
-			return &workers[i];
-		}
+		pool_worker *w = &workers[i];
+		if (!worker_idle(w)) continue;
+		if (w->last_request == hint) return w;
+		if (!first) first = w;
 	}
-	return NULL;
+	return first;
 }
 
 static int has_ready_worker(void) {
@@ -436,53 +443,33 @@ static int spawn_worker(pool_worker *w) {
 	return 0;
 }
 
-static int idle_ready_count(void) {
-	int n = 0;
-	for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
-		pool_worker *w = &workers[i];
-		if (w->alive && w->ready && !w->busy && !w->has_pending) n++;
-	}
-	return n;
-}
-
-static int64_t shrink_deadline_ms(void) {
-	if (idle_ready_count() <= 1) return 0;
-	int64_t deadline = 0;
-	for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
-		pool_worker *w = &workers[i];
-		if (!w->alive || !w->ready || w->busy || w->has_pending) continue;
-		int64_t at = w->idle_since_ms + surplus_grace_ms;
-		if (deadline == 0 || at < deadline) deadline = at;
-	}
-	return deadline;
-}
-
-/* Serve a burst warm, then return to a single worker. Retiring surplus workers the
- * moment they go idle would make the next call in the same burst pay a full boot. */
-static void shrink_workers(void) {
-	if (stopping || pending_stop) return;
-	while (idle_ready_count() > 1) {
-		int victim = -1;
-		int64_t oldest = 0;
-		int64_t now = pi_now_ms();
+/* Keep one warm worker after a burst. Return the next actionable deadline so
+ * poll cannot spin on a stale timeout when retirement is suspended. */
+static int64_t shrink_workers(int64_t now) {
+	while (!stopping && !pending_stop) {
+		pool_worker *oldest = NULL;
+		int idle = 0;
 		for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
 			pool_worker *w = &workers[i];
-			if (!w->alive || !w->ready || w->busy || w->has_pending) continue;
-			if (now - w->idle_since_ms < surplus_grace_ms) continue;
-			if (victim < 0 || w->idle_since_ms < oldest) {
-				victim = i;
-				oldest = w->idle_since_ms;
-			}
+			if (!worker_idle(w)) continue;
+			idle++;
+			if (!oldest || w->idle_since_ms < oldest->idle_since_ms) oldest = w;
 		}
-		if (victim < 0) return;
-		retire_worker(&workers[victim]);
+		if (idle <= 1) break;
+		int64_t deadline = oldest->idle_since_ms + surplus_grace_ms;
+		if (deadline > now) return deadline;
+		retire_worker(oldest);
 	}
+	return 0;
 }
 
 static int take_or_spawn(pi_frame *frame) {
-	pool_worker *idle = find_idle_worker();
+	/* Order idle slots only. The worker still independently verifies the full
+	 * context and process state before accepting a request. */
+	uint64_t hint = fnv1a(14695981039346656037ULL, frame->payload, frame->payload_len);
+	pool_worker *idle = find_idle_worker(hint);
 	if (idle) {
-		idle->busy = 1;
+		idle->last_request = hint;
 		idle->idle_since_ms = 0;
 		return dispatch_to_worker(idle, frame);
 	}
@@ -494,6 +481,7 @@ static int take_or_spawn(pi_frame *frame) {
 		return 0;
 	}
 	slot->pending = *frame;
+	slot->last_request = hint;
 	slot->has_pending = 1;
 	slot->busy = 1;
 	pi_frame_init(frame);
@@ -640,8 +628,15 @@ static void cleanup_and_exit(int code) {
 
 void pi_supervisor_run(const char *node_path, const char *real_bin, const char *addon_path) {
 	if (!real_bin || !real_bin[0]) _exit(127);
-	if (strlen(real_bin) >= sizeof(worker_bin)) _exit(127);
-	memcpy(worker_bin, real_bin, strlen(real_bin) + 1);
+	/* PI_REAL_BIN can be relative. Resolve it before detaching from the
+	 * launch directory, which may disappear between client requests. */
+	if (real_bin[0] == '/') {
+		if (strlen(real_bin) >= sizeof(worker_bin)) _exit(127);
+		memcpy(worker_bin, real_bin, strlen(real_bin) + 1);
+	} else if (!realpath(real_bin, worker_bin)) {
+		_exit(127);
+	}
+	if (chdir("/") != 0) _exit(127);
 	worker_node[0] = '\0';
 	worker_addon[0] = '\0';
 	if (node_path && node_path[0]) {
@@ -727,7 +722,7 @@ void pi_supervisor_run(const char *node_path, const char *real_bin, const char *
 			if (w->pid > 0) (void)kill(w->pid, SIGTERM);
 			retire_worker(w);
 		}
-		shrink_workers();
+		int64_t shrink_deadline = shrink_workers(now);
 		/* A failed first boot must not leave a live listener reporting success. */
 		if (!alive_count()) cleanup_and_exit(1);
 		if (pending_stop && in_flight() == 0) {
@@ -747,7 +742,7 @@ void pi_supervisor_run(const char *node_path, const char *real_bin, const char *
 		int timeout = PI_ACCEPT_POLL_MS;
 		now = pi_now_ms();
 		limit_wait(&timeout, now, idle_deadline_ms);
-		limit_wait(&timeout, now, shrink_deadline_ms());
+		limit_wait(&timeout, now, shrink_deadline);
 		for (int i = 0; i < PI_WORKER_CAP_MAX; i++) {
 			pool_worker *w = &workers[i];
 			worker_fds[i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };

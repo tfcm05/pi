@@ -180,6 +180,90 @@ test("a top-level exception is reported without rerunning extension side effects
 	assert.equal(readFileSync(marker, "utf8"), "run");
 });
 
+test("CommonJS globals work without replaying top-level effects", async (t) => {
+	const cwd = extensionDir(t);
+	writeFileSync(join(cwd, "package.json"), `{"type":"module"}`);
+	for (const [name, expression] of [
+		["dirname.ts", "__dirname"],
+		["filename.js", "__filename"],
+		["require.mjs", 'require("node:path").sep'],
+		["require-reference.ts", "require"],
+		["module.ts", "module.filename"],
+		["alias.ts", 'require("pi-tui").Text'],
+	]) {
+		const entry = join(cwd, name);
+		const marker = `${entry}.marker`;
+		writeFileSync(entry, `import { appendFileSync } from "node:fs";
+			appendFileSync(${JSON.stringify(marker)}, "run");
+			const value = ${expression};
+			export default (pi) => { if (value) pi.registerFlag("ok", { type: "boolean" }); };`);
+		const result = await loadExtensionsCached([entry], cwd);
+		assert.deepEqual(result.errors, []);
+		assert.ok(result.extensions[0].flags.has("ok"));
+		assert.equal(readFileSync(marker, "utf8"), "run", expression);
+	}
+});
+
+test("a CommonJS entry refreshes on edit without a second native execution", async (t) => {
+	const cwd = extensionDir(t);
+	const entry = join(cwd, "extension.cjs");
+	const marker = join(cwd, "marker");
+	for (const name of ["first", "second"]) {
+		writeFileSync(entry, `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "${name}");
+			module.exports = pi => pi.registerFlag("${name}", { type: "boolean" });`);
+		const result = await loadExtensionsCached([entry], cwd);
+		assert.deepEqual(result.errors, []);
+		assert.deepEqual([...result.extensions[0].flags.keys()], [name]);
+	}
+	assert.equal(readFileSync(marker, "utf8"), "firstsecond");
+});
+
+test("transpiled CommonJS factories keep their default export and refresh local JSON", async (t) => {
+	const cwd = extensionDir(t);
+	for (const ext of ["cjs", "js"]) {
+		const entry = join(cwd, `extension.${ext}`);
+		writeFileSync(entry, `Object.defineProperty(exports, "__esModule", { value: true });
+			const config = require("./config.json");
+			exports.default = pi => pi.registerFlag(config.name, { type: "boolean" });`);
+		for (const name of ["before", "after"]) {
+			writeFileSync(join(cwd, "config.json"), JSON.stringify({ name }));
+			const result = await loadExtensionsCached([entry], cwd);
+			assert.deepEqual(result.errors, [], ext);
+			assert.deepEqual([...result.extensions[0].flags.keys()], [name], ext);
+		}
+	}
+});
+
+test("a mixed ESM dependency runs once and rechecks its local require on reload", async (t) => {
+	const cwd = extensionDir(t);
+	const entry = join(cwd, "extension.ts");
+	const marker = join(cwd, "marker");
+	writeFileSync(entry, `import { name } from "./dep.mjs"; export default pi => pi.registerFlag(name, { type: "boolean" });`);
+	writeFileSync(join(cwd, "dep.mjs"), `import { appendFileSync } from "node:fs";
+		appendFileSync(${JSON.stringify(marker)}, "run");
+		export const name = require("./value.json").name;`);
+	for (const name of ["first", "second"]) {
+		writeFileSync(join(cwd, "value.json"), JSON.stringify({ name }));
+		const result = await loadExtensionsCached([entry], cwd);
+		assert.deepEqual(result.errors, []);
+		assert.deepEqual([...result.extensions[0].flags.keys()], [name]);
+	}
+	assert.equal(readFileSync(marker, "utf8"), "runrun");
+});
+
+test("a top-level dynamic link failure never replays an already executing graph", async (t) => {
+	const cwd = extensionDir(t);
+	const entry = join(cwd, "extension.ts");
+	const marker = join(cwd, "marker");
+	writeFileSync(entry, `import { appendFileSync } from "node:fs";
+		appendFileSync(${JSON.stringify(marker)}, "run");
+		await import("./missing"); export default () => {};`);
+	const result = await loadExtensionsCached([entry], cwd);
+	assert.equal(result.errors.length, 1);
+	assert.match(result.errors[0].error, /missing/);
+	assert.equal(readFileSync(marker, "utf8"), "run");
+});
+
 test("extension factories can use virtual aliases, CommonJS and jiti-only dependencies", async (t) => {
 	const cwd = extensionDir(t);
 	writeFileSync(join(cwd, "helper.cts"), `export const name: string = "compat";`);

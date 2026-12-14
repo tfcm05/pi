@@ -5,6 +5,7 @@
  * so a request can finish without ending the worker. Loaded only when
  * PI_DAEMON_WORKER is truthy; the addon is opened here, not at import time.
  */
+import { createHook } from "node:async_hooks";
 import { Console } from "node:console";
 import { hash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -414,6 +415,30 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 		throw new Error(`daemon worker could not signal readiness: ${message}`);
 	}
 
+	// getActiveResourcesInfo() omits unref'ed timers. They still run while the
+	// worker waits for input, and could otherwise write to a later client's stdio.
+	// Start afresh at the first file import in each request, after the CLI's
+	// own startup deadlines, without instrumenting built-in-only workers.
+	let fileModuleLoaded = false;
+	const timers = new Set<number>();
+	// A destroy hook also makes Node track promise lifetimes. Only pay that
+	// cost while a timer actually needs tracking.
+	const destroyHook = createHook({
+		destroy(id) {
+			if (timers.delete(id) && timers.size === 0) destroyHook.disable();
+		},
+	});
+	const timerHook = createHook({
+		init(id, type) {
+			if (type !== "Timeout" && type !== "Immediate") return;
+			if (!timers.size) destroyHook.enable();
+			timers.add(id);
+		},
+	});
+	extensionHostState.onFileLoad = () => {
+		fileModuleLoaded = true;
+		timerHook.enable();
+	};
 	try {
 		while (!stopping) {
 			/* A worker whose supervisor died has nobody left to serve. Keep serving the
@@ -520,27 +545,33 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 					// A damaged process must not be advertised as ready for another client.
 					stopping = true;
 				}
+				// Finish the reuse checks before replying. Otherwise an immediate next
+				// command can arrive while this worker still looks busy to the pool.
+				if (fileModuleLoaded) {
+					timerHook.disable();
+					extensionContext = context;
+					// Stdio callbacks are still closing here. Check for other referenced
+					// handles at the next dispatch, after libuv has drained them.
+					stopping ||= extensionHostState.retireAfterRequest || exitCode !== 0 || timers.size > 0 ||
+						!isDeepStrictEqual(hostListeners, listeners()) || process.getActiveResourcesInfo().includes("Timeout");
+				}
 				try {
 					addon.reply(req.clientFd, exitCode);
 				} catch {
 					/* client already gone */
-				}
-				control.close();
-				if (extensionHostState.fileModuleLoaded) {
-					extensionContext = context;
-					// Stdio callbacks are still closing here. Check for other referenced
-					// handles at the next dispatch, after libuv has drained them.
-					stopping ||= extensionHostState.retireAfterRequest || exitCode !== 0 ||
-						!isDeepStrictEqual(hostListeners, listeners()) || process.getActiveResourcesInfo().includes("Timeout");
 				}
 				try {
 					if (!stopping) addon.notify(controlFd);
 				} catch {
 					stopping = true;
 				}
+				control.close();
 			}
 		}
 	} finally {
+		delete extensionHostState.onFileLoad;
+		timerHook.disable();
+		destroyHook.disable();
 		try {
 			addon.closeFd(controlFd);
 		} catch {
@@ -548,5 +579,5 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 		}
 	}
 	// An extension may have left referenced handles that would keep a retired worker alive.
-	if (extensionHostState.fileModuleLoaded) nativeExit(0);
+	if (fileModuleLoaded) nativeExit(0);
 }

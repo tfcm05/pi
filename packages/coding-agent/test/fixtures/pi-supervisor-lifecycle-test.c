@@ -180,6 +180,16 @@ int main(int argc, char **argv) {
 	handoff(argv[1], 0, 0);
 	handoff(argv[1], 1, 0);
 	handoff(argv[1], 0, 1);
+
+	/* A deferred stop suppresses shrinking. An expired shrink deadline must
+	 * not force poll() to spin while the last client is still running. */
+	workers[0] = (pool_worker){ .alive = 1, .ready = 1, .busy = 1 };
+	workers[1] = workers[2] = (pool_worker){ .fd = -1, .alive = 1, .ready = 1, .idle_since_ms = 1 };
+	assert(shrink_workers(1) == 1 + surplus_grace_ms);
+	request_stop();
+	assert(pending_stop && !stopping);
+	assert(shrink_workers(1 + surplus_grace_ms) == 0);
+	assert(workers[1].alive && workers[2].alive);
 	puts("supervisor lifecycle and capacity checks passed");
 	return 0;
 }

@@ -567,7 +567,7 @@ function createExtensionAPI(
 }
 
 async function loadExtensionModule(extensionPath: string): Promise<ExtensionFactory | undefined> {
-	extensionHostState.fileModuleLoaded = true;
+	extensionHostState.onFileLoad?.();
 	const file = canonicalizePath(extensionPath);
 	const virtualModules = usesEmbeddedModules || isTypeScriptSourceRuntime ? await getVirtualModules() : undefined;
 	const aliases = virtualModules ? undefined : getAliases();
@@ -592,13 +592,22 @@ async function loadExtensionModule(extensionPath: string): Promise<ExtensionFact
 				process.env.PI_EXTENSION_CACHE_DEBUG === "1" ? (message: string) => console.warn(message) : undefined,
 		});
 		if (cached !== undefined) {
-			const factory = (cached as { default?: unknown }).default;
+			// Node wraps the entire CommonJS exports object in the ESM default.
+			let factory = (cached as { default?: unknown }).default;
+			if (factory && typeof factory === "object" && "default" in factory && /\.c?js$/i.test(file)) {
+				factory = factory.default;
+			}
 			return typeof factory === "function" ? (factory as ExtensionFactory) : undefined;
 		}
 	}
 	const createJitiImpl = await getCreateJiti();
 	const jiti = createJitiImpl(import.meta.url, jitiOptions);
-	const factory = await jiti.import(file, { default: true });
+	// jiti.import may try native JS first even with tryNative disabled, replaying
+	// a failed evaluation or returning a stale CommonJS module after an edit.
+	const mod = /\.[cm]?js$/i.test(file) && !isBunBinary
+		? await jiti.evalModule(fs.readFileSync(file, "utf8"), { filename: file, async: true, forceTranspile: true })
+		: await jiti.import(file);
+	const factory = (mod as { default?: unknown } | undefined)?.default ?? mod;
 	return typeof factory === "function" ? (factory as ExtensionFactory) : undefined;
 }
 

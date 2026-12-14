@@ -1,6 +1,6 @@
 import { hash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { registerHooks, stripTypeScriptTypes } from "node:module";
+import { createRequire, registerHooks, stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getCacheDir } from "../../../utils/storage/config.ts";
@@ -20,6 +20,8 @@ interface Graph {
 	entry: string;
 	revision: number;
 	failed?: boolean;
+	started?: boolean;
+	commonJS?: Set<string>;
 	tag: string;
 	root: string;
 	objects: string;
@@ -29,35 +31,25 @@ interface Graph {
 	files: Map<string, string>;
 	resolutions: Map<string, string>;
 	deferred: Map<string, string>;
+	previous?: Graph;
 }
 
 const current = new Map<string, Graph>();
 const owners = new Map<string, Graph>();
 const hostUrls = new WeakMap<object, string>();
 const hosts = new Map<string, object>();
-const MODULE = /\.m?[jt]s$/i;
+const MODULE = /\.(?:m?[jt]s|cjs)$/i;
+const LOCAL_MODULE = /\.(?:m?[jt]s|cjs|json)$/i;
+const requireParents = new Map<string, Graph>();
+const { cache: requireCache } = createRequire(import.meta.url);
 const JITI_ONLY = /\.(?:cts|[jt]sx)$/i;
 const LOADER_ID = hash("sha256", import.meta.url).slice(0, 16);
 const HOST_KEY = `pi:extensions:${LOADER_ID}`;
+const HOST_ACCESS = `globalThis[Symbol.for(${JSON.stringify(HOST_KEY)})]`;
 const TRANSFORM = `pi-extension:1:${process.versions.node}:transform\0`;
 const DAY = 86_400_000;
 const swept = new Map<string, number>();
 let installed = false;
-
-class CacheUnsupported extends Error {}
-
-function canFallback(error: unknown, tag: string): boolean {
-	if (error instanceof CacheUnsupported) return true;
-	if (!(error instanceof Error)) return false;
-	if (error instanceof ReferenceError) {
-		return /^(?:require|module|exports|__dirname|__filename) is not defined/.test(error.message);
-	}
-	// A tagged frame indicates user code already ran, e.g. JSON.parse or readFileSync threw.
-	if (error.stack?.includes(tag)) return false;
-	if (error instanceof SyntaxError) return true;
-	const code = "code" in error ? error.code : undefined;
-	return typeof code === "string" && /^(?:ERR_|ENOENT|ENOTDIR|EACCES)/.test(code);
-}
 
 /** Check only observed inputs, not every file distributed with the package. */
 function unchanged(graph: Graph): boolean {
@@ -98,7 +90,12 @@ export async function importExtensionModuleWithCache(
 		} else {
 			// Node cannot unload an old ESM graph. The daemon should retire after
 			// serving this revision, not accumulate versions on every source edit.
-			if (previous) extensionHostState.retireAfterRequest = true;
+			if (previous) {
+				extensionHostState.retireAfterRequest = true;
+				// A .cjs parent can retain the result of require("./child.json").
+				// Drop only this graph's local require chain, never npm dependencies.
+				for (const name of previous.commonJS ?? []) delete requireCache[name];
+			}
 			const files = new Map<string, string>();
 			let root = path.dirname(file);
 			for (;;) {
@@ -126,40 +123,80 @@ export async function importExtensionModuleWithCache(
 				objects,
 				aliases: options.aliases,
 				virtualModules: options.virtualModules,
+				loadDeferred: options.loadDeferred,
 				files,
 				resolutions: new Map(),
 				deferred: new Map(),
+				previous,
 			};
 			if (!installed) installHooks();
 			owners.set(graph.entry, graph);
 			current.set(file, graph);
 		}
-		const namespace = await import(graph.entry);
-		graph.loadDeferred ??= options.loadDeferred;
-		return namespace;
+		return await import(graph.entry);
 	} catch (error) {
 		if (graph) {
 			graph.failed = true;
 			graph.deferred.clear();
 			for (const [url, owner] of owners) if (owner === graph) owners.delete(url);
-			// Replaying arbitrary top-level exceptions through jiti would execute
-			// extension side effects twice. Only retry link and compatibility errors.
-			if (!canFallback(error, graph.tag)) throw error;
+			for (const [url, owner] of requireParents) if (owner === graph) requireParents.delete(url);
+			// Once evaluation has begun, retrying even a link error (e.g. from
+			// top-level await import(...)) could replay user side effects.
+			if (graph.started) throw error;
 		}
 		const reason = error instanceof Error ? error.message : String(error);
 		options.onDiagnostic?.(`extension module cache skipped for ${entryPath}: ${reason}`);
 		return undefined;
+	} finally {
+		if (graph) graph.previous = undefined;
 	}
 }
 
-// These hooks are process-wide, including for require(). Only explicitly tagged
-// parents participate. In particular, never alias imports inside npm dependencies.
+// Node keys CommonJS by filename, not URL. An older revision can perform its
+// first lazy import after a newer one, even when only a child has changed.
+function trackCommonJS(graph: Graph, file: string): void {
+	const url = pathToFileURL(file).href;
+	const prior = requireParents.get(url);
+	if (prior && prior !== graph) delete requireCache[file];
+	requireParents.set(url, graph);
+	(graph.commonJS ??= new Set()).add(file);
+}
+
+// Only tagged parents can redirect imports. createRequire(import.meta.url) uses
+// the original URL, so observe its local dependency chain without changing it.
 function installHooks(): void {
+	Object.defineProperty(globalThis, Symbol.for(HOST_KEY), {
+		value(id: string, original?: NodeJS.Require) {
+			const graph = owners.get(id);
+			if (graph) graph.started = true;
+			if (original && graph) {
+				// Keep Node's revision-aware ESM adapter for local imports. Bare
+				// names must reach our alias hook before Node resolves them.
+				const tagged = createRequire(id);
+				const scoped = (name: string) => (name.startsWith(".") || path.isAbsolute(name) ? original(name) : tagged(name));
+				return Object.assign(scoped, tagged);
+			}
+			return hosts.get(id);
+		},
+	});
 	registerHooks({
 		resolve(specifier, context, next) {
 			if (owners.has(specifier)) return { url: specifier, shortCircuit: true };
 			const graph = context.parentURL && owners.get(context.parentURL);
-			if (!graph || !context.parentURL) return next(specifier, context);
+			if (!graph || !context.parentURL) {
+				const resolved = next(specifier, context);
+				const parent = context.parentURL && requireParents.get(context.parentURL);
+				if (parent && resolved.url.startsWith("file:") && (specifier.startsWith(".") || path.isAbsolute(specifier))) {
+					const file = localFile(parent, fileURLToPath(resolved.url));
+					if (file) {
+						trackCommonJS(parent, file);
+						if (!parent.files.has(file)) {
+							parent.files.set(file, hash("sha256", TRANSFORM + fs.readFileSync(file, "utf8")));
+						}
+					}
+				}
+				return resolved;
+			}
 			if (graph.virtualModules && Object.hasOwn(graph.virtualModules, specifier)) {
 				const namespace = graph.virtualModules[specifier] as object;
 				let url = hostUrls.get(namespace);
@@ -191,6 +228,9 @@ function installHooks(): void {
 			const base = fileURLToPath(target);
 			const file = JITI_ONLY.test(base) ? base : localFile(graph, base, specifier.startsWith("."));
 			if (file) {
+				const conditions = context.conditions;
+				const required = conditions instanceof Set ? conditions.has("require") : conditions.includes("require");
+				if (required || graph.commonJS?.has(fileURLToPath(context.parentURL))) trackCommonJS(graph, file);
 				const url = pathToFileURL(file).href + target.search + target.hash + graph.tag;
 				owners.set(url, graph);
 				return { url, shortCircuit: true };
@@ -207,28 +247,49 @@ function installHooks(): void {
 			graph.deferred.delete(file);
 			const digest = hash("sha256", TRANSFORM + raw);
 			graph.files.set(file, digest);
-			if (JITI_ONLY.test(file) || /^\s*(?:module\.exports|exports\.\w+)\s*=/m.test(raw)) {
-				if (!graph.loadDeferred) throw new CacheUnsupported(`unsupported extension dependency ${file}`);
+			if (/\.json$/i.test(file)) return { format: "json", source: raw, shortCircuit: true };
+			const commonExports = /(?:^|[;{}])\s*(?:module\s*\.\s*exports\b|exports\s*[.\[])/m.test(raw);
+			if (file.endsWith(".cjs") || (commonExports && file.endsWith(".js") && !/\b(?:import|export)\s/.test(raw))) {
+				trackCommonJS(graph, file);
+				// Keep the directive prologue and Node's CommonJS arguments intact.
+				const source = `(function (exports, require, module, __filename, __dirname) {\n${raw.replace(/^#!/, "//")}\n` +
+					`}).call(this, exports, ${HOST_ACCESS}(${JSON.stringify(url)}, require), module, __filename, __dirname);`;
+				return { format: "commonjs", source, shortCircuit: true };
+			}
+			// Choose the compatibility path while linking, before top-level effects run.
+			const needsModule = /(?<![\w$./"'`])module\s*[.\[]/.test(raw) &&
+				!/\b(?:const|let|var|import)\s+(?:\*\s+as\s+)?module\b/.test(raw);
+			if (JITI_ONLY.test(file) || commonExports || needsModule) {
+				if (!graph.started || !graph.loadDeferred) throw new Error(`unsupported extension dependency ${file}`);
 				const value = graph.loadDeferred(file);
 				const namespace = { default: value, ...(value && typeof value === "object" ? value : {}) };
 				hosts.set(url, namespace);
 				return { format: "module", source: shimSource(url, namespace), shortCircuit: true };
 			}
 			let source = /\.m?ts$/i.test(file) ? transform(raw, graph.objects, digest) : raw;
+			if (source.includes("createRequire")) requireParents.set(pathToFileURL(file).href, graph);
 			pinDeferredImports(graph, file, source);
+			let prefix = "";
+			if (url === graph.entry) {
+				// The first static dependency runs after the entire graph links, but
+				// before any user module. Never infer that boundary from a stack trace.
+				const start = `${HOST_ACCESS}(${JSON.stringify(url)})`;
+				prefix = `import "data:text/javascript,${encodeURIComponent(start)}";\n`;
+			}
+			prefix += commonJSBindings(source);
 			if (source.includes("meta")) {
 				// Hide only our private fragment. Node supplies the original filename,
 				// dirname and resolver. Never replace text inside the user's program.
 				const tag = JSON.stringify(graph.tag);
-				const init = `((meta, resolve, tag) => {
+				prefix += `((meta, resolve, tag) => {
 					meta.url = meta.url.slice(0, -tag.length);
 					meta.resolve = (...args) => {
 						const url = resolve(...args);
 						return url.endsWith(tag) ? url.slice(0, -tag.length) : url;
 					};
 				})(import.meta, import.meta.resolve, ${tag});\n`;
-				source = init + source.replace(/^#!/, "//");
 			}
+			if (prefix) source = prefix + source.replace(/^#!/, "//");
 			return { format: "module", source, shortCircuit: true };
 		},
 	});
@@ -237,16 +298,30 @@ function installHooks(): void {
 
 /** One in-memory ESM bridge per host namespace, including all its aliases. */
 function shimSource(url: string, host: object): string {
-	const key = Symbol.for(HOST_KEY);
-	if (!Object.hasOwn(globalThis, key)) {
-		Object.defineProperty(globalThis, key, { value: (id: string) => hosts.get(id) });
-	}
-	const lines = [`const host = globalThis[Symbol.for(${JSON.stringify(HOST_KEY)})](${JSON.stringify(url)});`];
+	const lines = [`const host = ${HOST_ACCESS}(${JSON.stringify(url)});`];
 	for (const [index, name] of Object.keys(host).entries()) {
 		const quoted = JSON.stringify(name);
 		lines.push(`const e${index} = host[${quoted}]; export { e${index} as ${quoted} };`);
 	}
 	return lines.join("\n");
+}
+
+// Mixed ESM files may use CommonJS globals, including inside a factory. Provide
+// missing bindings before user code, without retrying the file through jiti.
+function commonJSBindings(source: string): string {
+	let bindings = "";
+	if (/\b__dirname\b/.test(source) && !/\b(?:const|let|var)\s+__dirname\b/.test(source)) {
+		bindings += "const __dirname = import.meta.dirname;\n";
+	}
+	if (/\b__filename\b/.test(source) && !/\b(?:const|let|var)\s+__filename\b/.test(source)) {
+		bindings += "const __filename = import.meta.filename;\n";
+	}
+	if (/(?<![\w$./"'`])require\b/.test(source) && !/\b(?:const|let|var|function)\s+require\b/.test(source)) {
+		// Capture the tagged URL before hiding it from the extension.
+		bindings += 'import { createRequire as __piCreateRequire } from "node:module";\n';
+		bindings += "const require = __piCreateRequire(import.meta.url);\n";
+	}
+	return bindings;
 }
 
 function resolveModuleFile(base: string): string | undefined {
@@ -270,9 +345,9 @@ function localFile(graph: Graph, base: string, explicitRelative = false): string
 	// Never speculate about files outside the package when pinning lazy imports.
 	if (!explicitRelative && (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel))) return undefined;
 	if (rel.split(path.sep).includes("node_modules")) return undefined;
-	if (path.extname(base) && !MODULE.test(base)) return undefined;
+	if (path.extname(base) && !LOCAL_MODULE.test(base)) return undefined;
 	const file = resolveModuleFile(base);
-	if (!file || !MODULE.test(file)) return undefined;
+	if (!file || !LOCAL_MODULE.test(file)) return undefined;
 	graph.resolutions.set(base, file);
 	return file;
 }
@@ -289,19 +364,22 @@ function pinDeferredImports(graph: Graph, file: string, source: string): void {
 		// factory runs. It is too late to switch loaders at the first lazy call.
 		const literals = parent === file
 			? /\bimport\s*\(\s*["'](\.{1,2}\/[^"'\n]+)["']\s*[,)]/g
-			: /\b(?:from|import\s*\(?)\s*["'](\.{1,2}\/[^"'\n]+)["']/g;
+			: /\b(?:from|import\s*\(?|require\s*\()\s*["'](\.{1,2}\/[^"'\n]+)["']/g;
 		for (const [, name] of code.matchAll(literals)) {
-			if (JITI_ONLY.test(name) || /\.(?:json|cjs)$/i.test(name)) {
-				throw new CacheUnsupported(`unsupported deferred dependency ${name}`);
+			if (JITI_ONLY.test(name)) {
+				throw new Error(`unsupported deferred dependency ${name}`);
 			}
 			try {
 				const base = fileURLToPath(new URL(name, pathToFileURL(parent)));
 				const target = localFile(graph, base);
 				if (!target || graph.files.has(target) || graph.files.size >= 5000) continue;
 				const raw = fs.readFileSync(target, "utf8");
-				graph.files.set(target, hash("sha256", TRANSFORM + raw));
-				graph.deferred.set(target, raw);
-				pending.push([target, raw]);
+				const digest = hash("sha256", TRANSFORM + raw);
+				graph.files.set(target, digest);
+				// Share immutable bytes, not a map whose entries are consumed at first import.
+				const shared = graph.previous?.files.get(target) === digest ? graph.previous.deferred.get(target) : undefined;
+				graph.deferred.set(target, shared ?? raw);
+				if (!target.endsWith(".json")) pending.push([target, raw]);
 			} catch {
 				// Optional imports, strings and comments must not prevent loading.
 			}
