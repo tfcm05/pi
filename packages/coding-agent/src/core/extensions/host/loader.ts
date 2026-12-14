@@ -1,7 +1,4 @@
-/**
- * Extension loader - loads TypeScript extension modules using jiti.
- *
- */
+/** Extension loader: native ESM with a jiti compatibility path. */
 
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
@@ -74,8 +71,7 @@ function getVirtualModules(): Promise<Record<string, unknown>> {
 		// Binding stays deferred until an extension resolves `pi-coding-agent`, so cold
 		// paths never evaluate the API surface, and core carries no api/ edge.
 		await virtual.bindHostViaProvider();
-		// Snapshot the bound namespaces, not their contents. The mirror can fingerprint
-		// this immutable table once without freezing the host or its exported values.
+		// A stable namespace table lets the native loader reuse unchanged graphs.
 		return Object.freeze({ ...virtual.VIRTUAL_MODULES });
 	})();
 	return virtualModulesPromise;
@@ -572,40 +568,37 @@ function createExtensionAPI(
 
 async function loadExtensionModule(extensionPath: string): Promise<ExtensionFactory | undefined> {
 	extensionHostState.fileModuleLoaded = true;
-	/* Extension packages are thousands of modules of TypeScript; the cache mirrors
-	 * the graph as plain ESM so Node resolves it natively instead of jiti probing
-	 * every candidate path (~88k stat calls per start). Embedded-module runtimes
-	 * (bundled CLI, compiled binary) get generated shims that re-export the same
-	 * host instances jiti's virtualModules would hand out. TypeScript-source dev
-	 * runs keep using jiti because they resolve through tsconfig paths. */
-	if (!isTypeScriptSourceRuntime) {
+	const file = canonicalizePath(extensionPath);
+	const virtualModules = usesEmbeddedModules || isTypeScriptSourceRuntime ? await getVirtualModules() : undefined;
+	const aliases = virtualModules ? undefined : getAliases();
+	const resolutionOptions = usesEmbeddedModules
+		? { virtualModules, tryNative: false }
+		: isTypeScriptSourceRuntime
+			? { virtualModules, tsconfigPaths: true }
+			: { alias: aliases };
+	const jitiOptions = { moduleCache: false, ...resolutionOptions };
+	if (!isBunBinary && process.env.PI_EXTENSION_CACHE !== "0") {
 		const { importExtensionModuleWithCache } = await getModuleCache();
-		const cached = await importExtensionModuleWithCache(canonicalizePath(extensionPath), {
-			aliases: usesEmbeddedModules ? undefined : getAliases(),
-			virtualModules: usesEmbeddedModules ? await getVirtualModules() : undefined,
+		const cached = await importExtensionModuleWithCache(file, {
+			aliases,
+			virtualModules,
+			// A computed dependency can first reveal its format after the factory
+			// has started. The Node hook is synchronous and cannot replay the entry.
+			loadDeferred(dependency) {
+				const legacy = require("jiti") as { createJiti: typeof createJiti };
+				return legacy.createJiti(file, jitiOptions)(dependency);
+			},
 			onDiagnostic:
 				process.env.PI_EXTENSION_CACHE_DEBUG === "1" ? (message: string) => console.warn(message) : undefined,
 		});
-		const cachedFactory = (cached as { default?: unknown } | undefined)?.default;
-		if (typeof cachedFactory === "function") {
-			return cachedFactory as ExtensionFactory;
+		if (cached !== undefined) {
+			const factory = (cached as { default?: unknown }).default;
+			return typeof factory === "function" ? (factory as ExtensionFactory) : undefined;
 		}
 	}
 	const createJitiImpl = await getCreateJiti();
-	// Compiled binaries and the bundled Node distribution use embedded modules.
-	// Source TypeScript reuses host modules and root tsconfig paths. Unbundled
-	// Node builds use dist aliases and do not need the bundled virtual modules.
-	const resolutionOptions = usesEmbeddedModules
-		? { virtualModules: await getVirtualModules(), tryNative: false }
-		: isTypeScriptSourceRuntime
-			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
-			: { alias: getAliases() };
-	const jiti = createJitiImpl(import.meta.url, {
-		moduleCache: false,
-		...resolutionOptions,
-	});
-
-	const factory = await jiti.import(canonicalizePath(extensionPath), { default: true });
+	const jiti = createJitiImpl(import.meta.url, jitiOptions);
+	const factory = await jiti.import(file, { default: true });
 	return typeof factory === "function" ? (factory as ExtensionFactory) : undefined;
 }
 

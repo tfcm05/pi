@@ -4,7 +4,7 @@ import type { ExtensionError, ExtensionRuntime } from "../contract/types.ts";
 let hostProvider: (() => Promise<object>) | undefined;
 
 /** Monotonic: even a failed file import can leave ESM state and process listeners behind. */
-export const extensionHostState = { fileModuleLoaded: false };
+export const extensionHostState = { fileModuleLoaded: false, retireAfterRequest: false };
 
 export function setExtensionHostProvider(provider: () => Promise<object>): void {
 	hostProvider = provider;

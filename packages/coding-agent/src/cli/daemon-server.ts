@@ -530,8 +530,8 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 					extensionContext = context;
 					// Stdio callbacks are still closing here. Check for other referenced
 					// handles at the next dispatch, after libuv has drained them.
-					stopping ||= exitCode !== 0 || !isDeepStrictEqual(hostListeners, listeners()) ||
-						process.getActiveResourcesInfo().includes("Timeout");
+					stopping ||= extensionHostState.retireAfterRequest || exitCode !== 0 ||
+						!isDeepStrictEqual(hostListeners, listeners()) || process.getActiveResourcesInfo().includes("Timeout");
 				}
 				try {
 					if (!stopping) addon.notify(controlFd);

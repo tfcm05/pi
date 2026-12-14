@@ -8,14 +8,14 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import * as host from "../src/api/extension-entry.ts";
 import * as rootContract from "../src/index.ts";
 import { getAliases, loadExtensionsCached } from "../src/core/extensions/host/loader.ts";
 import { VIRTUAL_MODULES, bindCodingAgentModule } from "../src/core/extensions/host/virtual-modules.ts";
 import { HOST_PROVIDED_EXTENSION_PACKAGES } from "../src/resources/resource-loader.ts";
 import { THEME_KEYS } from "../src/ui-kit/theme/theme-global.ts";
-import { LEGACY_PACKAGE_SCOPES } from "../src/utils/storage/config.ts";
+import { ENV_AGENT_DIR, LEGACY_PACKAGE_SCOPES } from "../src/utils/storage/config.ts";
 
 bindCodingAgentModule(host);
 
@@ -144,17 +144,67 @@ test("coding-agent aliases resolve to the superset entry, /compat to the long ta
 	}
 });
 
-test("a new load in the same project sees edits without resetting a process-wide factory cache", async () => {
-	const cwd = mkdtempSync(join(tmpdir(), "pi-ext-factory-"));
-	const entry = join(cwd, "extension.ts");
-	try {
-		for (const name of ["before", "after"]) {
-			writeFileSync(entry, `export default (pi) => pi.registerFlag("${name}", { type: "boolean" });`);
-			const result = await loadExtensionsCached([entry], cwd);
-			assert.deepEqual(result.errors, []);
-			assert.deepEqual([...result.extensions[0].flags.keys()], [name]);
-		}
-	} finally {
+function extensionDir(t: TestContext): string {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-ext-interop-"));
+	const agent = process.env[ENV_AGENT_DIR];
+	process.env[ENV_AGENT_DIR] = join(cwd, "agent");
+	t.after(() => {
+		if (agent === undefined) delete process.env[ENV_AGENT_DIR];
+		else process.env[ENV_AGENT_DIR] = agent;
 		rmSync(cwd, { recursive: true, force: true });
+	});
+	return cwd;
+}
+
+test("a new load in the same project sees edits without resetting a process-wide factory cache", async (t) => {
+	const cwd = extensionDir(t);
+	const entry = join(cwd, "extension.ts");
+	for (const name of ["before", "after"]) {
+		writeFileSync(entry, `export default (pi) => pi.registerFlag("${name}", { type: "boolean" });`);
+		const result = await loadExtensionsCached([entry], cwd);
+		assert.deepEqual(result.errors, []);
+		assert.deepEqual([...result.extensions[0].flags.keys()], [name]);
+	}
+});
+
+test("a top-level exception is reported without rerunning extension side effects through jiti", async (t) => {
+	const cwd = extensionDir(t);
+	const entry = join(cwd, "throw.ts");
+	const marker = join(cwd, "marker");
+	writeFileSync(entry, `import { appendFileSync } from "node:fs";
+		appendFileSync(${JSON.stringify(marker)}, "run");
+		throw new Error("fixture failed");`);
+	const result = await loadExtensionsCached([entry], cwd);
+	assert.equal(result.errors.length, 1);
+	assert.match(result.errors[0].error, /fixture failed/);
+	assert.equal(readFileSync(marker, "utf8"), "run");
+});
+
+test("extension factories can use virtual aliases, CommonJS and jiti-only dependencies", async (t) => {
+	const cwd = extensionDir(t);
+	writeFileSync(join(cwd, "helper.cts"), `export const name: string = "compat";`);
+	for (const [name, source] of [
+		["host.ts", `import { Text } from "pi-tui";
+			export default async (pi) => {
+				const scoped = await import("${LEGACY_PACKAGE_SCOPES[0]}pi-tui");
+				if (scoped.Text !== Text) throw new Error("duplicate host");
+				pi.registerFlag("host", { type: "boolean" });
+			};`],
+		["common.cjs", `module.exports = pi => pi.registerFlag("common", { type: "boolean" });`],
+		["compat.ts", `export default async (pi) => {
+			const { name } = await import("./helper.cts");
+			pi.registerFlag(name, { type: "boolean" });
+		};`],
+		["computed.ts", `export default async (pi) => {
+			const file = "./helper.cts";
+			const { name } = await import(file);
+			if (name === "compat") pi.registerFlag("computed", { type: "boolean" });
+		};`],
+	]) {
+		const entry = join(cwd, name);
+		writeFileSync(entry, source);
+		const result = await loadExtensionsCached([entry], cwd);
+		assert.deepEqual(result.errors, [], name);
+		assert.deepEqual([...result.extensions[0].flags.keys()], [name.split(".")[0]]);
 	}
 });

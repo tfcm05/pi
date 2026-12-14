@@ -361,6 +361,9 @@ test("file extensions reuse only a matching worker without leaked listeners or t
 	mkdirSync(project);
 	const entry = join(dir, "probe.ts");
 	const marker = join(dir, "state");
+	const helper = join(dir, "revision.ts");
+	let revision = 1;
+	writeFileSync(helper, `export const revision = ${revision};`);
 	const env = {
 		PI_DAEMON: "1",
 		PI_REAL_BIN: join(pkgDir, "src/cli.ts"),
@@ -373,10 +376,11 @@ test("file extensions reuse only a matching worker without leaked listeners or t
 	};
 	writeFileSync(entry, `
 		import { writeFileSync } from "node:fs";
+		import { revision } from "./revision.js";
 		const previous = process.listenerCount("pi-test-listener");
 		if (process.env.PI_TEST_FOO === "dirty") process.on("pi-test-listener", () => {});
 		if (process.env.PI_TEST_FOO === "timer") setInterval(() => {}, 60000);
-		const snapshot = { cwd: process.cwd(), value: process.env.PI_TEST_FOO, pid: process.pid, previous };
+		const snapshot = { cwd: process.cwd(), value: process.env.PI_TEST_FOO, pid: process.pid, previous, revision };
 		export default () => writeFileSync(${JSON.stringify(marker)}, JSON.stringify(snapshot));
 	`);
 	try {
@@ -391,11 +395,17 @@ test("file extensions reuse only a matching worker without leaked listeners or t
 			assert.equal(state.cwd, realpathSync(cwd));
 			assert.equal(state.value, value);
 			assert.equal(state.previous, 0, "a process listener escaped its request");
+			assert.equal(state.revision, revision, "worker reused an outdated dependency");
 			return state.pid;
 		};
 		const first = await probe(dir, "one");
 		assert.equal(await probe(dir, "one"), first, "a clean, matching worker should stay warm");
-		assert.notEqual(await probe(dir, "two"), first);
+		revision++;
+		writeFileSync(helper, `export const revision = ${revision};`);
+		assert.equal(await probe(dir, "one"), first, "the current request should see the new revision");
+		const refreshed = await probe(dir, "one");
+		assert.notEqual(refreshed, first, "the previous ESM graph should retire after the request");
+		assert.notEqual(await probe(dir, "two"), refreshed);
 		assert.notEqual(await probe(dir, "clean"), await probe(project, "clean"));
 		assert.notEqual(await probe(dir, "args"), await probe(dir, "args", "--no-session"));
 		assert.notEqual(await probe(dir, "dirty"), await probe(dir, "dirty"));
