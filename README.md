@@ -85,6 +85,8 @@ pnpm build:offline
 
 扩展在原目录解析依赖，TypeScript 转译结果按源码内容缓存在 `~/.pi/agent/cache/extensions/objects/`，可跨进程复用。原生加载器在复用前校验扩展入口和已跟踪的本地依赖，包括 `.cjs` 和 `.json`。发生变更时，本次请求使用新代码，完成后工作进程退出，避免旧版模块常驻。不同版本可共享内容相同的延迟导入源码，不共享这份快照的执行状态。未变更的模块仍可能保留顶层变量，需要每次使用独立进程时设置 `PI_DAEMON=0`。
 
+在默认 Node CLI 中，扩展只使用传入的 `pi`、`pi-tui` 或 `typebox` 根入口时，不会额外加载完整的 `pi-coding-agent` 入口和 TypeBox 校验器。只需要类型时请用 `import type { ExtensionAPI } from "pi-coding-agent"`。运行时导入 `pi-coding-agent`、`pi-coding-agent/compat` 或对应的旧作用域包名，仍会得到同一套宿主导出。
+
 原生加载器在执行扩展前遇到不支持的模块会回退到 jiti。开始执行后若抛出异常，加载器会报告错误，不会重跑扩展入口。设置 `PI_EXTENSION_CACHE_DEBUG=1` 可查看回退原因。设置 `PI_EXTENSION_CACHE=0` 可直接使用 jiti，此时不做上述依赖校验；更新本地依赖后如仍读到旧内容，可执行 `pi daemon stop` 后再运行。
 
 监督进程通过 fork 启动而不 exec，进程命令行可能保留发起命令（如 `pi list`）。请用 `pi daemon stop` 停止，避免 `pkill -f` 按命令行匹配时误杀。

@@ -35,7 +35,7 @@ import type {
 	ToolRendererResolver,
 } from "../contract/types.ts";
 import { STALE_EXTENSION_CTX_MESSAGE } from "../contract/extension-values.ts";
-import { extensionHostState } from "./registrations.ts";
+import { extensionHostState, resolveExtensionHost } from "./registrations.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -66,13 +66,16 @@ let virtualModulesPromise: Promise<Record<string, unknown>> | undefined;
 function getVirtualModules(): Promise<Record<string, unknown>> {
 	virtualModulesPromise ??= (async () => {
 		const virtual = await import("./virtual-modules.ts");
-		// The host namespace is injected, not imported here. cli.ts, rpc-entry.ts,
-		// or api/extension-entry.ts registers a lazy provider via setExtensionHostProvider().
-		// Binding stays deferred until an extension resolves `pi-coding-agent`, so cold
-		// paths never evaluate the API surface, and core carries no api/ edge.
-		await virtual.bindHostViaProvider();
-		// A stable namespace table lets the native loader reuse unchanged graphs.
-		return Object.freeze({ ...virtual.VIRTUAL_MODULES });
+		const loadHost = await resolveExtensionHost();
+		// With --no-experimental-require-module even the validator getters cannot load ESM.
+		if (isTypeScriptSourceRuntime && !process.features.require_module) {
+			const jiti = (await getCreateJiti())(import.meta.url, { interopDefault: false });
+			const compile = await jiti.import<object>("typebox/compile");
+			const value = await jiti.import<object>("typebox/value");
+			return virtual.createVirtualModules(loadHost, { compile, value });
+		}
+		// Keep the table stable across loads. Spreading it would evaluate every lazy getter.
+		return virtual.createVirtualModules(loadHost);
 	})();
 	return virtualModulesPromise;
 }

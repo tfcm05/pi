@@ -126,6 +126,9 @@ const mainResult = await build({
 		"cli-runtime": join(codingAgentDistDir, "cli.js"),
 		index: join(codingAgentDistDir, "index.js"),
 		"rpc-entry": join(codingAgentDistDir, "rpc-entry.js"),
+		// Give the synchronous extension resolver a stable filename. Build it in this
+		// split graph, not as a standalone sidecar: classes must be shared with main.
+		"extension-entry": join(codingAgentDistDir, "api", "extension-entry.js"),
 	},
 	outdir: bundleDir,
 	chunkNames: "chunks/[name]-[hash]",
@@ -203,6 +206,10 @@ if (dirname(imageResizeOutput) !== dirname(imageResizeWorkerOutput)) {
 // getCodemodeWorkerUrl() in config.ts resolves the worker next to its own chunk.
 if (dirname(configOutput) !== lazyOutDir) {
 	throw new Error("config.ts and the codemode worker were emitted into different directories");
+}
+// getExtensionHostPath() resolves the shared host one level above the config chunk.
+if (dirname(dirname(configOutput)) !== bundleDir || !existsSync(join(bundleDir, "extension-entry.js"))) {
+	throw new Error("The extension host entry must be emitted one level above the config chunk");
 }
 // theme-runtime.ts resolves "./theme.js" relative to import.meta.url, so the
 // sidecar must land in the same directory as the chunk carrying it.

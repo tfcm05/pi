@@ -1,24 +1,30 @@
+import { createRequire } from "node:module";
 import type { ExtensionError, ExtensionRuntime } from "../contract/types.ts";
 
-/** Root entries register the host without loading the virtual module table or its SDKs. */
-let hostProvider: (() => Promise<object>) | undefined;
+/** Node CLI entries supply a file; embedded runtimes and the SDK supply the namespace. */
+type HostProvider = string | (() => Promise<object>);
+let hostProvider: HostProvider | undefined;
 
 /** Only a daemon worker needs to observe file imports, including failed ones. */
 export const extensionHostState: { onFileLoad?: () => void; retireAfterRequest: boolean } = {
 	retireAfterRequest: false,
 };
 
-export function setExtensionHostProvider(provider: () => Promise<object>): void {
+export function setExtensionHostProvider(provider: HostProvider): void {
 	hostProvider = provider;
 }
 
-export function resolveExtensionHost(): Promise<object> {
-	if (!hostProvider) {
+/** Node hooks and jiti read virtual modules synchronously, including from a deferred require(). */
+export async function resolveExtensionHost(): Promise<() => object> {
+	const provider = hostProvider;
+	if (!provider) {
 		throw new Error(
 			"No extension host provider registered. Import the package root ('pi-coding-agent') or run through the pi CLI so the host namespace is bound before loading extensions.",
 		);
 	}
-	return hostProvider();
+	if (typeof provider === "string") return () => createRequire(import.meta.url)(provider) as object;
+	const host = await provider();
+	return () => host;
 }
 
 type Registrars = Pick<ExtensionRuntime, "registerProvider" | "registerNativeProvider" | "registerVirtualModel">;

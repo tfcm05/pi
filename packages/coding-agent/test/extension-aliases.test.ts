@@ -9,15 +9,17 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import * as compile from "typebox/compile";
+import * as value from "typebox/value";
 import * as host from "../src/api/extension-entry.ts";
 import * as rootContract from "../src/index.ts";
 import { getAliases, loadExtensionsCached } from "../src/core/extensions/host/loader.ts";
-import { VIRTUAL_MODULES, bindCodingAgentModule } from "../src/core/extensions/host/virtual-modules.ts";
+import { createVirtualModules } from "../src/core/extensions/host/virtual-modules.ts";
 import { HOST_PROVIDED_EXTENSION_PACKAGES } from "../src/resources/resource-loader.ts";
 import { THEME_KEYS } from "../src/ui-kit/theme/theme-global.ts";
 import { ENV_AGENT_DIR, LEGACY_PACKAGE_SCOPES } from "../src/utils/storage/config.ts";
 
-bindCodingAgentModule(host);
+const VIRTUAL_MODULES = createVirtualModules(() => host);
 
 /** Every aliasable entry point, plus the scoped spelling of each. */
 const PACKAGE_KEYS = [
@@ -52,6 +54,23 @@ const typeOnlyNames = (surfaceSource: string): Set<string> => {
 	}
 	return types;
 };
+
+test("enumeration and TypeBox aliases do not bind the coding-agent namespace", () => {
+	let calls = 0;
+	const modules = createVirtualModules(() => {
+		calls++;
+		return host;
+	});
+	assert.deepEqual(Object.keys(modules).sort(), Object.keys(aliases).sort());
+	assert.equal(modules["typebox/compile"], compile);
+	assert.equal(modules["@sinclair/typebox/compile"], compile);
+	assert.equal(modules["typebox/value"], value);
+	assert.equal(modules["@sinclair/typebox/value"], value);
+	assert.equal(calls, 0);
+	assert.equal(modules[`${LEGACY_PACKAGE_SCOPES[0]}pi-coding-agent/compat`], host);
+	assert.equal(modules["pi-coding-agent"], host);
+	assert.equal(calls, 1);
+});
 
 test("bare and scoped aliases point at the same module", () => {
 	for (const key of PACKAGE_KEYS) {

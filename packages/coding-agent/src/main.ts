@@ -34,7 +34,14 @@ import { processFileArguments } from "./cli/input/file-processor.ts";
 import { buildInitialMessage } from "./cli/input/initial-message.ts";
 import { listModels } from "./cli/commands/list-models.ts";
 import { createProjectTrustContext, resolveProjectTrustedWithExtensions } from "./cli/commands/project-trust.ts";
-import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./utils/storage/config.ts";
+import {
+	APP_NAME,
+	ENV_SESSION_DIR,
+	expandTildePath,
+	getAgentDir,
+	getExtensionHostPath,
+	VERSION,
+} from "./utils/storage/config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./session/agent/runtime.ts";
 import { createAgentSessionServices } from "./session/agent/services.ts";
 import { formatNoModelsAvailableMessage } from "./models/auth/auth-guidance.ts";
@@ -574,7 +581,7 @@ async function promptForMissingSessionCwd(
 
 /** Shared process setup for the CLI and RPC executables, never for SDK callers of main(). */
 export function setupCli(hostProvider: () => Promise<object>, title = APP_NAME): void {
-	setExtensionHostProvider(hostProvider);
+	setExtensionHostProvider(getExtensionHostPath() ?? hostProvider);
 	process.title = title;
 	setCliAgentEnv();
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
