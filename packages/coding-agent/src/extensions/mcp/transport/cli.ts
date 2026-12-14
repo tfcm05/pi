@@ -9,14 +9,13 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import chalk from "chalk";
 import { APP_NAME, CONFIG_DIR_NAME } from "../../../utils/storage/config.ts";
-import { validateMcpServerConfig } from "../../../shared/view/mcp-servers.ts";
+import { createMcpToolExposureResolver, validateMcpServerConfig } from "../../../shared/view/mcp-servers.ts";
 import { ModelRuntime } from "../../../models/routing/model-runtime.ts";
 import { ProjectTrustStore } from "../../../settings/trust-manager.ts";
 import { openBrowser } from "../../../utils/process/open-browser.ts";
 import { questionTerminal } from "../../../utils/terminal-question.ts";
 import {
 	addMcpServerConfig,
-	getMcpToolExposure,
 	type LoadedMcpConfig,
 	loadMcpConfig,
 	type McpServerEntry,
@@ -536,12 +535,15 @@ async function list(
 				// The connection records the state and error.
 			}
 			report.state = connection.state;
-			report.tools = connection.tools.map((tool) => tool.name);
-			const overrides = connection.tools.flatMap((tool) => {
-				const exposure = getMcpToolExposure(entry.config, tool.name);
-				return exposure === report.exposure ? [] : [[tool.name, exposure] as const];
-			});
-			if (overrides.length > 0) report.toolExposure = Object.fromEntries(overrides);
+			const resolveExposure = createMcpToolExposureResolver(entry.config);
+			for (const { name } of connection.tools) {
+				report.tools.push(name);
+				const exposure = resolveExposure(name);
+				if (exposure !== report.exposure) {
+					report.toolExposure ??= Object.create(null) as Record<string, string>;
+					report.toolExposure[name] = exposure;
+				}
+			}
 			if (connection.hasResources) report.resources = true;
 			if (connection.state !== "connected" && connection.error) report.error = connection.error;
 			await connection.close();

@@ -34,16 +34,15 @@
 import { join, resolve } from "node:path";
 import { createMcpToolName } from "pi-mcp";
 import type { SelectItem } from "pi-tui";
-import type { TSchema } from "typebox";
 import { getAgentDir } from "../../utils/storage/config.ts";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionFactory,
-	ToolDefinition,
 } from "../../core/extensions/contract/types.ts";
-import { mcpNamespace } from "../../shared/view/mcp-servers.ts";
+import { findToolInfo, registerToolBatch } from "../../core/extensions/host/registrations.ts";
+import { createMcpToolExposureResolver, MCP_RESOURCE_TOOLS, mcpNamespace } from "../../shared/view/mcp-servers.ts";
 import type { ModelRegistry } from "../../models/catalog/model-registry.ts";
 import { openBrowser } from "../../utils/process/open-browser.ts";
 import { CODEMODE_TOOL_NAME } from "../codemode/tool.ts";
@@ -58,16 +57,11 @@ import {
 	updateMcpServerConfig,
 } from "./config.ts";
 import type { McpOAuthCredentialStore, McpSignInPrompt } from "./surface/oauth.ts";
-import {
-	createMcpResourceToolDefinitions,
-	LIST_MCP_RESOURCE_TEMPLATES_TOOL,
-	LIST_MCP_RESOURCES_TOOL,
-	READ_MCP_RESOURCE_TOOL,
-} from "./surface/resources.ts";
+import { createMcpResourceToolDefinitions } from "./surface/resources.ts";
 import { loadMcpRuntime } from "./transport/runtime.lazy.ts";
 import type * as McpRuntime from "./transport/runtime.ts";
 import type { McpServerConnection, McpServerLog, McpTransportFactory } from "./transport/runtime.ts";
-import { createMcpToolDefinition, createMcpToolRenderers, type McpToolDetails } from "./surface/tools.ts";
+import { createMcpToolDefinition, createMcpToolRenderers } from "./surface/tools.ts";
 import type { McpMenu, McpUi } from "./surface/ui.ts";
 import { sliceHead } from "../../tools/truncate.ts";
 import { errorMessage } from "../../utils/render/text.ts";
@@ -100,16 +94,12 @@ export interface McpExtensionOptions {
 
 const DEFAULT_STARTUP_WAIT_MS = 10_000;
 
-const RESOURCE_TOOL_NAMES: ReadonlySet<string> = new Set([
-	LIST_MCP_RESOURCES_TOOL,
-	LIST_MCP_RESOURCE_TEMPLATES_TOOL,
-	READ_MCP_RESOURCE_TOOL,
-]);
-
 /** A configured server. Disabled servers have no connection. */
 interface McpServer {
 	entry: McpServerEntry;
 	connection?: McpServerConnection;
+	/** Raw names in the current list, before collision suffixes and namespace prefixes. */
+	offered?: ReadonlySet<string>;
 	/** For servers extensions registered: the config as registered, to detect re-registrations. */
 	registeredConfig?: string;
 	/** Result of the last `/mcp` action that failed, shown in the manager. */
@@ -377,10 +367,9 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		/** pi tool name to the `<server>\0<tool>` it was assigned to, so names stay unique and stable. */
 		const toolOwners = new Map<string, string>();
-		/** Tool names currently offered by each server. */
-		const serverTools = new Map<string, Set<string>>();
-		/** Last definition registered under each tool name, to re-register withdrawn tools as hidden. */
-		const definitions = new Map<string, ToolDefinition<TSchema, McpToolDetails>>();
+		type McpDefinition = ReturnType<typeof createMcpToolDefinition>;
+		/** Keep only the definitions still offered, to hide them when withdrawn. */
+		const serverTools = new Map<string, Map<string, McpDefinition>>();
 
 		// A resumed session renders calls to MCP tools before their server connected, if it ever does.
 		pi.registerToolRenderer((toolName, next) => {
@@ -388,9 +377,10 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			return next() ?? (match ? createMcpToolRenderers(`${match[1]}/${match[2]}`) : undefined);
 		});
 
-		const registerTools = (connection: McpServerConnection) => {
-			const server = connection.entry.name;
-			const entry = findServer(server)?.entry ?? connection.entry;
+		const registerTools = (source: McpServer, connection: McpServerConnection) => {
+			const { entry } = source;
+			const server = entry.name;
+			const resolveExposure = createMcpToolExposureResolver(entry.config);
 			const description = entry.config.description?.trim();
 			const namespace = {
 				name: mcpNamespace(server),
@@ -399,32 +389,27 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				...(description ? { description } : {}),
 				...(connection.instructions ? { instructions: connection.instructions } : {}),
 			};
-			const previous = serverTools.get(server) ?? new Set<string>();
-			const current = new Set<string>();
-			// Like Codex, all tools whose names sanitize to the same name get the hash suffix, so which
-			// one would keep the plain name does not depend on the order of the list.
-			const plain = [...new Set(connection.tools.map((tool) => tool.name))].map((tool) =>
-				createMcpToolName(server, tool),
-			);
-			const assignName = (tool: string, owner: string) => {
-				const name = createMcpToolName(server, tool, (candidate) => {
+			const current = new Map<string, McpDefinition>();
+			// All distinct names that sanitize to the same name get the hash suffix, in any list order.
+			const counts = new Map<string, number>();
+			source.offered = new Set(connection.tools.map((tool) => tool.name));
+			for (const raw of source.offered) {
+				const plain = createMcpToolName(server, raw);
+				counts.set(plain, (counts.get(plain) ?? 0) + 1);
+			}
+			for (const tool of connection.tools) {
+				const owner = `${server}\0${tool.name}`;
+				const name = createMcpToolName(server, tool.name, (candidate) => {
 					const existing = toolOwners.get(candidate);
-					return (
-						(existing !== undefined && existing !== owner) ||
-						current.has(candidate) ||
-						plain.indexOf(candidate) !== plain.lastIndexOf(candidate)
-					);
+					if (existing !== undefined && existing !== owner) return true;
+					return current.has(candidate) || (counts.get(candidate) ?? 0) > 1;
 				});
 				toolOwners.set(name, owner);
-				current.add(name);
-				return name;
-			};
-			for (const tool of connection.tools) {
 				const definition = createMcpToolDefinition({
 					server,
 					tool,
-					name: assignName(tool.name, `${server}\0${tool.name}`),
-					exposure: getMcpToolExposure(entry.config, tool.name),
+					name,
+					exposure: resolveExposure(tool.name),
 					namespace,
 					timeoutMs: connection.timeoutMs,
 					getClient: async () => {
@@ -436,7 +421,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						if (!client) throw new Error(`MCP server "${server}" is still starting.`);
 						if (
 							getMcpToolExposure(current.entry.config, tool.name) === "hidden" ||
-							(client.state === "connected" && !client.tools.some((offered) => offered.name === tool.name))
+							(client.state === "connected" && !current.offered?.has(tool.name))
 						) {
 							throw new Error(`MCP tool "${server}/${tool.name}" is no longer available.`);
 						}
@@ -444,27 +429,20 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					},
 					readableResources: () => resourceServers().some((current) => current.name === server),
 				});
-				definitions.set(definition.name, definition);
-				pi.registerTool(definition);
+				current.set(name, definition);
 			}
-			serverTools.set(server, current);
-			// Tools cannot be unregistered, so tools the server dropped are re-registered as hidden. When
-			// the server offers them again they are registered with their configured exposure above.
-			for (const name of previous) {
-				const definition = definitions.get(name);
-				if (!current.has(name) && definition) pi.registerTool({ ...definition, exposure: "hidden" });
-			}
-			syncResourceTools();
+			replaceTools(server, current);
 		};
 
-		/** Make a disabled server's tools unreachable. */
-		const hideTools = (server: string) => {
-			for (const name of serverTools.get(server) ?? []) {
-				const definition = definitions.get(name);
-				if (definition) pi.registerTool({ ...definition, exposure: "hidden" });
+		const replaceTools = (server: string, current = new Map<string, McpDefinition>()) => {
+			const updates = [...current.values()];
+			// Pi cannot unregister tools. Hide withdrawn tools in the same refresh as their replacements.
+			for (const [name, definition] of serverTools.get(server) ?? []) {
+				if (!current.has(name)) updates.push({ ...definition, exposure: "hidden" });
 			}
-			serverTools.set(server, new Set());
-			syncResourceTools();
+			if (current.size) serverTools.set(server, current);
+			else serverTools.delete(server);
+			syncResourceTools(updates);
 		};
 
 		/** Enabled servers with resources whose exposure is not `hidden`, which the resource tools reach. */
@@ -475,24 +453,21 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const resourceServers = (): McpServerConnection[] =>
 			serversWithResources().flatMap((server) => (server.connection ? [server.connection] : []));
 
-		/** Exposure the resource tools were last registered with; undefined until a server has resources. */
-		let resourceToolsExposure: McpExposure | undefined;
-		/**
-		 * Register the resource tools with the widest exposure of the servers they reach: `direct` when
-		 * one of them is direct, and so on. They are hidden when no server has resources.
-		 */
-		const syncResourceTools = () => {
+		let resourceToolsExposure: McpExposure = "hidden";
+		/** Publish server updates together with any change to the widest resource exposure. */
+		const syncResourceTools = (updates: McpDefinition[] = []) => {
 			const exposures = new Set(serversWithResources().map((server) => exposureOf(server.entry)));
 			const exposure = (["direct", "codemode", "deferred"] as const).find((candidate) => exposures.has(candidate));
 			const next = exposure ?? "hidden";
-			if (next === resourceToolsExposure || (resourceToolsExposure === undefined && next === "hidden")) return;
+			const changed = next !== resourceToolsExposure;
 			const wasDirect = resourceToolsExposure === "direct";
-			resourceToolsExposure = next;
-			const resourceDefinitions = createMcpResourceToolDefinitions({ exposure: next, servers: resourceServers });
-			for (const definition of resourceDefinitions) pi.registerTool(definition);
-			if (wasDirect) {
-				const names = new Set(resourceDefinitions.map((definition) => definition.name));
-				pi.setActiveTools(pi.getActiveTools().filter((name) => !names.has(name)));
+			if (changed) {
+				resourceToolsExposure = next;
+				updates.push(...createMcpResourceToolDefinitions({ exposure: next, servers: resourceServers }));
+			}
+			registerToolBatch(pi, updates);
+			if (changed && wasDirect) {
+				pi.setActiveTools(pi.getActiveTools().filter((name) => !MCP_RESOURCE_TOOLS.has(name)));
 			}
 		};
 
@@ -577,7 +552,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				providerToken: async (provider) => modelRegistry?.getApiKeyForProvider(provider),
 				log: getServerLog(runtime),
 				onTools: (connection) => {
-					if (isCurrent()) registerTools(connection);
+					if (isCurrent()) registerTools(server, connection);
 				},
 				onChange: (connection) => {
 					if (isCurrent()) onConnectionChange(connection);
@@ -750,13 +725,14 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				const connection = server.connection;
 				server.attempt = undefined;
 				server.connection = undefined;
+				server.offered = undefined;
 				if (connection) {
 					// A reconnect may already have detached its old client while awaiting transport
 					// shutdown. Closing the connection alone does not wait for that reconnect.
 					server.closing = Promise.all([connection.close(), server.ready]).then(() => undefined);
 				}
 				const closing = server.closing;
-				hideTools(server.entry.name);
+				replaceTools(server.entry.name);
 				emitChange();
 				try {
 					await closing;
@@ -772,8 +748,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const setExposure = (server: McpServer, exposure: McpExposure): string | undefined => {
 			const failed = saveConfig(server, { exposure });
 			if (failed) return failed;
-			if (server.connection?.state === "connected") registerTools(server.connection);
-			syncResourceTools();
+			if (server.connection?.state === "connected") registerTools(server, server.connection);
+			else syncResourceTools();
 			// Tools no longer exposed directly leave the declared set; direct tools are activated on registration.
 			const indirect = new Set(
 				pi
@@ -781,8 +757,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					.filter((tool) => tool.exposure !== "direct")
 					.map((tool) => tool.name),
 			);
-			const tools = serverTools.get(server.entry.name) ?? new Set<string>();
-			pi.setActiveTools(pi.getActiveTools().filter((name) => !tools.has(name) || !indirect.has(name)));
+			const tools = serverTools.get(server.entry.name);
+			pi.setActiveTools(pi.getActiveTools().filter((name) => !tools?.has(name) || !indirect.has(name)));
 			emitChange();
 			return undefined;
 		};
@@ -881,12 +857,13 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		const showTools = async (ui: McpUi, server: McpServer) => {
 			const exposure = exposureOf(server.entry);
+			const resolveExposure = createMcpToolExposureResolver(server.entry.config);
 			const overridden = Object.keys(server.entry.config.toolExposure ?? {}).length > 0;
 			await ui.menu(() => ({
 				title: `Tools of ${server.entry.name}`,
 				details: `Exposure ${exposure}: ${exposure === "hidden" ? "unreachable" : EXPOSURE_DESCRIPTIONS[exposure]}${overridden ? "\nSome tools override it with toolExposure." : ""}`,
 				items: (server.connection?.tools ?? []).map((tool) => {
-					const toolExposure = getMcpToolExposure(server.entry.config, tool.name);
+					const toolExposure = resolveExposure(tool.name);
 					const description = firstLine(tool.description ?? "");
 					return {
 						value: tool.name,
@@ -1193,20 +1170,22 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		// tools reach every server, so they wait for all of them. Direct MCP calls wait only for their
 		// own server, including a reconnect still closing its old transport.
 		pi.on("tool_call", async (event, ctx) => {
+			if (servers.length === 0) return;
 			// Readiness can be pending while the display state is still connected: reconnect first
 			// closes the old transport, then opens a new one. Settled promises return immediately.
 			const readyServers = servers.filter((server) => isEnabled(server) && server.ready);
 			if (readyServers.length === 0) return;
-			const tool = pi.getAllTools().find((candidate) => candidate.name === event.toolName);
+			const tool = findToolInfo(pi, event.toolName);
 			if (!tool) return;
-			let waiting: McpServer[] = [];
+			let waiting: McpServer[];
 			const reach = tool.reachesTools?.(event.input);
 			if (reach !== undefined) {
 				waiting = readyServers.filter((server) => reachesServer(reach, server.entry.name));
-			} else if (RESOURCE_TOOL_NAMES.has(tool.name)) {
+			} else if (MCP_RESOURCE_TOOLS.has(tool.name)) {
 				waiting = readyServers;
 			} else {
 				const owner = toolOwners.get(event.toolName)?.split("\0", 1)[0];
+				if (owner === undefined) return;
 				waiting = readyServers.filter((server) => server.entry.name === owner);
 			}
 			await waitForServers(waiting, ctx.signal);
@@ -1231,7 +1210,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					next.get(server.entry.name)?.registeredConfig !== server.registeredConfig,
 			);
 			servers = servers.filter((server) => !removed.includes(server));
-			for (const server of removed) hideTools(server.entry.name);
+			for (const server of removed) replaceTools(server.entry.name);
 			const added = registered.servers.filter((server) => !findServer(server.entry.name));
 			servers.push(...added);
 			emitChange();

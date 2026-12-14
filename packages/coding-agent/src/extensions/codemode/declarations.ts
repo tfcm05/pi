@@ -30,6 +30,8 @@ export type CodemodeModelRuntime = Pick<
 export interface CodemodeToolOptions {
 	/** Namespace of a tool, for `searchTools()` ranking and its `namespace` filter. */
 	getToolNamespace?: (toolName: string) => ToolNamespace | undefined;
+	/** Read the live registry once per discovery call, not once per callable tool. */
+	getToolNamespaces?: () => ReadonlyMap<string, ToolNamespace | undefined>;
 	/** Prompt guidelines of every tool, by tool name, shown with declarations by `describeTool()` and `ALL_TOOLS`. */
 	getToolGuidelines?: () => ReadonlyMap<string, readonly string[]>;
 	/**

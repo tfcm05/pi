@@ -283,40 +283,38 @@ function describeScriptCall(tool: AgentTool<any>): string {
  */
 function prepareCodemodeLoadout(loadout: ToolLoadout, options: CodemodeToolOptions): ToolLoadoutChanges {
 	const mode = options.getMode?.() ?? SETTINGS_DEFAULTS.codemode.mode;
-	const isDirect = (tool: AgentTool) => loadout.getExposure(tool.name) === "direct";
 	const callable = getCodemodeCallableTools(loadout.callable);
-	const callableNames = new Set(callable.map((tool) => tool.name));
 	const descriptions: Record<string, string> = {};
+	const hiddenDeclarations: string[] = [];
 	if (mode === "on") {
+		const callableNames = new Set(callable.map((tool) => tool.name));
 		for (const tool of loadout.declared) {
 			if (callableNames.has(tool.name)) descriptions[tool.name] = describeScriptCall(tool);
 		}
 	}
-	const listed = mode === "only" ? callable : callable.filter((tool) => !isDirect(tool));
-	const namespaces = new Map(
-		listed.flatMap((tool) => {
-			const namespace = loadout.getNamespace(tool.name);
-			return namespace ? [[tool.name, namespace] as const] : [];
-		}),
-	);
-	const guidelines = new Map(listed.map((tool) => [tool.name, loadout.getPromptGuidelines(tool.name)] as const));
+	const declared = mode === "only" ? new Set(loadout.declared.map((tool) => tool.name)) : undefined;
+	const listed: AgentTool[] = [];
+	const namespaces = new Map<string, ToolNamespace>();
+	const guidelines = new Map<string, readonly string[]>();
+	for (const tool of callable) {
+		const exposure = loadout.getExposure(tool.name);
+		if (exposure === "deferred") continue;
+		if (exposure === "direct") {
+			if (!declared) continue;
+			if (declared.has(tool.name)) hiddenDeclarations.push(tool.name);
+		}
+		listed.push(tool);
+		const namespace = loadout.getNamespace(tool.name);
+		if (namespace) namespaces.set(tool.name, namespace);
+		guidelines.set(tool.name, loadout.getPromptGuidelines(tool.name));
+	}
 	descriptions[CODEMODE_TOOL_NAME] = createCodemodeDescription(listed, {
 		models: options.models === true,
 		namespaces,
 		guidelines,
-		deferred: new Set(
-			listed.filter((tool) => loadout.getExposure(tool.name) === "deferred").map((tool) => tool.name),
-		),
 		inlineBudget: options.getInlineBudget?.() ?? DEFAULT_CODEMODE_INLINE_BUDGET,
 	});
-	const declaredNames = new Set(loadout.declared.map((tool) => tool.name));
-	return {
-		descriptions,
-		hiddenDeclarations:
-			mode === "only"
-				? callable.filter((tool) => isDirect(tool) && declaredNames.has(tool.name)).map((tool) => tool.name)
-				: [],
-	};
+	return { descriptions, hiddenDeclarations };
 }
 
 /** Script globals that list or look up tools and namespaces, which the script may then call by any name. */

@@ -10,7 +10,9 @@ import {
 	type ToolLoadout,
 	wrapRegisteredTool,
 	type ExtensionRunner,
+	type ExtensionRuntime,
 } from "../../core/extensions/index.ts";
+import { bindToolLookup } from "../../core/extensions/host/registrations.ts";
 import { isMcpToolName } from "../../shared/view/mcp-servers.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, type SourceInfo } from "../../shared/view/source-info.ts";
 import type { ToolDefinitionEntry } from "./types.ts";
@@ -40,11 +42,8 @@ export function sessionGetActiveToolNames(agent: Agent): string[] {
 	return agent.state.tools.map((tool) => tool.name);
 }
 
-/**
- * Get all configured tools with name, description, parameter schema, prompt guidelines, and source metadata.
- */
-export function sessionGetAllTools(access: SessionToolsAccess): ToolInfo[] {
-	return Array.from(access._toolDefinitions.values(), ({ definition, sourceInfo }) => ({
+function toolInfo(access: SessionToolsAccess, { definition, sourceInfo }: ToolDefinitionEntry): ToolInfo {
+	return {
 		name: definition.name,
 		description: definition.description,
 		parameters: definition.parameters,
@@ -54,7 +53,23 @@ export function sessionGetAllTools(access: SessionToolsAccess): ToolInfo[] {
 		...(definition.annotations ? { annotations: { ...definition.annotations } } : {}),
 		...(definition.reachesTools ? { reachesTools: definition.reachesTools } : {}),
 		sourceInfo,
-	}));
+	};
+}
+
+export function sessionGetAllTools(access: SessionToolsAccess): ToolInfo[] {
+	return Array.from(access._toolDefinitions.values(), (entry) => toolInfo(access, entry));
+}
+
+/** Use the live, filtered definitions, including SDK overrides, without exposing them to extensions. */
+export function sessionBindToolLookup(access: SessionToolsAccess, runtime: ExtensionRuntime): void {
+	// An SDK base key can differ from the execution name. Preserve first-by-name list order in that case.
+	for (const [key, tool] of access._baseToolDefinitions) {
+		if (key !== tool.name) return;
+	}
+	bindToolLookup(runtime, (name) => {
+		const entry = access._toolDefinitions.get(name);
+		return entry && toolInfo(access, entry);
+	});
 }
 
 /**
@@ -186,17 +201,22 @@ function session_normalizePromptGuidelines(guidelines: string[] | undefined): st
 
 export function session_refreshToolRegistry(
 	access: SessionToolsAccess,
-	options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean },
+	options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean; registrationOrder?: readonly string[] },
 ): void {
 	const allowedTools = access._allowedTools;
+	const order = options?.registrationOrder;
 	const nextActiveToolNames = (options?.activeToolNames ?? sessionGetActiveToolNames(access.agent)).filter((name) =>
 		session_isAllowedTool(access, name),
 	);
 	// Only a live refresh needs to distinguish new registrations from previously disabled tools.
+	const trackNew = order !== undefined ||
+		(!allowedTools && !options?.includeAllExtensionTools && !options?.activeToolNames);
+	const activateOnRegistration = (name: string) =>
+		allowedTools ? allowedTools(name) && session_isDeclarable(access, name) : session_isActivatedOnRegistration(access, name);
 	const previousActivatedOnRegistration = new Set<string>();
-	if (!allowedTools && !options?.includeAllExtensionTools && !options?.activeToolNames) {
+	if (trackNew) {
 		for (const name of access._toolRegistry.keys()) {
-			if (session_isActivatedOnRegistration(access, name)) previousActivatedOnRegistration.add(name);
+			if (activateOnRegistration(name)) previousActivatedOnRegistration.add(name);
 		}
 	}
 
@@ -238,19 +258,25 @@ export function session_refreshToolRegistry(
 	access._toolRegistry = registry;
 
 	if (allowedTools) {
-		for (const toolName of access._toolRegistry.keys()) {
-			if (allowedTools(toolName) && session_isDeclarable(access, toolName)) {
-				nextActiveToolNames.push(toolName);
-			}
+		// The first refresh also reactivates previously disabled allowlisted tools, in registry order.
+		for (const name of registry.keys()) {
+			const activate = order && name !== order[0]
+				? previousActivatedOnRegistration.has(name)
+				: activateOnRegistration(name);
+			if (activate) nextActiveToolNames.push(name);
 		}
 	} else if (options?.includeAllExtensionTools) {
 		for (const name of extensionNames) {
 			if (session_isActivatedOnRegistration(access, name)) nextActiveToolNames.push(name);
 		}
-	} else if (!options?.activeToolNames) {
-		for (const toolName of access._toolRegistry.keys()) {
-			if (!previousActivatedOnRegistration.has(toolName) && session_isActivatedOnRegistration(access, toolName)) {
-				nextActiveToolNames.push(toolName);
+	}
+	if (trackNew) {
+		// On reconnect, insertion order need not match the server's new list. Pending deferred tools
+		// also become active at their registration point, not after all the direct tools.
+		for (const name of order ?? registry.keys()) {
+			if (previousActivatedOnRegistration.has(name) || (order && !registry.has(name))) continue;
+			if (activateOnRegistration(name) || (order && access._pendingToolNames.has(name))) {
+				nextActiveToolNames.push(name);
 			}
 		}
 	}

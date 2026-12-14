@@ -9,6 +9,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { isJsonRpcRequest, LATEST_PROTOCOL_VERSION } from "pi-mcp";
+import { createInMemoryTransportPair } from "pi-mcp/testing";
 import { Type } from "typebox";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/host/loader.ts";
 import { ExtensionRunner } from "../src/core/extensions/host/runner.ts";
@@ -18,7 +21,16 @@ import type {
 	ExtensionContext,
 	ExtensionUIContext,
 } from "../src/core/extensions/contract/types.ts";
+import { createMcpExtension } from "../src/extensions/mcp/index.ts";
 import { SessionManager } from "../src/persistence/session-manager.ts";
+import { DefaultResourceLoader } from "../src/resources/resource-loader.ts";
+import { createAgentSession } from "../src/session/sdk.ts";
+import { SettingsManager } from "../src/settings/settings-manager.ts";
+import {
+	createMcpToolExposureResolver,
+	getMcpToolExposure,
+	type McpExposure,
+} from "../src/shared/view/mcp-servers.ts";
 import { ModelRegistry } from "../src/models/catalog/model-registry.ts";
 import { createEventBus } from "../src/utils/event-bus.ts";
 import type { ThinkingLevel } from "pi-agent-core";
@@ -239,6 +251,151 @@ test("registerTool without an object parameter schema is rejected at load", asyn
 		}),
 		/must define an object parameter schema/,
 	);
+});
+
+test("MCP exposure matches own exact names before ordered patterns and rechecks mutable rules", () => {
+	const toolExposure: Record<string, McpExposure> = { "a.+*": "direct", "a*": "hidden", "a.+one": "deferred" };
+	const config = { command: "unused", toolExposure };
+	const resolve = createMcpToolExposureResolver(config);
+	assert.equal(resolve("a.+one"), "deferred");
+	assert.equal(resolve("a.+two"), "direct");
+	assert.equal(resolve("abc"), "hidden");
+	assert.equal(resolve("constructor"), "codemode");
+	assert.equal(resolve("__proto__"), "codemode");
+	toolExposure["a.+*"] = "deferred";
+	assert.equal(getMcpToolExposure(config, "a.+two"), "deferred");
+	delete toolExposure["a.+*"];
+	toolExposure["a.+*"] = "direct";
+	assert.equal(getMcpToolExposure(config, "a.+two"), "hidden");
+	assert.equal(getMcpToolExposure({ command: "unused", exposure: "hidden" }, "toString"), "hidden");
+});
+
+test("MCP tool_call waits for reachable servers using the live session definition without listing tools", async (t) => {
+	const { client, server } = createInMemoryTransportPair();
+	await server.start();
+	let initialized = false;
+	server.onMessage((request) => {
+		if (!isJsonRpcRequest(request)) return;
+		initialized = true;
+		const result = {
+			protocolVersion: LATEST_PROTOCOL_VERSION,
+			capabilities: {},
+			serverInfo: { name: "demo", version: "1" },
+		};
+		void server.send({ jsonrpc: "2.0", id: request.id, result });
+	});
+	const mcp = createMcpExtension({
+		loadConfig: () => ({
+			servers: [{ name: "demo", config: { command: "unused", exposure: "direct" }, source: "test" }],
+			errors: [],
+		}),
+		createTransport: () => client,
+		logPath: join(scratch, "mcp.log"),
+	});
+	let api!: ExtensionAPI;
+	const settingsManager = SettingsManager.inMemory();
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: scratch,
+		agentDir: scratch,
+		settingsManager,
+		extensionFactories: [
+			mcp,
+			(pi) => {
+				api = pi;
+			},
+		],
+	});
+	await resourceLoader.reload();
+	const { session } = await createAgentSession({
+		cwd: scratch,
+		agentDir: scratch,
+		resourceLoader,
+		settingsManager,
+		sessionManager: SessionManager.inMemory(scratch),
+		excludeTools: ["excluded"],
+	});
+	const runner = session.extensionRunner;
+	t.after(async () => {
+		await runner.emit({ type: "session_shutdown", reason: "quit" });
+		session.dispose();
+	});
+	await session.bindExtensions({});
+	const scans = t.mock.method(session, "getAllTools");
+	const first = t.mock.fn(() => ["mcp__demo"]);
+	const second = t.mock.fn(() => "all" as const);
+	const tool = {
+		name: "route",
+		label: "Route",
+		description: "Route",
+		parameters: Type.Object({}),
+		execute: async () => ({ content: [], details: {} }),
+	};
+	api.registerTool({ ...tool, reachesTools: first });
+	const call = (toolName: string) =>
+		runner.emitToolCall({ type: "tool_call", toolName, toolCallId: "id", input: {} });
+	await call("route");
+	assert.ok(initialized);
+	api.registerTool({ ...tool, reachesTools: second });
+	api.registerTool({ ...tool, name: "excluded", reachesTools: () => assert.fail("excluded tool") });
+	await call("route");
+	await call("excluded");
+	await call("read");
+	assert.equal(first.mock.callCount(), 1);
+	assert.equal(second.mock.callCount(), 1);
+	assert.equal(scans.mock.callCount(), 0);
+});
+
+test("MCP publishes one refresh per list, including resources and withdrawn tools", async (t) => {
+	const { client, server } = createInMemoryTransportPair();
+	await server.start();
+	let names = ["a-b", "a_b", "first", "last"];
+	const toolExposure: Record<string, McpExposure> = { "f*": "direct" };
+	server.onMessage((request) => {
+		if (!isJsonRpcRequest(request)) return;
+		const result = request.method === "initialize"
+			? {
+				protocolVersion: LATEST_PROTOCOL_VERSION,
+				capabilities: { tools: { listChanged: true }, resources: {} },
+				serverInfo: { name: "demo", version: "1" },
+			}
+			: { tools: names.map((name) => ({ name, inputSchema: { type: "object" } })) };
+		void server.send({ jsonrpc: "2.0", id: request.id, result });
+	});
+	const { runner, calls } = await setupHarness(
+		createMcpExtension({
+			loadConfig: () => ({
+				servers: [{ name: "demo", config: { command: "unused", exposure: "direct", toolExposure }, source: "test" }],
+				errors: [],
+			}),
+			createTransport: () => client,
+			logPath: join(scratch, "mcp.log"),
+		}),
+	);
+	t.after(async () => {
+		await runner.emit({ type: "session_shutdown", reason: "quit" });
+	});
+	await runner.emit({ type: "session_start", reason: "startup" });
+	await runner.emitBeforeAgentStart({ messageType: "user", prompt: "hi", images: undefined }, { cwd: scratch });
+	assert.equal(calls.refreshTools, 1);
+	assert.equal(runner.getAllRegisteredTools().length, 7);
+	assert.equal(runner.getToolDefinition("read_mcp_resource")?.exposure, "direct");
+	const collisions = runner.getAllRegisteredTools().slice(0, 2).map(({ definition }) => definition.name);
+	for (const name of collisions) assert.match(name, /^mcp__demo__a_b_[0-9a-f]{8}$/);
+	const prepared = runner.getToolDefinition("mcp__demo__first")!;
+	const execute = () => prepared.execute("id", {}, undefined, undefined, runner.createToolContext("id", undefined));
+	toolExposure["f*"] = "hidden";
+	await assert.rejects(execute(), /no longer available/);
+	toolExposure["f*"] = "direct";
+
+	names = ["a_b", "a-b", "added"];
+	await server.send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+	await setImmediate(); // Drain the in-memory request and response microtasks.
+	assert.equal(calls.refreshTools, 2);
+	for (const name of collisions) assert.equal(runner.getToolDefinition(name)?.exposure, "direct");
+	assert.equal(runner.getToolDefinition("mcp__demo__first")?.exposure, "hidden");
+	assert.equal(runner.getToolDefinition("mcp__demo__last")?.exposure, "hidden");
+	assert.equal(runner.getToolDefinition("mcp__demo__added")?.exposure, "direct");
+	await assert.rejects(execute(), /no longer available/);
 });
 
 test("command registration preserves handler and description; runner resolves it", async () => {

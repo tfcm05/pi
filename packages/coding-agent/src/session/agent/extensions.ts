@@ -9,6 +9,7 @@ import { isSyntheticPath } from "../../shared/view/source-info.ts";
 import type { Agent, AgentToolCallOutcome, ThinkingLevel } from "pi-agent-core";
 import type { Model } from "pi-ai";
 import type { ContextUsage, ExtensionRunner, ExecuteToolOptions, SessionStartEvent, ToolInfo } from "../../core/extensions/index.ts";
+import { createToolRefreshHandler } from "../../core/extensions/host/registrations.ts";
 import type { ModelRuntime } from "../../models/routing/model-runtime.ts";
 import type { PromptTemplate } from "../../resources/prompt-templates.ts";
 import type { ResourceLoader } from "../../resources/resource-loader.ts";
@@ -40,7 +41,7 @@ export type SessionExtensionBindAccess = {
 	_baseSystemPromptOptions: NormalizedBuildSystemPromptOptions;
 	emit: (event: AgentSessionEvent) => void;
 	rebuildSystemPrompt: (toolNames: string[]) => void;
-	refreshToolRegistry: (options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }) => void | Promise<void>;
+	refreshToolRegistry: (order?: readonly string[]) => void;
 	refreshCurrentModelFromRegistry: () => void | Promise<void>;
 	getCallableTools: (active?: ReadonlySet<string>) => AgentTool[];
 	executeNestedToolCall: (
@@ -221,7 +222,7 @@ export function session_bindExtensionCore(access: SessionExtensionBindAccess, ru
 			getAllTools: () => access.getAllTools(),
 			getSettings: () => access.settingsManager.getSettings(),
 			setActiveTools: (toolNames) => access.setActiveToolsByName(toolNames),
-			refreshTools: () => access.refreshToolRegistry(),
+			refreshTools: createToolRefreshHandler(access.refreshToolRegistry),
 			refreshCommands: () => access._ext.extensionRefreshCommandsHandler?.(),
 			getCommands,
 			setModel: async (model) => {

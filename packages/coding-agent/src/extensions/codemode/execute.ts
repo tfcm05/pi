@@ -706,11 +706,13 @@ function createDiscoveryGlobals(
 				if (namespace !== undefined && namespace !== null && typeof namespace !== "string") {
 					throw new Error("searchTools() namespace must be a string");
 				}
-				const documents = tools.flatMap((tool) => {
-					const toolNamespace = options.getToolNamespace?.(tool.name);
-					if (namespace && (!toolNamespace || !isNamespaceName(toolNamespace, namespace))) return [];
-					return [createToolSearchDocument(tool, toolNamespace)];
-				});
+				const namespaces = options.getToolNamespaces?.();
+				const documents = [];
+				for (const tool of tools) {
+					const toolNamespace = namespaces?.get(tool.name) ?? options.getToolNamespace?.(tool.name);
+					if (namespace && (!toolNamespace || !isNamespaceName(toolNamespace, namespace))) continue;
+					documents.push(createToolSearchDocument(tool, toolNamespace));
+				}
 				return ranker.rank(query, documents, limit).map((match) => entry(match.name));
 			},
 		},
@@ -732,10 +734,11 @@ function createDiscoveryGlobals(
 			execute: (args) => {
 				const [name] = args as unknown[];
 				if (typeof name !== "string") throw new Error("describeNamespace() expects a namespace name");
+				const namespaces = options.getToolNamespaces?.();
 				let namespace: ToolNamespace | undefined;
 				const names: string[] = [];
 				for (const tool of tools) {
-					const toolNamespace = options.getToolNamespace?.(tool.name);
+					const toolNamespace = namespaces?.get(tool.name) ?? options.getToolNamespace?.(tool.name);
 					if (!toolNamespace || !isNamespaceName(toolNamespace, name)) continue;
 					namespace ??= toolNamespace;
 					names.push(toCodemodeIdentifier(tool.name));

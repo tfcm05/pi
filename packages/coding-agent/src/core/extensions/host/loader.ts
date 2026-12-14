@@ -37,7 +37,13 @@ import type {
 } from "../contract/types.ts";
 import { STALE_EXTENSION_CTX_MESSAGE } from "../contract/extension-values.ts";
 import type * as ExtensionModuleCache from "./module-cache.ts";
-import { extensionHostState, resolveExtensionHost } from "./registrations.ts";
+import {
+	bindToolLookup,
+	extensionHostState,
+	findToolInfo,
+	refreshRegisteredTool,
+	resolveExtensionHost,
+} from "./registrations.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -310,11 +316,9 @@ function createExtensionAPI(
 					`Tool "${tool.name}" registered by extension "${extension.path}" must define an object parameter schema.`,
 				);
 			}
-			extension.tools.set(tool.name, {
-				definition: tool,
-				sourceInfo: extension.sourceInfo,
-			});
-			runtime.refreshTools();
+			const { name } = tool;
+			extension.tools.set(name, { definition: tool, sourceInfo: extension.sourceInfo });
+			refreshRegisteredTool(api, runtime, name);
 		},
 
 		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {
@@ -547,6 +551,10 @@ function createExtensionAPI(
 			},
 		},
 	} as ExtensionAPI;
+	bindToolLookup(api, (name) => {
+		assertActive();
+		return findToolInfo(runtime, name);
+	});
 
 	return {
 		api,

@@ -11,7 +11,7 @@
  * `setActiveTools()`; the MCP extension activates it when MCP tools are only reachable from scripts.
  */
 
-import type { ExtensionAPI, ExtensionFactory } from "../../core/extensions/contract/types.ts";
+import type { ExtensionAPI, ExtensionFactory, ToolNamespace } from "../../core/extensions/contract/types.ts";
 import { SETTINGS_DEFAULTS } from "../../shared/settings/settings-defaults.ts";
 import type { CodemodeMode } from "../../settings/settings-manager.ts";
 import { createCodemodeToolDefinition } from "./tool.ts";
@@ -40,7 +40,13 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 			...createCodemodeToolDefinition({
 				appendEntry: (customType, data) => pi.appendEntry(customType, data),
 				models: options.models ?? true,
-				getToolNamespace: (name) => pi.getAllTools().find((tool) => tool.name === name)?.namespace,
+				getToolNamespaces: () => {
+					const namespaces = new Map<string, ToolNamespace | undefined>();
+					for (const tool of pi.getAllTools()) {
+						if (!namespaces.has(tool.name)) namespaces.set(tool.name, tool.namespace);
+					}
+					return namespaces;
+				},
 				getToolGuidelines: () =>
 					new Map(pi.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []] as const)),
 				getMode: () => options.mode ?? readMode(pi),

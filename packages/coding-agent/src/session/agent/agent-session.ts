@@ -203,6 +203,7 @@ import {
 } from "./bash.ts";
 
 import {
+	sessionBindToolLookup,
 	sessionGetActiveToolNames,
 	sessionGetAllTools,
 	sessionSetActiveToolsByName,
@@ -466,8 +467,7 @@ export class AgentSession {
 			_baseSystemPromptOptions: this._baseSystemPromptOptions,
 			emit: (event: AgentSessionEvent) => session._emit(event),
 			rebuildSystemPrompt: (toolNames: string[]) => session._rebuildSystemPrompt(toolNames),
-			refreshToolRegistry: (options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }) =>
-				session._refreshToolRegistry(options),
+			refreshToolRegistry: (registrationOrder) => session_refreshToolRegistry(session, { registrationOrder }),
 			refreshCurrentModelFromRegistry: () => session._refreshCurrentModelFromRegistry(),
 			getCallableTools: (active?: ReadonlySet<string>) => session._getCallableTools(active),
 			executeNestedToolCall: (callerId: string, name: string, args: unknown, options?: ExecuteToolOptions) =>
@@ -2229,6 +2229,7 @@ export class AgentSession {
 			this._extensionRunnerRef.current = this._extensionRunner;
 		}
 		this._bindExtensionCore(this._extensionRunner);
+		sessionBindToolLookup(this, extensionsResult.runtime);
 		this._applyExtensionBindings(this._extensionRunner);
 
 		const defaultActiveToolNames = this._baseToolsOverride

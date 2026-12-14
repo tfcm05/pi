@@ -13,7 +13,6 @@ import { Type } from "typebox";
 import type {
 	ExtensionAPI,
 	ToolDefinition,
-	ToolExposure,
 	ToolInfo,
 	ToolNamespace,
 } from "../../core/extensions/contract/types.ts";
@@ -165,17 +164,25 @@ interface IndexedDocument {
 	namespaceTerms: ReadonlySet<string>;
 }
 
-function indexDocument(document: ToolSearchDocument): IndexedDocument {
+function indexDocument(document: ToolSearchDocument, namespaces: Map<string, ReadonlySet<string>>): IndexedDocument {
+	const terms = tokenize(document.text);
 	const textCounts = new Map<string, number>();
-	for (const term of tokenize(document.text)) textCounts.set(term, (textCounts.get(term) ?? 0) + 1);
+	for (const term of terms) textCounts.set(term, (textCounts.get(term) ?? 0) + 1);
 	const segments = document.name.split("__");
+	// A server's instructions can be much longer than its individual tool descriptions.
+	const text = document.namespaceText ?? "";
+	let namespaceTerms = namespaces.get(text);
+	if (!namespaceTerms) {
+		namespaceTerms = new Set(tokenize(text));
+		namespaces.set(text, namespaceTerms);
+	}
 	return {
 		name: document.name,
 		nameTerms: new Set(tokenize(document.name)),
 		localNameTerms: [...new Set(tokenize(segments[segments.length - 1]))],
 		textCounts,
-		textLength: [...textCounts.values()].reduce((sum, count) => sum + count, 0),
-		namespaceTerms: new Set(tokenize(document.namespaceText ?? "")),
+		textLength: terms.length,
+		namespaceTerms,
 	};
 }
 
@@ -218,17 +225,17 @@ export class Bm25Ranker implements ToolRanker {
 	rank(query: string, documents: readonly ToolSearchDocument[], limit: number): ToolSearchMatch[] {
 		const queryTerms = new Set(tokenize(query));
 		if (queryTerms.size === 0 || documents.length === 0 || limit <= 0) return [];
-		const indexed = documents.map(indexDocument);
+		const namespaces = new Map<string, ReadonlySet<string>>();
+		const indexed = documents.map((document) => indexDocument(document, namespaces));
 		const averageLength = indexed.reduce((sum, document) => sum + document.textLength, 0) / indexed.length || 1;
-		const idf = new Map(
-			[...queryTerms].map((term) => {
-				const frequency = indexed.filter(
-					(document) =>
-						document.nameTerms.has(term) || document.textCounts.has(term) || document.namespaceTerms.has(term),
-				).length;
-				return [term, Math.log(1 + (indexed.length - frequency + 0.5) / (frequency + 0.5))] as const;
-			}),
-		);
+		const idf = new Map<string, number>();
+		for (const term of queryTerms) {
+			let frequency = 0;
+			for (const doc of indexed) {
+				if (doc.nameTerms.has(term) || doc.textCounts.has(term) || doc.namespaceTerms.has(term)) frequency++;
+			}
+			idf.set(term, Math.log(1 + (indexed.length - frequency + 0.5) / (frequency + 0.5)));
+		}
 		const fullNameBonus = [...idf.values()].reduce((sum, value) => sum + value, 0);
 		const exactQuery = normalizeName(query);
 		const matches: (ToolSearchMatch & { covered: number; exact: boolean })[] = [];
@@ -282,11 +289,6 @@ export interface ToolSearchToolOptions {
 	tools?: Pick<ExtensionAPI, "getAllTools" | "getActiveTools" | "setActiveTools">;
 }
 
-/** Whether `tool_search` can load a tool with this exposure. */
-function isSearchable(exposure: ToolExposure): boolean {
-	return exposure === "codemode" || exposure === "deferred";
-}
-
 /**
  * Rank the searchable tools that are not active yet and activate the matches, so the next model
  * call declares them. Activation is recorded in the transcript like any tool change.
@@ -297,14 +299,17 @@ function searchAndLoad(
 	limit: number,
 ): ToolSearchResultTool[] {
 	const active = tools.getActiveTools();
-	const candidates = tools.getAllTools().filter((tool) => isSearchable(tool.exposure) && !active.includes(tool.name));
-	const documents = candidates.map((tool) => createToolSearchDocument(tool, tool.namespace));
+	const activeNames = new Set(active);
+	const descriptions = new Map<string, string>();
+	const documents: ToolSearchDocument[] = [];
+	for (const tool of tools.getAllTools()) {
+		if ((tool.exposure !== "codemode" && tool.exposure !== "deferred") || activeNames.has(tool.name)) continue;
+		if (!descriptions.has(tool.name)) descriptions.set(tool.name, tool.description);
+		documents.push(createToolSearchDocument(tool, tool.namespace));
+	}
 	const matches = new Bm25Ranker().rank(query, documents, limit);
 	if (matches.length > 0) tools.setActiveTools([...active, ...matches.map((match) => match.name)]);
-	return matches.map((match) => ({
-		name: match.name,
-		description: candidates.find((tool) => tool.name === match.name)?.description ?? "",
-	}));
+	return matches.map(({ name }) => ({ name, description: descriptions.get(name) ?? "" }));
 }
 
 /**

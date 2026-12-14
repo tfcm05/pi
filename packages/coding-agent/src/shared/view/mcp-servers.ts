@@ -41,7 +41,7 @@ export const LIST_MCP_RESOURCES_TOOL = "list_mcp_resources";
 export const LIST_MCP_RESOURCE_TEMPLATES_TOOL = "list_mcp_resource_templates";
 export const READ_MCP_RESOURCE_TOOL = "read_mcp_resource";
 
-const MCP_RESOURCE_TOOLS: ReadonlySet<string> = new Set([
+export const MCP_RESOURCE_TOOLS: ReadonlySet<string> = new Set([
 	LIST_MCP_RESOURCES_TOOL,
 	LIST_MCP_RESOURCE_TEMPLATES_TOOL,
 	READ_MCP_RESOURCE_TOOL,
@@ -165,15 +165,37 @@ function resolveExposureAliases(value: Record<string, unknown>): Record<string, 
 	return resolved;
 }
 
-/** Exposure of one tool of a server: its `toolExposure` entry, else the server's `exposure`. */
+type ExposurePattern = { key: string; regex: RegExp };
+const exposurePatterns = new WeakMap<Record<string, McpExposure>, ExposurePattern[]>();
+
+/** A config supplied by the SDK may change in place. Reuse regexes, not exposure decisions. */
+function compileExposurePatterns(overrides: Record<string, McpExposure>): ExposurePattern[] {
+	const keys = Object.keys(overrides).filter((key) => key.includes("*"));
+	const cached = exposurePatterns.get(overrides);
+	if (cached && cached.length === keys.length && cached.every(({ key }, i) => key === keys[i])) return cached;
+	const patterns = keys.map((key) => ({ key, regex: toolPatternRegExp(key) }));
+	exposurePatterns.set(overrides, patterns);
+	return patterns;
+}
+
+/** Resolve one synchronous list. Only enumerate rules on the first non-exact lookup. */
+export function createMcpToolExposureResolver(config: McpServerConfig): (name: string) => McpExposure {
+	const { toolExposure, exposure = "codemode" } = config;
+	if (!toolExposure) return () => exposure;
+	let patterns: ExposurePattern[] | undefined;
+	return (name) => {
+		if (Object.hasOwn(toolExposure, name)) return toolExposure[name];
+		patterns ??= compileExposurePatterns(toolExposure);
+		for (const { key, regex } of patterns) {
+			if (regex.test(name)) return toolExposure[key];
+		}
+		return exposure;
+	};
+}
+
+/** Prepared calls must check the latest server config, not the list they came from. */
 export function getMcpToolExposure(config: McpServerConfig, toolName: string): McpExposure {
-	const overrides = config.toolExposure ?? {};
-	const exact = overrides[toolName];
-	if (exact !== undefined) return exact;
-	for (const [pattern, exposure] of Object.entries(overrides)) {
-		if (pattern.includes("*") && toolPatternRegExp(pattern).test(toolName)) return exposure;
-	}
-	return config.exposure ?? "codemode";
+	return createMcpToolExposureResolver(config)(toolName);
 }
 
 /** Checks `exposure` and `toolExposure`, after aliases were resolved. Returns an error message. */
