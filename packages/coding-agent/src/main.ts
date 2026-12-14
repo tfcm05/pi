@@ -40,6 +40,7 @@ import {
 	expandTildePath,
 	getAgentDir,
 	getExtensionHostPath,
+	isBunBinary,
 	VERSION,
 } from "./utils/storage/config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./session/agent/runtime.ts";
@@ -47,8 +48,12 @@ import { createAgentSessionServices } from "./session/agent/services.ts";
 import { formatNoModelsAvailableMessage } from "./models/auth/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./models/auth/auth-storage.ts";
 import type { InlineExtension } from "./core/extensions/contract/types.ts";
-import { setExtensionHostProvider } from "./core/extensions/host/registrations.ts";
-import { applyHttpProxySettings, configureHttpDispatcher } from "./models/observability/http-dispatcher.ts";
+import { extensionHostState, setExtensionHostProvider } from "./core/extensions/host/registrations.ts";
+import {
+	applyHttpProxySettings,
+	configureHttpDispatcher,
+	setupCliHttpDispatcher,
+} from "./models/observability/http-dispatcher.ts";
 import { resolveCliModel, resolveModelScope, type ScopedModel } from "./models/catalog/model-resolver.ts";
 import { ModelRuntime } from "./models/routing/model-runtime.ts";
 import { flushCliStdio, restoreStdout, takeOverStdout } from "./utils/storage/output-guard.ts";
@@ -575,8 +580,14 @@ export function setupCli(hostProvider: () => Promise<object>, title = APP_NAME):
 	process.title = title;
 	setCliAgentEnv();
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
-	// Auth commands may contact providers before settings are loaded.
-	configureHttpDispatcher();
+	// Workers prewarm once, before they adopt each client's environment.
+	if (isBunBinary || isTruthyEnvFlag(process.env.PI_DAEMON_WORKER)) {
+		configureHttpDispatcher();
+	} else {
+		// Extensions can inspect the dispatcher or capture Request before ever reading fetch.
+		const activate = setupCliHttpDispatcher();
+		if (activate) extensionHostState.onFileLoad = activate;
+	}
 }
 
 export interface MainOptions {

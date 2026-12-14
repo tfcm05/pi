@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import * as undici from "undici";
+import type * as undici from "undici";
+import { lazyModule } from "../../utils/lazy.ts";
 
 export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
 // Node's 250ms default can terminate valid connection attempts on high-latency routes.
@@ -13,8 +14,10 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
 	{ label: "disabled", timeoutMs: 0 },
 ] as const;
 
+const loadUndici = lazyModule<typeof undici>("undici", () => require("undici"));
 const originalGlobalFetch = globalThis.fetch;
 let globalsInstalled = false;
+let pending: { timeoutMs: number; descriptor: PropertyDescriptor } | undefined;
 let active: {
 	// EnvHttpProxyAgent inherits both flags from DispatcherBase, but omits them in its declarations.
 	dispatcher: undici.EnvHttpProxyAgent & { readonly closed?: boolean; readonly destroyed?: boolean };
@@ -69,7 +72,8 @@ function withUndiciErrorListener<T extends undici.Dispatcher>(dispatcher: T): T 
 }
 
 function createUndiciClient(origin: string | URL, options: object): undici.Dispatcher {
-	return withUndiciErrorListener(new undici.Client(origin, options as undici.Client.Options));
+	const { Client } = loadUndici();
+	return withUndiciErrorListener(new Client(origin, options as undici.Client.Options));
 }
 
 function createUndiciOriginDispatcher(origin: string | URL, options: object): undici.Dispatcher {
@@ -77,12 +81,41 @@ function createUndiciOriginDispatcher(origin: string | URL, options: object): un
 	if (dispatcherOptions.connections === 1) {
 		return createUndiciClient(origin, dispatcherOptions);
 	}
+	const { Pool } = loadUndici();
 	return withUndiciErrorListener(
-		new undici.Pool(origin, {
+		new Pool(origin, {
 			...dispatcherOptions,
 			factory: createUndiciClient,
 		}),
 	);
+}
+
+function activate(): void {
+	if (pending) installHttpDispatcher(pending.timeoutMs);
+}
+
+function getFetch(): typeof fetch {
+	activate();
+	return globalThis.fetch;
+}
+
+/** Standalone CLI only. Resolve on first read, before a provider can capture fetch. */
+export function setupCliHttpDispatcher(): (() => void) | undefined {
+	const descriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+	if (!active && !pending && descriptor?.configurable && descriptor.writable && descriptor.value === originalGlobalFetch) {
+		pending = { timeoutMs: DEFAULT_HTTP_IDLE_TIMEOUT_MS, descriptor };
+		Object.defineProperty(globalThis, "fetch", {
+			configurable: true,
+			enumerable: descriptor.enumerable,
+			get: getFetch,
+			set(value: typeof fetch) {
+				activate();
+				globalThis.fetch = value;
+			},
+		});
+	}
+	configureHttpDispatcher();
+	return pending ? activate : undefined;
 }
 
 export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TIMEOUT_MS): void {
@@ -94,6 +127,23 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 	// EnvHttpProxyAgent reads these once, lowercase first. NO_PROXY is re-read on every dispatch.
 	const httpProxy = process.env.http_proxy ?? process.env.HTTP_PROXY;
 	const httpsProxy = process.env.https_proxy ?? process.env.HTTPS_PROXY;
+	// Explicit proxies must be validated and captured when configured, not on first use.
+	if (pending && httpProxy === undefined && httpsProxy === undefined) {
+		pending.timeoutMs = normalizedTimeoutMs;
+		return;
+	}
+	installHttpDispatcher(normalizedTimeoutMs, httpProxy, httpsProxy);
+}
+
+function installHttpDispatcher(normalizedTimeoutMs: number, httpProxy?: string, httpsProxy?: string): void {
+	const undici = loadUndici();
+	if (pending) {
+		// Undo only our accessor, before install() assigns fetch and its companion classes.
+		if (Object.getOwnPropertyDescriptor(globalThis, "fetch")?.get === getFetch) {
+			Object.defineProperty(globalThis, "fetch", pending.descriptor);
+		}
+		pending = undefined;
+	}
 	if (
 		!active ||
 		active.timeoutMs !== normalizedTimeoutMs ||
@@ -105,6 +155,9 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 	) {
 		const dispatcher = withUndiciErrorListener(
 			new undici.EnvHttpProxyAgent({
+				// An absent proxy at configuration time must stay absent until reconfiguration.
+				httpProxy: httpProxy ?? "",
+				httpsProxy: httpsProxy ?? "",
 				allowH2: false,
 				// Keep HTTP origins on CONNECT tunnels as they were before Undici 8.7.
 				proxyTunnel: true,

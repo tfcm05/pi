@@ -40,6 +40,8 @@ test("a file extension sees the same host modules in CLI help and the RPC entry"
 		import { Editor, visibleWidth } from "pi-tui";
 		import { Type } from "typebox";
 		import { Compile } from "typebox/compile";
+		import { EnvHttpProxyAgent, getGlobalDispatcher } from ${JSON.stringify(import.meta.resolve("undici"))};
+		if (!(getGlobalDispatcher() instanceof EnvHttpProxyAgent)) throw new Error("dispatcher not ready at import");
 		export default function example(pi: ExtensionAPI) {
 			if (SessionManager !== Compat || visibleWidth("pi") !== 2) throw new Error("wrong host");
 			if (!(CustomEditor.prototype instanceof Editor)) throw new Error("duplicate TUI");

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { isBuiltin } from "node:module";
+import { createRequire, isBuiltin } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -29,12 +29,14 @@ const syncEntries = {
 	"tui-entry": join(repoRoot, "packages/tui/dist/index.js"),
 };
 const syncPaths = new Map(Object.entries(syncEntries).map(([name, file]) => [file, `../${name}.js`]));
-const syncImports = new Set(syncPaths.values());
+const undiciImport = "../undici.cjs";
+const syncImports = new Set([...syncPaths.values(), undiciImport]);
 const syncEntryPlugin = {
 	name: "sync-entries",
 	setup(build) {
-		build.onResolve({ filter: /^(?:\.\/.*\.js|pi-tui)$/ }, ({ kind, path, resolveDir }) => {
+		build.onResolve({ filter: /^(?:\.\/.*\.js|pi-tui|undici)$/ }, ({ kind, path, resolveDir }) => {
 			if (kind !== "require-call") return;
+			if (path === "undici") return { path: undiciImport, external: true };
 			const target = path === "pi-tui" ? syncEntries["tui-entry"] : resolve(resolveDir, path);
 			const entry = syncPaths.get(target);
 			if (entry) return { path: entry, external: true };
@@ -145,6 +147,14 @@ for (const entry of [
 rmSync(bundleDir, { force: true, recursive: true });
 mkdirSync(bundleDir, { recursive: true });
 
+// Keep the CommonJS dependency out of the settings chunk, including on Node without require(ESM).
+const undiciResult = await build({
+	...commonBuildOptions(),
+	banner: undefined,
+	format: "cjs",
+	entryPoints: [createRequire(join(codingAgentDir, "package.json")).resolve("undici")],
+	outfile: join(bundleDir, "undici.cjs"),
+});
 const mainResult = await build({
 	...commonBuildOptions(),
 	entryNames: "[name]",
@@ -248,7 +258,7 @@ if (dirname(dirname(configOutput)) !== bundleDir || !existsSync(join(bundleDir, 
 	throw new Error("The extension host entry must be emitted one level above the config chunk");
 }
 
-const metafiles = [mainResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
+const metafiles = [mainResult.metafile, undiciResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
 validateExternalImports(metafiles);
 const cliLauncher = `#!/usr/bin/env node
 import { createRequire, enableCompileCache } from "node:module";

@@ -5,7 +5,7 @@ import type { ExtensionError, ExtensionRuntime } from "../contract/types.ts";
 type HostProvider = string | (() => Promise<object>);
 let hostProvider: HostProvider | undefined;
 
-/** Only a daemon worker needs to observe file imports, including failed ones. */
+/** Run before file evaluation: finish standalone CLI setup or track daemon request resources. */
 export const extensionHostState: { onFileLoad?: () => void; retireAfterRequest: boolean } = {
 	retireAfterRequest: false,
 };
