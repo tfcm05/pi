@@ -94,7 +94,7 @@ import type {
 	UserBashEventResult,
 } from "../contract/types.ts";
 import { STALE_EXTENSION_CTX_MESSAGE } from "../contract/extension-values.ts";
-import { flushPendingRegistrations } from "./registrations.ts";
+import { extensionError, flushPendingRegistrations } from "./registrations.ts";
 
 // Extension shortcuts compete with canonical keybinding ids from keybindings.json.
 // Only editor-global shortcuts are reserved here. Picker-specific bindings are not.
@@ -278,11 +278,14 @@ export async function emitSessionShutdownEvent(
 }
 
 function snapshotEventHandlers(extensions: Extension[], event: ExtensionEvent["type"]) {
-	return extensions.map((ext) => ({ ext, handlers: ext.handlers.get(event)?.slice() ?? [] }));
-}
-
-function sameMessages(left: AgentMessage[], right: AgentMessage[]): boolean {
-	return left.length === right.length && left.every((message, index) => message === right[index]);
+	// Snapshot all subscribers before the first callback: it can change another extension's handlers.
+	const snapshot = [];
+	for (const ext of extensions) {
+		const handlers = ext.handlers.get(event);
+		if (!handlers) continue;
+		for (const handler of handlers) snapshot.push({ ext, handler });
+	}
+	return snapshot;
 }
 
 /**
@@ -298,7 +301,9 @@ function restoreSystemMessages(
 	visible: AgentMessage[],
 	returned: AgentMessage[],
 ): AgentMessage[] {
-	if (sameMessages(returned, visible)) return current;
+	if (returned.length === visible.length && returned.every((message, index) => message === visible[index])) {
+		return current;
+	}
 	const head = getCurrentSystemMessage(current);
 	return head ? [head, ...returned] : returned;
 }
@@ -309,24 +314,12 @@ export async function emitProjectTrustEvent(
 	ctx: ProjectTrustContext,
 ): Promise<{ result?: ProjectTrustEventResult; errors: ExtensionError[] }> {
 	const errors: ExtensionError[] = [];
-	for (const { ext, handlers } of snapshotEventHandlers(extensionsResult.extensions, "project_trust")) {
-		// A single extension may register multiple handlers for the same event.
-		// The first project_trust handler that returns yes/no wins; undecided falls through.
-		for (const handler of handlers) {
-			try {
-				const handlerResult = (await handler(event, ctx)) as ProjectTrustEventResult;
-				if (handlerResult.trusted === "undecided") {
-					continue;
-				}
-				return { result: handlerResult, errors };
-			} catch (error) {
-				errors.push({
-					extensionPath: ext.path,
-					event: event.type,
-					error: error instanceof Error ? error.message : String(error),
-					stack: error instanceof Error ? error.stack : undefined,
-				});
-			}
+	for (const { ext, handler } of snapshotEventHandlers(extensionsResult.extensions, "project_trust")) {
+		try {
+			const result = (await handler(event, ctx)) as ProjectTrustEventResult;
+			if (result.trusted !== "undecided") return { result, errors };
+		} catch (error) {
+			errors.push(extensionError(ext.path, event.type, error));
 		}
 	}
 	return { errors };
@@ -951,13 +944,8 @@ export class ExtensionRunner {
 	}
 
 	createCommandContext(): ExtensionCommandContext {
-		// Use property descriptors instead of object spread so the guarded getters from
-		// createContext() stay lazy. A spread would eagerly read them once and freeze the
-		// old values into the returned object, bypassing stale-instance checks.
-		const context = Object.defineProperties(
-			{},
-			Object.getOwnPropertyDescriptors(this.createContext()),
-		) as ExtensionCommandContext;
+		// Extend the fresh context directly, keeping its guarded getters lazy.
+		const context = this.createContext() as ExtensionCommandContext;
 		context.getSystemPromptOptions = () => {
 			this.assertActive();
 			return this.getSystemPromptOptionsFn();
@@ -999,39 +987,27 @@ export class ExtensionRunner {
 		let context = await buildContext(entries);
 		let valid = true;
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, baseEvent.type)) {
-			for (const handler of handlers) {
-				const event = {
-					...baseEvent,
-					entries,
-					continue: shouldContinue,
-					context,
-				} as TurnEndEvent | AgentBeforeSettleEvent;
-				try {
-					const handlerResult = (await handler(event, ctx)) as BoundaryResult | undefined;
-					if (handlerResult?.entries !== undefined) entries = handlerResult.entries;
-					if (handlerResult?.continue !== undefined) shouldContinue = handlerResult.continue;
-				} catch (err) {
-					this.emitError({
-						extensionPath: ext.path,
-						event: baseEvent.type,
-						error: err instanceof Error ? err.message : String(err),
-						stack: err instanceof Error ? err.stack : undefined,
-					});
-				}
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, baseEvent.type)) {
+			const event = {
+				...baseEvent,
+				entries,
+				continue: shouldContinue,
+				context,
+			} as TurnEndEvent | AgentBeforeSettleEvent;
+			try {
+				const result = (await handler(event, ctx)) as BoundaryResult | undefined;
+				if (result?.entries !== undefined) entries = result.entries;
+				if (result?.continue !== undefined) shouldContinue = result.continue;
+			} catch (err) {
+				this.emitError(extensionError(ext.path, baseEvent.type, err));
+			}
 
-				try {
-					context = await buildContext(entries);
-					valid = true;
-				} catch (err) {
-					valid = false;
-					this.emitError({
-						extensionPath: ext.path,
-						event: baseEvent.type,
-						error: `Invalid boundary entries: ${err instanceof Error ? err.message : String(err)}`,
-						stack: err instanceof Error ? err.stack : undefined,
-					});
-				}
+			try {
+				context = await buildContext(entries);
+				valid = true;
+			} catch (err) {
+				valid = false;
+				this.emitError(extensionError(ext.path, baseEvent.type, err, "Invalid boundary entries: "));
 			}
 		}
 
@@ -1050,30 +1026,19 @@ export class ExtensionRunner {
 	}
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
-		const ctx = this.createContext();
+		let ctx: ExtensionContext | undefined;
 		let result: SessionBeforeEventResult | undefined;
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
-			for (const handler of handlers) {
-				try {
-					const handlerResult = await handler(event, ctx);
-
-					if (this.isSessionBeforeEvent(event) && handlerResult) {
-						result = handlerResult as SessionBeforeEventResult;
-						if (result.cancel) {
-							return result as RunnerEmitResult<TEvent>;
-						}
-					}
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
-					this.emitError({
-						extensionPath: ext.path,
-						event: event.type,
-						error: message,
-						stack,
-					});
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, event.type)) {
+			ctx ??= this.createContext();
+			try {
+				const handlerResult = await handler(event, ctx);
+				if (this.isSessionBeforeEvent(event) && handlerResult) {
+					result = handlerResult as SessionBeforeEventResult;
+					if (result.cancel) return result as RunnerEmitResult<TEvent>;
 				}
+			} catch (err) {
+				this.emitError(extensionError(ext.path, event.type, err));
 			}
 		}
 
@@ -1082,22 +1047,16 @@ export class ExtensionRunner {
 
 	/** Returns the event's own action unless a handler overrides it; the last override wins. */
 	async emitCacheWarmingDecision(event: CacheWarmingDecisionEvent): Promise<CacheWarmingAction> {
-		const ctx = this.createContext();
+		let ctx: ExtensionContext | undefined;
 		let action = event.action;
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
-			for (const handler of handlers) {
-				try {
-					const result = (await handler(event, ctx)) as CacheWarmingDecisionEventResult | undefined;
-					if (result?.action !== undefined) action = result.action;
-				} catch (err) {
-					this.emitError({
-						extensionPath: ext.path,
-						event: event.type,
-						error: err instanceof Error ? err.message : String(err),
-						stack: err instanceof Error ? err.stack : undefined,
-					});
-				}
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, event.type)) {
+			ctx ??= this.createContext();
+			try {
+				const result = (await handler(event, ctx)) as CacheWarmingDecisionEventResult | undefined;
+				if (result?.action !== undefined) action = result.action;
+			} catch (err) {
+				this.emitError(extensionError(ext.path, event.type, err));
 			}
 		}
 
@@ -1105,38 +1064,28 @@ export class ExtensionRunner {
 	}
 
 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {
-		const ctx = this.createContext();
+		let ctx: ExtensionContext | undefined;
 		let currentMessage = event.message;
 		let modified = false;
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "message_end")) {
-			for (const handler of handlers) {
-				try {
-					const currentEvent: MessageEndEvent = { ...event, message: currentMessage };
-					const handlerResult = (await handler(currentEvent, ctx)) as MessageEndEventResult | undefined;
-					if (!handlerResult?.message) continue;
-
-					if (handlerResult.message.role !== currentMessage.role) {
-						this.emitError({
-							extensionPath: ext.path,
-							event: "message_end",
-							error: "message_end handlers must return a message with the same role",
-						});
-						continue;
-					}
-
-					currentMessage = handlerResult.message;
-					modified = true;
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "message_end")) {
+			ctx ??= this.createContext();
+			try {
+				const currentEvent: MessageEndEvent = { ...event, message: currentMessage };
+				const result = (await handler(currentEvent, ctx)) as MessageEndEventResult | undefined;
+				if (!result?.message) continue;
+				if (result.message.role !== currentMessage.role) {
 					this.emitError({
 						extensionPath: ext.path,
 						event: "message_end",
-						error: message,
-						stack,
+						error: "message_end handlers must return a message with the same role",
 					});
+					continue;
 				}
+				currentMessage = result.message;
+				modified = true;
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "message_end", err));
 			}
 		}
 
@@ -1144,54 +1093,44 @@ export class ExtensionRunner {
 	}
 
 	async emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined> {
+		const snapshot = snapshotEventHandlers(this.extensions, "tool_result");
+		if (!snapshot.length) return undefined;
 		const ctx = this.createContext();
 		const currentEvent: ToolResultEvent = { ...event };
 		let modified = false;
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "tool_result")) {
-			for (const handler of handlers) {
-				try {
-					const handlerResult = (await handler(currentEvent, ctx)) as ToolResultEventResult | undefined;
-					if (!handlerResult) continue;
-
-					if (handlerResult.content !== undefined) {
-						currentEvent.content = handlerResult.content;
-						// Structured content that is not replaced along with the content may no longer match it.
-						if (handlerResult.structuredContent === undefined) delete currentEvent.structuredContent;
-						modified = true;
-					}
-					if (handlerResult.details !== undefined) {
-						currentEvent.details = handlerResult.details;
-						modified = true;
-					}
-					if (handlerResult.structuredContent !== undefined) {
-						currentEvent.structuredContent = handlerResult.structuredContent;
-						modified = true;
-					}
-					if (handlerResult.isError !== undefined) {
-						currentEvent.isError = handlerResult.isError;
-						modified = true;
-					}
-					if (handlerResult.usage !== undefined) {
-						currentEvent.usage = handlerResult.usage;
-						modified = true;
-					}
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
-					this.emitError({
-						extensionPath: ext.path,
-						event: "tool_result",
-						error: message,
-						stack,
-					});
+		for (const { ext, handler } of snapshot) {
+			try {
+				const result = (await handler(currentEvent, ctx)) as ToolResultEventResult | undefined;
+				if (!result) continue;
+				if (result.content !== undefined) {
+					currentEvent.content = result.content;
+					// Structured content that is not replaced along with the content may no longer match it.
+					if (result.structuredContent === undefined) delete currentEvent.structuredContent;
+					modified = true;
 				}
+				if (result.details !== undefined) {
+					currentEvent.details = result.details;
+					modified = true;
+				}
+				if (result.structuredContent !== undefined) {
+					currentEvent.structuredContent = result.structuredContent;
+					modified = true;
+				}
+				if (result.isError !== undefined) {
+					currentEvent.isError = result.isError;
+					modified = true;
+				}
+				if (result.usage !== undefined) {
+					currentEvent.usage = result.usage;
+					modified = true;
+				}
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "tool_result", err));
 			}
 		}
 
-		if (!modified) {
-			return undefined;
-		}
+		if (!modified) return undefined;
 
 		return {
 			content: currentEvent.content,
@@ -1203,50 +1142,37 @@ export class ExtensionRunner {
 	}
 
 	async emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
-		const ctx = this.createContext();
+		let ctx: ExtensionContext | undefined;
 		let result: ToolCallEventResult | undefined;
 
-		for (const { handlers } of snapshotEventHandlers(this.extensions, "tool_call")) {
-			for (const handler of handlers) {
-				const handlerResult = await handler(event, ctx);
-
-				if (handlerResult) {
-					result = handlerResult as ToolCallEventResult;
-					if (result.block) {
-						return result;
-					}
-				}
-			}
+		// Unlike ordinary notifications, a failed tool_call must stop execution.
+		for (const { handler } of snapshotEventHandlers(this.extensions, "tool_call")) {
+			ctx ??= this.createContext();
+			const handlerResult = (await handler(event, ctx)) as ToolCallEventResult | undefined;
+			if (!handlerResult) continue;
+			result = handlerResult;
+			if (result.block) return result;
 		}
 
 		return result;
 	}
 
 	async emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {
-		const ctx = this.createContext();
-
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "user_bash")) {
-			for (const handler of handlers) {
-				try {
-					const handlerResult = await handler(event, ctx);
-					if (handlerResult === undefined) continue;
-					if (!isUserBashEventResult(handlerResult)) {
-						throw new Error(
-							"Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object",
-						);
-					}
-					return handlerResult;
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
-					this.emitError({
-						extensionPath: ext.path,
-						event: "user_bash",
-						error: message,
-						stack,
-					});
-					throw err;
+		let ctx: ExtensionContext | undefined;
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "user_bash")) {
+			ctx ??= this.createContext();
+			try {
+				const result = await handler(event, ctx);
+				if (result === undefined) continue;
+				if (!isUserBashEventResult(result)) {
+					throw new Error(
+						"Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object",
+					);
 				}
+				return result;
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "user_bash", err));
+				throw err;
 			}
 		}
 
@@ -1265,59 +1191,37 @@ export class ExtensionRunner {
 		const ctx = this.createContext();
 		let currentMessages = structuredClone(messages);
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "context")) {
-			for (const handler of handlers) {
-				try {
-					const visibleMessages = currentMessages.filter((message) => message.role !== "system");
-					const visibleSnapshot = visibleMessages.slice();
-					const event: ContextEvent = { type: "context", messages: visibleMessages };
-					const handlerResult = (await handler(event, ctx)) as ContextEventResult | undefined;
-
-					// Handlers may return a new list or edit event.messages in place.
-					const returned =
-						handlerResult?.messages ??
-						(sameMessages(visibleMessages, visibleSnapshot) ? undefined : visibleMessages);
-					if (!returned) continue;
-					currentMessages = restoreSystemMessages(currentMessages, visibleSnapshot, returned);
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
-					this.emitError({
-						extensionPath: ext.path,
-						event: "context",
-						error: message,
-						stack,
-					});
-				}
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "context")) {
+			try {
+				const visibleMessages = currentMessages.filter((message) => message.role !== "system");
+				const visibleSnapshot = visibleMessages.slice();
+				const event: ContextEvent = { type: "context", messages: visibleMessages };
+				const result = (await handler(event, ctx)) as ContextEventResult | undefined;
+				// Handlers may return a new list or edit event.messages in place.
+				const returned = result?.messages ?? visibleMessages;
+				if (returned) currentMessages = restoreSystemMessages(currentMessages, visibleSnapshot, returned);
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "context", err));
 			}
 		}
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "context_with_system")) {
-			for (const handler of handlers) {
-				try {
-					const hadLeadingSystemMessage = currentMessages[0]?.role === "system";
-					const event: ContextWithSystemEvent = { type: "context_with_system", messages: currentMessages };
-					const handlerResult = (await handler(event, ctx)) as ContextEventResult | undefined;
-					currentMessages = handlerResult?.messages ?? currentMessages;
-					// Providers read the prompt and initial tools from the leading system message.
-					// Losing it is never intended; report it but honor the handler's output.
-					if (hadLeadingSystemMessage && currentMessages[0]?.role !== "system") {
-						this.emitError({
-							extensionPath: ext.path,
-							event: "context_with_system",
-							error: "Handler removed the leading system message; the request has no prompt or initial tool declarations. Keep it at index 0 or replace a dropped prefix with getCurrentSystemMessage().",
-						});
-					}
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "context_with_system")) {
+			try {
+				const hadLeadingSystemMessage = currentMessages[0]?.role === "system";
+				const event: ContextWithSystemEvent = { type: "context_with_system", messages: currentMessages };
+				const result = (await handler(event, ctx)) as ContextEventResult | undefined;
+				currentMessages = result?.messages ?? currentMessages;
+				// Providers read the prompt and initial tools from the leading system message.
+				// Losing it is never intended; report it but honor the handler's output.
+				if (hadLeadingSystemMessage && currentMessages[0]?.role !== "system") {
 					this.emitError({
 						extensionPath: ext.path,
 						event: "context_with_system",
-						error: message,
-						stack,
+						error: "Handler removed the leading system message; the request has no prompt or initial tool declarations. Keep it at index 0 or replace a dropped prefix with getCurrentSystemMessage().",
 					});
 				}
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "context_with_system", err));
 			}
 		}
 
@@ -1325,30 +1229,16 @@ export class ExtensionRunner {
 	}
 
 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
-		const ctx = this.createContext();
+		let ctx: ExtensionContext | undefined;
 		let currentPayload = payload;
-
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_provider_request")) {
-			for (const handler of handlers) {
-				try {
-					const event: BeforeProviderRequestEvent = {
-						type: "before_provider_request",
-						payload: currentPayload,
-					};
-					const handlerResult = await handler(event, ctx);
-					if (handlerResult !== undefined) {
-						currentPayload = handlerResult;
-					}
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
-					this.emitError({
-						extensionPath: ext.path,
-						event: "before_provider_request",
-						error: message,
-						stack,
-					});
-				}
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "before_provider_request")) {
+			ctx ??= this.createContext();
+			try {
+				const event: BeforeProviderRequestEvent = { type: "before_provider_request", payload: currentPayload };
+				const result = await handler(event, ctx);
+				if (result !== undefined) currentPayload = result;
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "before_provider_request", err));
 			}
 		}
 
@@ -1356,27 +1246,15 @@ export class ExtensionRunner {
 	}
 
 	async emitBeforeProviderHeaders(headers: ProviderHeaders): Promise<ProviderHeaders> {
-		const ctx = this.createContext();
-
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_provider_headers")) {
-			for (const handler of handlers) {
-				try {
-					// Handlers mutate `headers` in place; the return value is ignored.
-					const event: BeforeProviderHeadersEvent = {
-						type: "before_provider_headers",
-						headers,
-					};
-					await handler(event, ctx);
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
-					this.emitError({
-						extensionPath: ext.path,
-						event: "before_provider_headers",
-						error: message,
-						stack,
-					});
-				}
+		let ctx: ExtensionContext | undefined;
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "before_provider_headers")) {
+			ctx ??= this.createContext();
+			try {
+				// Handlers mutate `headers` in place; the return value is ignored.
+				const event: BeforeProviderHeadersEvent = { type: "before_provider_headers", headers };
+				await handler(event, ctx);
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "before_provider_headers", err));
 			}
 		}
 
@@ -1388,47 +1266,31 @@ export class ExtensionRunner {
 		systemPromptOptions: BuildSystemPromptOptions,
 	): Promise<BeforeAgentStartCombinedResult> {
 		const currentOptions = normalizeBuildSystemPromptOptions(systemPromptOptions);
+		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
+		const snapshot = snapshotEventHandlers(this.extensions, "before_agent_start");
+		if (!snapshot.length) return { messages, systemPromptOptions: currentOptions };
 		const renderCurrentSystemPrompt = (): string => buildSystemPrompt(currentOptions);
-		const ctx = Object.defineProperties(
-			{},
-			Object.getOwnPropertyDescriptors(this.createContext()),
-		) as ExtensionContext;
+		const ctx = this.createContext();
 		ctx.getSystemPrompt = () => {
 			this.assertActive();
 			return renderCurrentSystemPrompt();
 		};
-		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_agent_start")) {
-			for (const handler of handlers) {
-				try {
-					const event: BeforeAgentStartEvent = {
-						...trigger,
-						type: "before_agent_start",
-						get systemPrompt() {
-							return renderCurrentSystemPrompt();
-						},
-						systemPromptOptions: currentOptions,
-					};
-					const handlerResult = await handler(event, ctx);
-
-					if (handlerResult) {
-						const result = handlerResult as BeforeAgentStartEventResult;
-						if (result.message) messages.push(result.message);
-						if (result.systemPrompt !== undefined) {
-							currentOptions.forceSystemPrompt = result.systemPrompt;
-						}
-					}
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
-					this.emitError({
-						extensionPath: ext.path,
-						event: "before_agent_start",
-						error: message,
-						stack,
-					});
-				}
+		for (const { ext, handler } of snapshot) {
+			try {
+				const event: BeforeAgentStartEvent = {
+					...trigger,
+					type: "before_agent_start",
+					get systemPrompt() {
+						return renderCurrentSystemPrompt();
+					},
+					systemPromptOptions: currentOptions,
+				};
+				const result = (await handler(event, ctx)) as BeforeAgentStartEventResult | undefined;
+				if (result?.message) messages.push(result.message);
+				if (result?.systemPrompt !== undefined) currentOptions.forceSystemPrompt = result.systemPrompt;
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "before_agent_start", err));
 			}
 		}
 
@@ -1443,37 +1305,23 @@ export class ExtensionRunner {
 		promptPaths: Array<{ path: string; extensionPath: string }>;
 		themePaths: Array<{ path: string; extensionPath: string }>;
 	}> {
-		const ctx = this.createContext();
+		let ctx: ExtensionContext | undefined;
 		const skillPaths: Array<{ path: string; extensionPath: string }> = [];
 		const promptPaths: Array<{ path: string; extensionPath: string }> = [];
 		const themePaths: Array<{ path: string; extensionPath: string }> = [];
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "resources_discover")) {
-			for (const handler of handlers) {
-				try {
-					const event: ResourcesDiscoverEvent = { type: "resources_discover", cwd, reason };
-					const handlerResult = await handler(event, ctx);
-					const result = handlerResult as ResourcesDiscoverResult | undefined;
-
-					if (result?.skillPaths?.length) {
-						skillPaths.push(...result.skillPaths.map((path) => ({ path, extensionPath: ext.path })));
-					}
-					if (result?.promptPaths?.length) {
-						promptPaths.push(...result.promptPaths.map((path) => ({ path, extensionPath: ext.path })));
-					}
-					if (result?.themePaths?.length) {
-						themePaths.push(...result.themePaths.map((path) => ({ path, extensionPath: ext.path })));
-					}
-				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const stack = err instanceof Error ? err.stack : undefined;
-					this.emitError({
-						extensionPath: ext.path,
-						event: "resources_discover",
-						error: message,
-						stack,
-					});
-				}
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "resources_discover")) {
+			ctx ??= this.createContext();
+			try {
+				const event: ResourcesDiscoverEvent = { type: "resources_discover", cwd, reason };
+				const result = (await handler(event, ctx)) as ResourcesDiscoverResult | undefined;
+				if (!result) continue;
+				const withSource = (path: string) => ({ path, extensionPath: ext.path });
+				if (result.skillPaths?.length) skillPaths.push(...result.skillPaths.map(withSource));
+				if (result.promptPaths?.length) promptPaths.push(...result.promptPaths.map(withSource));
+				if (result.themePaths?.length) themePaths.push(...result.themePaths.map(withSource));
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "resources_discover", err));
 			}
 		}
 
@@ -1487,34 +1335,28 @@ export class ExtensionRunner {
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
 	): Promise<InputEventResult> {
-		const ctx = this.createContext();
+		let ctx: ExtensionContext | undefined;
 		let currentText = text;
 		let currentImages = images;
 
-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "input")) {
-			for (const handler of handlers) {
-				try {
-					const event: InputEvent = {
-						type: "input",
-						text: currentText,
-						images: currentImages,
-						source,
-						streamingBehavior,
-					};
-					const result = (await handler(event, ctx)) as InputEventResult | undefined;
-					if (result?.action === "handled") return result;
-					if (result?.action === "transform") {
-						currentText = result.text;
-						currentImages = result.images ?? currentImages;
-					}
-				} catch (err) {
-					this.emitError({
-						extensionPath: ext.path,
-						event: "input",
-						error: err instanceof Error ? err.message : String(err),
-						stack: err instanceof Error ? err.stack : undefined,
-					});
+		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "input")) {
+			ctx ??= this.createContext();
+			try {
+				const event: InputEvent = {
+					type: "input",
+					text: currentText,
+					images: currentImages,
+					source,
+					streamingBehavior,
+				};
+				const result = (await handler(event, ctx)) as InputEventResult | undefined;
+				if (result?.action === "handled") return result;
+				if (result?.action === "transform") {
+					currentText = result.text;
+					currentImages = result.images ?? currentImages;
 				}
+			} catch (err) {
+				this.emitError(extensionError(ext.path, "input", err));
 			}
 		}
 		return currentText !== text || currentImages !== images

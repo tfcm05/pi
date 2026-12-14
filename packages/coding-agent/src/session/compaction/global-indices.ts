@@ -14,5 +14,8 @@
  */
 
 /** Map session entry ids to their position in the entry array. */
-export const buildEntryIndexById = (entries: readonly { id: string }[]): Map<string, number> =>
-	new Map(entries.map((entry, index) => [entry.id, index]));
+export const buildEntryIndexById = (entries: readonly { id: string }[]): Map<string, number> => {
+	const positions = new Map<string, number>();
+	for (let i = 0; i < entries.length; i++) positions.set(entries[i].id, i);
+	return positions;
+};

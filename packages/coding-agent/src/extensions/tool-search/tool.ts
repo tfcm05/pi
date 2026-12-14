@@ -9,7 +9,7 @@
  */
 
 import { resolveSchemaRef } from "pi-codemode/declarations";
-import { Type } from "typebox";
+import * as Type from "typebox";
 import type {
 	ExtensionAPI,
 	ToolDefinition,

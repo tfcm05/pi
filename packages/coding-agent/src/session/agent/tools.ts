@@ -12,7 +12,7 @@ import {
 	type ExtensionRunner,
 	type ExtensionRuntime,
 } from "../../core/extensions/index.ts";
-import { bindToolLookup } from "../../core/extensions/host/registrations.ts";
+import { bindToolLookup, extensionError } from "../../core/extensions/host/registrations.ts";
 import { isMcpToolName } from "../../shared/view/mcp-servers.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, type SourceInfo } from "../../shared/view/source-info.ts";
 import type { ToolDefinitionEntry } from "./types.ts";
@@ -138,7 +138,7 @@ export function session_getCallableTools(
  * Set the agent's tools for the given active tool names and return them. The active tools are
  * the registered, non-hidden ones; they are declared to the model. Active tools with a
  * `prepareLoadout` hook can change the declared descriptions and hide declarations from
- * requests (see {@link _installHiddenDeclarationsProjection}).
+ * requests without removing the tools from the transcript.
  */
 export function session_applyToolLoadout(access: SessionToolsAccess, toolNames: string[]): AgentTool[] {
 	const tools: AgentTool[] = [];
@@ -171,12 +171,7 @@ export function session_applyToolLoadout(access: SessionToolsAccess, toolNames: 
 				}
 				for (const name of changes?.hiddenDeclarations ?? []) hidden.add(name);
 			} catch (error) {
-				access._extensionRunner.emitError({
-					extensionPath: sourceInfo.path,
-					event: "prepare_loadout",
-					error: error instanceof Error ? error.message : String(error),
-					stack: error instanceof Error ? error.stack : undefined,
-				});
+				access._extensionRunner.emitError(extensionError(sourceInfo.path, "prepare_loadout", error));
 			}
 		}
 		declared = tools.map((tool) => {

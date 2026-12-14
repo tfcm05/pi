@@ -72,6 +72,13 @@ export function normalizeSessionName(value: string): string | undefined {
 	return name.length > 0 ? name : undefined;
 }
 
+/** Shared by startup dispatch and the lazy package command parser. */
+export function getPackageCommandName(word: string | undefined) {
+	if (word === "uninstall") return "remove";
+	if (word === "install" || word === "remove" || word === "update" || word === "list") return word;
+	return undefined;
+}
+
 // Without these a resumed session would have other tools, resources or instructions than the one that ran, possibly
 // more access. The other flags either live in the session (model, thinking level, name), pick the session, are
 // cosmetic, or are secrets (--api-key) a terminal must not store.

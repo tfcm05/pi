@@ -13,7 +13,6 @@ import { normalize } from "../src/session/compaction/brief/normalize.ts";
 import { compileRanked } from "../src/session/compaction/brief/summarize.ts";
 import { buildEntryIndexById } from "../src/session/compaction/global-indices.ts";
 import { compact, prepareCompaction } from "../src/session/compaction/compaction.ts";
-import { buildCorpus } from "../src/tools/recall-entries.ts";
 import { normalizeToolParams, parseToolRequest } from "../src/tools/recall-request.ts";
 import { runRecall, type RecallContext } from "../src/tools/recall-run.ts";
 import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
@@ -307,12 +306,7 @@ const HINTS = { outOfRange: (pages: number) => `Use a page from 1 to ${pages}.`,
 
 /** Run one recall call over a fixed entry list. */
 const recall = (entries: SessionEntry[], params: Record<string, unknown>, extra: Partial<RecallContext> = {}) =>
-	runRecall(
-		parseToolRequest(normalizeToolParams(params) as never),
-		{ entries, cwd: "/repo", ...extra },
-		buildCorpus(entries),
-		HINTS,
-	);
+	runRecall(parseToolRequest(normalizeToolParams(params)), { entries, cwd: "/repo", ...extra }, HINTS);
 
 test("recall: a hit carries the position that reads it back", () => {
 	const entries = session([user("u0", "unrelated chatter"), user("u1", "the retry budget is three"), user("u2", "budget talks again")]);
@@ -403,6 +397,30 @@ test("recall: the files a session named, each with the entry that named it", () 
 	assert.match(text, /query:'#1:b\.ts'/, "a written file comes with the call that reads it back");
 });
 
+test("recall: touched checks write payloads only for hints on the requested page", () => {
+	const entries = session(Array.from({ length: 6 }, (_, i) => assistant(`a${i}`, "")));
+	const reads = new Set<number>();
+	for (const [index, entry] of entries.entries()) {
+		assert.equal(entry.type, "message");
+		assert.equal(entry.message.role, "assistant");
+		const args = {
+			path: `p${index}.ts`,
+			get content() {
+				reads.add(index);
+				return "source";
+			},
+		};
+		entry.message.content = [{ type: "toolCall", id: entry.id, name: "write", arguments: args }];
+	}
+	assert.match(recall(entries, { mode: "touched" }), /query:'#0:p0.ts'/);
+	assert.deepEqual([...reads], [0]);
+	assert.match(recall(entries, { mode: "touched", page: 2 }), /query:'#5:p5.ts'/);
+	assert.deepEqual([...reads], [0, 5]);
+	const past = recall(entries, { mode: "touched", page: 3 });
+	assert.match(past, /Page 2\/2/);
+	assert.doesNotMatch(past, /Read that file/);
+});
+
 test("recall: argument slips are repaired before they reach the schema", () => {
 	assert.deepEqual(normalizeToolParams({ range: "10-20", page: "2", scope: "ALL" }), { range: [10, 20], page: 2, scope: "all" });
 	assert.deepEqual(normalizeToolParams({ expand: "#12, #15" }), { expand: [12, 15] });
@@ -437,4 +455,147 @@ test("recall: the active path is the default, and the rest of the session is nam
 
 	const all = recall(entries, { query: "decision", scope: "all" }, { lineage });
 	assert.match(all, /#1 \[user\]/, all);
+});
+
+test("recall: position and file reads never prepare unrelated message bodies", () => {
+	const entries = session(Array.from({ length: 51 }, (_, i) => user(`u${i}`, `line ${i}`)));
+	const first = entries[0];
+	assert.equal(first.type, "message");
+	Object.defineProperty(first.message, "content", { get: () => assert.fail("read outside the page") });
+
+	assert.match(recall(entries, { expand: [27] }), /#27 \[user\] line 27/);
+	assert.match(recall(entries, { query: "#8:file" }), /Entry #8 carries no file content/);
+	assert.match(recall(entries, { mode: "touched" }), /No tool call/);
+	assert.match(recall(entries, {}), /Newest 25 entries:\n\n#26 /);
+	assert.match(recall(entries, { range: [0, 99], page: 2 }), /page 2\/3 \(51 entries, the last is #50\):\n\n#20 /);
+	assert.match(recall(entries, { range: [0, 99], page: 4 }), /outside 1-3/);
+});
+
+test("recall: sparse ranges and recent entries stay in file order, with off-path fallback", () => {
+	const entries = session(Array.from({ length: 60 }, (_, i) => user(`u${i}`, `line ${i}`)));
+	const lineage = new Set(Array.from({ length: 30 }, (_, i) => 58 - i * 2));
+	const page = recall(entries, { range: [0, 59], page: 2 }, { lineage });
+	assert.match(page, /page 2\/2 \(30 entries\):\n\n#40 /);
+	assert.match(page, /#58 \[user\] line 58$/);
+	assert.doesNotMatch(page, /#41 /);
+	assert.match(recall(entries, {}, { lineage }), /Newest 25 entries:\n\n#10 /);
+	assert.match(recall(entries, { range: [3, 3] }, { lineage }), /Nothing on this conversation path[\s\S]*#3 \[user\]/);
+	assert.match(recall(entries, { range: [-9, -1] }, { lineage }), /^No entries from #-9 to #-1/);
+});
+
+test("recall: search only prepares eligible entries, widening before reporting a current-turn match", () => {
+	const entries = session([user("a", "abandoned"), user("b", "kept"), user("c", "abandoned live")]);
+	const context = { lineage: new Set([1, 2]), currentTurn: new Set([2]) };
+	const reads: number[] = [];
+	for (const [index, entry] of entries.entries()) {
+		assert.equal(entry.type, "message");
+		assert.equal(entry.message.role, "user");
+		const content = entry.message.content;
+		Object.defineProperty(entry.message, "content", {
+			get() {
+				reads.push(index);
+				return content;
+			},
+		});
+	}
+	assert.match(recall(entries, { query: "kept" }, context), /#1 \[user\] kept/);
+	assert.deepEqual(reads, [1]);
+	assert.match(recall(entries, { query: "kept|other" }, context), /#1 \[user\] kept/);
+	assert.deepEqual(reads, [1], "a second query and its snippet reuse the prepared text");
+	assert.match(recall(entries, { query: "abandoned" }, context), /Nothing on this conversation path[\s\S]*#0 /);
+	assert.match(recall(entries, { query: "live" }, context), /its 1 match is in the current turn/);
+});
+
+test("recall: widening and live-turn checks never rematch earlier misses", () => {
+	for (const query of ["absent", "absent|missing", "live", "elsewhere"]) {
+		const entries = session([user("a", "earlier"), user("b", "elsewhere"), user("c", "live")]);
+		const first = entries[0];
+		let visits = 0;
+		Object.defineProperty(entries, 0, {
+			get() {
+				visits++;
+				return first;
+			},
+		});
+		const result = recall(entries, { query }, { lineage: new Set([0, 2]), currentTurn: new Set([2]) });
+		assert.match(result, query === "live" ? /its 1 match/ : query === "elsewhere" ? /#1 \[user\]/ : /^No entry matches/);
+		assert.equal(visits, 1, query);
+	}
+});
+
+test("recall: missed documents still contribute to BM25 on widening and in the current turn", () => {
+	const entries = session([
+		user("a", `quartz ${"more ".repeat(10)}`),
+		user("b", "quartz cobalt"),
+		...Array.from({ length: 7 }, (_, i) => user(`u${i}`, "quiet ".repeat(90))),
+	]);
+	const query = "quartz cobalt";
+	const history = new Set([2, 3, 4, 5, 6, 7, 8]);
+	const currentTurn = new Set([0, 1]);
+	// Without the long non-matches, the relative score floor removes the weaker hit.
+	assert.match(recall(entries, { query }), /^Found 2 matches[\s\S]*#1 .*\n\n#0 /);
+	assert.match(recall(entries, { query }, { lineage: history }), /Nothing on this conversation path[\s\S]*#1 .*\n\n#0 /);
+	assert.match(recall(entries, { query }, { currentTurn }), /its 2 matches/);
+	assert.match(recall(entries, { query }, { lineage: currentTurn, currentTurn }), /its 1 match is/);
+});
+
+test("recall: a multi-word pattern falls back to ranked words before widening", () => {
+	const entries = session([user("a", "alpha"), user("b", "beta"), user("c", "omega")]);
+	const query = "alpha|omega beta";
+	const onPath = recall(entries, { query }, { lineage: new Set([1]) });
+	assert.match(onPath, /^Found 1 match[\s\S]*#1 /);
+	const wide = recall(entries, { query }, { lineage: new Set() });
+	assert.match(wide, /Nothing on this conversation path[\s\S]*#0 /);
+	assert.doesNotMatch(wide, /#1 |#2 /);
+});
+
+test("recall: ranked and patterned searches cap ties in file order and page only the retained hits", () => {
+	const entries = session(Array.from({ length: 75 }, (_, i) => user(`u${i}`, "matched words")));
+	for (const query of ["matched", "matched words", "matched|other"]) {
+		const page = recall(entries, { query, page: 10 });
+		assert.match(page, /Page 10\/10 \(50 matches, first 50 of 75/);
+		assert.deepEqual([...page.matchAll(/#(\d+) \[/g)].map((m) => Number(m[1])), [45, 46, 47, 48, 49]);
+		assert.match(recall(entries, { query, page: 11 }), /outside 1-10/);
+	}
+});
+
+test("recall: reused search text follows the entry, not the array position, id or current scope", () => {
+	const entries = session([user("u", "first version"), user("v", "unrelated")]);
+	assert.match(recall(entries, { query: "first" }), /#0 \[user\] first version/);
+	entries.unshift(...session([user("root", "parent")]));
+	assert.match(recall(entries, { query: "first" }), /#1 \[user\] first version/);
+	entries[1] = session([user("u", "next version")])[0];
+	assert.match(recall(entries, { query: "first" }), /^No entry matches/);
+	assert.match(recall(entries, { query: "next" }), /#1 \[user\] next version/);
+});
+
+test("recall: clipped headlines keep whitespace and word boundaries, and full reads keep their original text", () => {
+	const text = ` \t${"ab\n\t".repeat(66)}longword ${"z".repeat(10000)}`;
+	const entries = session([user("u", text)]);
+	const headline = "ab ".repeat(66).trimEnd();
+	assert.equal(recall(entries, { expand: [0] }), `#0 [user] ${headline}\n${text}`);
+	assert.equal(recall(entries, { query: "^user " }), `Found 1 match for "^user":\n\n#0 [user] ${headline}`);
+});
+
+test("recall: only encoded runs at or above the threshold disappear, including unaligned runs", () => {
+	const encoded = "aBZ6".repeat(250);
+	const prefix = " ".repeat(501);
+	const entries = session([
+		user("a", encoded),
+		user("b", `${prefix}${encoded} ${encoded}`),
+		user("c", `${prefix}${encoded.slice(1)}`),
+		user("d", `identifier${"x".repeat(1024)}`),
+	]);
+	const text = recall(entries, { query: "aBZ6" });
+	assert.match(text, /^Found 1 match for "aBZ6":\n\n#2 /);
+	assert.match(recall(entries, { query: "identifier" }), /#3 /);
+	assert.match(recall(entries, { expand: [1] }), /aBZ6/);
+});
+
+test("recall: the 8000-unit search cutoff preserves the last word and unpaired UTF-16 units", () => {
+	const first = `\ud800${"a ".repeat(3996)}visible`;
+	const entries = session([user("u0", first), user("u1", first + "hidden".repeat(10000))]);
+	assert.match(recall(entries, { query: "visible" }), /^Found 1 match for "visible":\n\n#0 /);
+	assert.match(recall(entries, { query: "hidden" }), /^No entry matches/);
+	assert.match(recall(entries, { query: "\ud800" }), /^Found 2 matches/);
 });

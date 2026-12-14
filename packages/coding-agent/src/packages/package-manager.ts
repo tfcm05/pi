@@ -23,7 +23,6 @@ function getEnv(): NodeJS.ProcessEnv {
 
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
-import ignore from "ignore";
 import type * as Semver from "semver";
 import { lazyModule } from "../utils/lazy.ts";
 import { CONFIG_DIR_NAME } from "../utils/storage/config.ts";
@@ -33,12 +32,27 @@ import { canonicalizePath, isLocalPath, markPathIgnoredByCloudSync, resolvePath 
 import { stripBom } from "../utils/render/text.ts";
 import { isTruthyEnvFlag } from "../utils/process/env.ts";
 import { isStdoutTakenOver } from "../utils/storage/output-guard.ts";
-import { type PiManifestResourceField, readPiManifest } from "./pi-manifest.ts";
+import { readPiManifest } from "./pi-manifest.ts";
 import type { SettingsPort } from "../shared/settings/settings-port.ts";
-import type { PackageSource } from "../shared/settings/settings-schema.ts";
+import type { PackageSource, Settings } from "../shared/settings/settings-schema.ts";
 import { BUILTIN_PATH_PREFIX, type SourceScope, type SourcePathMetadata } from "../shared/view/source-info.ts";
-
-import { RESOURCE_TYPES, applyAutoloadDisabledPatterns, applyPatterns, collectAncestorAgentsSkillDirs, collectAutoExtensionEntries, collectAutoPromptEntries, collectAutoSkillEntries, collectAutoThemeEntries, collectResourceFiles, expandPackageGlob, getOverridePatterns, hasGlobPattern, isEnabledByOverrides, isOverridePattern, splitPatterns, type ResourceType } from "./resource-discovery.ts";
+import {
+	RESOURCE_TYPES,
+	applyAutoloadDisabledPatterns,
+	applyPatterns,
+	collectAncestorAgentsSkillDirs,
+	collectAutoExtensionEntries,
+	collectAutoPromptEntries,
+	collectAutoSkillEntries,
+	collectAutoThemeEntries,
+	collectResourceFiles,
+	expandPackageGlob,
+	getOverridePatterns,
+	hasGlobPattern,
+	isOverridePattern,
+	splitPatterns,
+	type ResourceType,
+} from "./resource-discovery.ts";
 
 const NETWORK_TIMEOUT_MS = 10000;
 const UPDATE_CHECK_CONCURRENCY = 4;
@@ -124,7 +138,6 @@ interface PackageManagerOptions {
 	builtinExtensions?: string[];
 }
 
-
 type NpmSource = {
 	type: "npm";
 	spec: string;
@@ -167,11 +180,15 @@ interface GitUpdateTarget extends ConfiguredUpdateSource {
 	parsed: GitSource;
 }
 
-interface ResourceAccumulator {
-	extensions: Map<string, { metadata: PathMetadata; enabled: boolean }>;
-	skills: Map<string, { metadata: PathMetadata; enabled: boolean }>;
-	prompts: Map<string, { metadata: PathMetadata; enabled: boolean }>;
-	themes: Map<string, { metadata: PathMetadata; enabled: boolean }>;
+type ResourceMap = Map<string, ResolvedResource>;
+type ResourceAccumulator = Record<ResourceType, ResourceMap> & { extensionsOnly: boolean };
+type PackageFilter = Exclude<PackageSource, string>;
+
+interface ScopedPackage {
+	pkg: PackageSource;
+	scope: SourceScope;
+	/** The global installation a project autoload delta modifies. */
+	base?: string;
 }
 
 /**
@@ -194,14 +211,6 @@ function resourcePrecedenceRank(m: PathMetadata): number {
 	return scopeBase + (m.source === "local" ? 0 : 1);
 }
 
-interface PackageFilter {
-	autoload?: boolean;
-	extensions?: string[];
-	skills?: string[];
-	prompts?: string[];
-	themes?: string[];
-}
-
 function getHomeDir(): string {
 	return process.env.HOME || homedir();
 }
@@ -212,6 +221,13 @@ export function getExtensionTempFolder(agentDir: string): string {
 	chmodSync(tempFolder, 0o700);
 	return tempFolder;
 }
+
+/** Loader-only selection, not part of the extension-facing PackageManager API. */
+export let resolveLoaderPaths: (
+	manager: DefaultPackageManager,
+	sources: string[],
+	extensionsOnly: boolean,
+) => Promise<{ configured: ResolvedPaths; cli?: ResolvedPaths }>;
 
 export class DefaultPackageManager implements PackageManager {
 	private cwd: string;
@@ -239,23 +255,19 @@ export class DefaultPackageManager implements PackageManager {
 			scope === "project" ? this.settingsManager.getProjectSettings() : this.settingsManager.getGlobalSettings();
 		const currentPackages = currentSettings.packages ?? [];
 		const normalizedSource = this.normalizePackageSourceForSettings(source, scope);
-		const matchIndex = currentPackages.findIndex((existing) => this.packageSourcesMatch(existing, source, scope));
-		if (matchIndex !== -1) {
+		const identity = this.getPackageIdentity(source);
+		const matchIndex = currentPackages.findIndex(
+			(pkg) => this.getPackageIdentity(this.getPackageSourceString(pkg), scope) === identity,
+		);
+		const nextPackages = [...currentPackages];
+		if (matchIndex === -1) {
+			nextPackages.push(normalizedSource);
+		} else {
 			const existing = currentPackages[matchIndex];
-			if (this.getPackageSourceString(existing) === normalizedSource) {
-				return false;
-			}
-			const nextPackages = [...currentPackages];
+			if (this.getPackageSourceString(existing) === normalizedSource) return false;
 			nextPackages[matchIndex] =
 				typeof existing === "string" ? normalizedSource : { ...existing, source: normalizedSource };
-			if (scope === "project") {
-				this.settingsManager.setProjectPackages(nextPackages);
-			} else {
-				this.settingsManager.setPackages(nextPackages);
-			}
-			return true;
 		}
-		const nextPackages = [...currentPackages, normalizedSource];
 		if (scope === "project") {
 			this.settingsManager.setProjectPackages(nextPackages);
 		} else {
@@ -269,7 +281,10 @@ export class DefaultPackageManager implements PackageManager {
 		const currentSettings =
 			scope === "project" ? this.settingsManager.getProjectSettings() : this.settingsManager.getGlobalSettings();
 		const currentPackages = currentSettings.packages ?? [];
-		const nextPackages = currentPackages.filter((existing) => !this.packageSourcesMatch(existing, source, scope));
+		const identity = this.getPackageIdentity(source);
+		const nextPackages = currentPackages.filter(
+			(pkg) => this.getPackageIdentity(this.getPackageSourceString(pkg), scope) !== identity,
+		);
 		const changed = nextPackages.length !== currentPackages.length;
 		if (!changed) {
 			return false;
@@ -321,72 +336,59 @@ export class DefaultPackageManager implements PackageManager {
 		}
 	}
 
-	async resolve(onMissing?: (source: string) => Promise<MissingSourceAction>): Promise<ResolvedPaths> {
-		const accumulator = this.createAccumulator();
+	static {
+		// Keep the npm root cache across both passes, but never share a scan or its filters.
+		resolveLoaderPaths = async (manager, sources, extensionsOnly) => {
+			const configured = await manager.resolveConfigured(extensionsOnly);
+			const cli = sources.length ? await manager.resolveExplicit(sources, "temporary", extensionsOnly) : undefined;
+			return { configured, cli };
+		};
+	}
+
+	resolve(onMissing?: (source: string) => Promise<MissingSourceAction>): Promise<ResolvedPaths> {
+		return this.resolveConfigured(false, onMissing);
+	}
+
+	private async resolveConfigured(
+		extensionsOnly: boolean,
+		onMissing?: (source: string) => Promise<MissingSourceAction>,
+	): Promise<ResolvedPaths> {
+		const accumulator = this.createAccumulator(extensionsOnly);
 		const globalSettings = this.settingsManager.getGlobalSettings();
 		const projectSettings = this.settingsManager.getProjectSettings();
 
-		// Collect all packages with scope (project first so cwd resources win collisions)
-		const allPackages: Array<{ pkg: PackageSource; scope: SourceScope }> = [];
-		for (const pkg of projectSettings.packages ?? []) {
-			allPackages.push({ pkg, scope: "project" });
-		}
-		for (const pkg of globalSettings.packages ?? []) {
-			allPackages.push({ pkg, scope: "user" });
-		}
-
-		// Dedupe: project scope wins over global for same package identity
-		const packageSources = this.dedupePackages(allPackages);
+		const packageSources = this.dedupePackages(projectSettings.packages ?? [], globalSettings.packages ?? []);
 		await this.resolvePackageSources(packageSources, accumulator, onMissing);
 
-		const globalBaseDir = this.agentDir;
 		const projectBaseDir = join(this.cwd, CONFIG_DIR_NAME);
-
-		for (const resourceType of RESOURCE_TYPES) {
-			const target = this.getTargetMap(accumulator, resourceType);
-			const globalEntries = (globalSettings[resourceType] ?? []) as string[];
-			const projectEntries = (projectSettings[resourceType] ?? []) as string[];
-			this.resolveLocalEntries(
-				projectEntries,
-				resourceType,
-				target,
-				{
-					source: "local",
-					scope: "project",
-					origin: "top-level",
-				},
-				projectBaseDir,
-			);
-			this.resolveLocalEntries(
-				globalEntries,
-				resourceType,
-				target,
-				{
-					source: "local",
-					scope: "user",
-					origin: "top-level",
-				},
-				globalBaseDir,
-			);
+		for (const type of RESOURCE_TYPES) {
+			if (extensionsOnly && type !== "extensions") continue;
+			this.resolveLocalEntries(projectSettings[type] ?? [], type, accumulator[type], "project", projectBaseDir);
+			this.resolveLocalEntries(globalSettings[type] ?? [], type, accumulator[type], "user", this.agentDir);
 		}
-
-		this.addAutoDiscoveredResources(accumulator, globalSettings, projectSettings, globalBaseDir, projectBaseDir);
+		if (this.settingsManager.isProjectTrusted()) {
+			this.addAutoDiscoveredResources(accumulator, projectSettings, "project", projectBaseDir);
+		}
+		this.addAutoDiscoveredResources(accumulator, globalSettings, "user", this.agentDir);
 
 		// Built-in extensions are enabled unless the user `extensions` setting excludes them, for example
 		// with `-builtin:mcp`. A matching `+`, `-`, or `!` entry in the project setting overrides that.
-		for (const name of this.builtinExtensions) {
-			const path = `${BUILTIN_PATH_PREFIX}${name}`;
-			const projectEnabled = applyAutoloadDisabledPatterns(
-				[path],
+		if (!extensionsOnly && this.builtinExtensions.length) {
+			const paths = this.builtinExtensions.map((name) => `${BUILTIN_PATH_PREFIX}${name}`);
+			const project = applyAutoloadDisabledPatterns(
+				paths,
 				getOverridePatterns(projectSettings.extensions ?? []),
 				projectBaseDir,
-			).get(path);
-			this.addResource(
-				accumulator.extensions,
-				path,
-				{ source: "builtin", scope: projectEnabled === undefined ? "user" : "project", origin: "top-level" },
-				projectEnabled ?? isEnabledByOverrides(path, globalSettings.extensions ?? [], globalBaseDir),
 			);
+			const global = applyPatterns(paths, getOverridePatterns(globalSettings.extensions ?? []), this.agentDir);
+			for (const path of paths) {
+				this.addResource(
+					accumulator.extensions,
+					path,
+					{ source: "builtin", scope: project.has(path) ? "project" : "user", origin: "top-level" },
+					project.get(path) ?? global.has(path),
+				);
+			}
 		}
 
 		return this.toResolvedPaths(accumulator);
@@ -396,15 +398,20 @@ export class DefaultPackageManager implements PackageManager {
 		sources: string[],
 		options?: { local?: boolean; temporary?: boolean },
 	): Promise<ResolvedPaths> {
-		const accumulator = this.createAccumulator();
-		const scope: SourceScope = options?.temporary ? "temporary" : options?.local ? "project" : "user";
-		// `-e builtin:<name>` loads a built-in extension; the resource loader reports unknown names.
-		for (const source of sources.filter((source) => source.startsWith(BUILTIN_PATH_PREFIX))) {
-			this.addResource(accumulator.extensions, source, { source: "builtin", scope, origin: "top-level" }, true);
+		return this.resolveExplicit(sources, options?.temporary ? "temporary" : options?.local ? "project" : "user", false);
+	}
+
+	private async resolveExplicit(sources: string[], scope: SourceScope, extensionsOnly: boolean): Promise<ResolvedPaths> {
+		const accumulator = this.createAccumulator(extensionsOnly);
+		const packageSources: ScopedPackage[] = [];
+		for (const source of sources) {
+			// The resource loader reports unknown built-in names.
+			if (source.startsWith(BUILTIN_PATH_PREFIX)) {
+				this.addResource(accumulator.extensions, source, { source: "builtin", scope, origin: "top-level" }, true);
+			} else {
+				packageSources.push({ pkg: source, scope });
+			}
 		}
-		const packageSources = sources
-			.filter((source) => !source.startsWith(BUILTIN_PATH_PREFIX))
-			.map((source) => ({ pkg: source as PackageSource, scope }));
 		await this.resolvePackageSources(packageSources, accumulator);
 		return this.toResolvedPaths(accumulator);
 	}
@@ -681,15 +688,7 @@ export class DefaultPackageManager implements PackageManager {
 
 		const globalSettings = this.settingsManager.getGlobalSettings();
 		const projectSettings = this.settingsManager.getProjectSettings();
-		const allPackages: Array<{ pkg: PackageSource; scope: SourceScope }> = [];
-		for (const pkg of projectSettings.packages ?? []) {
-			allPackages.push({ pkg, scope: "project" });
-		}
-		for (const pkg of globalSettings.packages ?? []) {
-			allPackages.push({ pkg, scope: "user" });
-		}
-
-		const packageSources = this.dedupePackages(allPackages);
+		const packageSources = this.dedupePackages(projectSettings.packages ?? [], globalSettings.packages ?? []);
 		const checks = packageSources
 			.filter(
 				(entry): entry is { pkg: PackageSource; scope: Exclude<SourceScope, "temporary"> } =>
@@ -740,16 +739,15 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async resolvePackageSources(
-		sources: Array<{ pkg: PackageSource; scope: SourceScope }>,
+		sources: ScopedPackage[],
 		accumulator: ResourceAccumulator,
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
 	): Promise<void> {
-		for (const { pkg, scope } of sources) {
-			const sourceStr = typeof pkg === "string" ? pkg : pkg.source;
+		for (const { pkg, scope, base } of sources) {
+			const sourceStr = this.getPackageSourceString(pkg);
 			const filter = typeof pkg === "object" ? pkg : undefined;
-			const deltaBase = this.findAutoloadDeltaBase(pkg, scope, sources);
-			const resolvedSource = deltaBase?.source ?? sourceStr;
-			const resolvedScope = deltaBase?.scope ?? scope;
+			const resolvedSource = base ?? sourceStr;
+			const resolvedScope = base === undefined ? scope : "user";
 			const parsed = this.parseSource(resolvedSource);
 			const metadata: PathMetadata = { source: sourceStr, scope, origin: "package" };
 
@@ -802,21 +800,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 	}
 
-	private findAutoloadDeltaBase(
-		pkg: PackageSource,
-		scope: SourceScope,
-		sources: Array<{ pkg: PackageSource; scope: SourceScope }>,
-	): { source: string; scope: SourceScope } | undefined {
-		if (scope !== "project" || typeof pkg !== "object" || pkg.autoload !== false) return undefined;
-		const identity = this.getPackageIdentity(pkg.source, scope);
-		const userEntry = sources.find(
-			(entry) =>
-				entry.scope === "user" &&
-				this.getPackageIdentity(this.getPackageSourceString(entry.pkg), "user") === identity,
-		);
-		return userEntry ? { source: this.getPackageSourceString(userEntry.pkg), scope: "user" } : undefined;
-	}
-
 	private resolveLocalExtensionSource(
 		source: LocalSource,
 		accumulator: ResourceAccumulator,
@@ -825,12 +808,9 @@ export class DefaultPackageManager implements PackageManager {
 		baseDir: string,
 	): void {
 		const resolved = this.resolvePathFromBase(source.path, baseDir);
-		if (!existsSync(resolved)) {
-			return;
-		}
-
 		try {
-			const stats = statSync(resolved);
+			const stats = statSync(resolved, { throwIfNoEntry: false });
+			if (!stats) return;
 			if (stats.isFile()) {
 				metadata.baseDir = dirname(resolved);
 				this.addResource(accumulator.extensions, resolved, metadata, true);
@@ -864,29 +844,6 @@ export class DefaultPackageManager implements PackageManager {
 		return typeof pkg === "string" ? pkg : pkg.source;
 	}
 
-	private getSourceMatchKeyForInput(source: string): string {
-		const parsed = this.parseSource(source);
-		if (parsed.type === "npm") {
-			return `npm:${parsed.name}`;
-		}
-		if (parsed.type === "git") {
-			return `git:${parsed.host}/${parsed.path}`;
-		}
-		return `local:${this.resolvePath(parsed.path)}`;
-	}
-
-	private getSourceMatchKeyForSettings(source: string, scope: SourceScope): string {
-		const parsed = this.parseSource(source);
-		if (parsed.type === "npm") {
-			return `npm:${parsed.name}`;
-		}
-		if (parsed.type === "git") {
-			return `git:${parsed.host}/${parsed.path}`;
-		}
-		const baseDir = this.getBaseDirForScope(scope);
-		return `local:${this.resolvePathFromBase(parsed.path, baseDir)}`;
-	}
-
 	private buildNoMatchingPackageMessage(source: string, configuredPackages: PackageSource[]): string {
 		const suggestion = this.findSuggestedConfiguredSource(source, configuredPackages);
 		if (!suggestion) {
@@ -918,12 +875,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 
 		return suggestions.values().next().value;
-	}
-
-	private packageSourcesMatch(existing: PackageSource, inputSource: string, scope: SourceScope): boolean {
-		const left = this.getSourceMatchKeyForSettings(this.getPackageSourceString(existing), scope);
-		const right = this.getSourceMatchKeyForInput(inputSource);
-		return left === right;
 	}
 
 	private normalizePackageSourceForSettings(source: string, scope: SourceScope): string {
@@ -1201,25 +1152,26 @@ export class DefaultPackageManager implements PackageManager {
 	 * keep only the project one (project wins). A project entry with autoload=false
 	 * is a delta over the global entry, so both are kept (delta first).
 	 */
-	private dedupePackages(
-		packages: Array<{ pkg: PackageSource; scope: SourceScope }>,
-	): Array<{ pkg: PackageSource; scope: SourceScope }> {
-		const result: Array<{ pkg: PackageSource; scope: SourceScope }> = [];
-		const seen = new Map<string, number>();
-		for (const entry of packages) {
-			const identity = this.getPackageIdentity(this.getPackageSourceString(entry.pkg), entry.scope);
-			const index = seen.get(identity);
-			if (index === undefined) {
-				seen.set(identity, result.length);
-				result.push(entry);
+	private dedupePackages(project: PackageSource[], user: PackageSource[]): ScopedPackage[] {
+		const seen = new Map<string, ScopedPackage>();
+		for (const pkg of project) {
+			const key = this.getPackageIdentity(this.getPackageSourceString(pkg), "project");
+			seen.set(key, { pkg, scope: "project" });
+		}
+		const result = [...seen.values()];
+		for (const pkg of user) {
+			const source = this.getPackageSourceString(pkg);
+			const key = this.getPackageIdentity(source, "user");
+			const existing = seen.get(key);
+			const entry: ScopedPackage = { pkg, scope: "user" };
+			if (!existing) {
+				seen.set(key, entry);
+			} else if (existing.scope === "project" && typeof existing.pkg === "object" && existing.pkg.autoload === false) {
+				existing.base ??= source;
+			} else {
 				continue;
 			}
-			const existing = result[index];
-			if (existing?.scope === "project" && entry.scope === "user") {
-				if (typeof existing.pkg === "object" && existing.pkg.autoload === false) result.push(entry);
-			} else if (entry.scope === "project") {
-				result[index] = entry;
-			}
+			result.push(entry);
 		}
 		return result;
 	}
@@ -1679,361 +1631,108 @@ export class DefaultPackageManager implements PackageManager {
 		filter: PackageFilter | undefined,
 		metadata: PathMetadata,
 	): boolean {
-		if (filter) {
-			for (const resourceType of RESOURCE_TYPES) {
-				const patterns = filter[resourceType];
-				const target = this.getTargetMap(accumulator, resourceType);
-				if (filter.autoload === false) {
-					this.applyPackageDeltaFilter(packageRoot, patterns ?? [], resourceType, target, metadata);
-				} else if (patterns !== undefined) {
-					this.applyPackageFilter(packageRoot, patterns, resourceType, target, metadata);
-				} else {
-					this.collectDefaultResources(packageRoot, resourceType, target, metadata);
+		const manifest = readPiManifest(join(packageRoot, "package.json"));
+		let isPackage = !!filter || !!manifest;
+		for (const type of RESOURCE_TYPES) {
+			if (accumulator.extensionsOnly && type !== "extensions") {
+				// A directory with only skills/prompts/themes is still a package, not an extension entry.
+				isPackage ||= existsSync(join(packageRoot, type));
+				continue;
+			}
+			const patterns = filter?.[type];
+			if (filter?.autoload === false && !patterns?.length) continue;
+			const entries = manifest?.[type];
+			let files: string[];
+			if (entries?.length) {
+				const paths: string[] = [];
+				const overrides: string[] = [];
+				for (const entry of entries) {
+					if (isOverridePattern(entry)) overrides.push(entry);
+					else if (hasGlobPattern(entry)) paths.push(...expandPackageGlob(entry, packageRoot));
+					else paths.push(resolve(packageRoot, entry));
+				}
+				files = this.collectFilesFromPaths(paths, type);
+				if (overrides.length) {
+					const enabled = applyPatterns(files, overrides, packageRoot);
+					// Explicit user filters operate on the manifest's ordered selection.
+					files = patterns === undefined ? files.filter((path) => enabled.has(path)) : [...enabled];
+				}
+			} else {
+				// A plain source follows its manifest exclusively. Filtered sources may fall
+				// back to conventional directories, except for an explicit empty manifest list.
+				if (manifest && (!filter || (entries && patterns === undefined))) continue;
+				const dir = join(packageRoot, type);
+				if (!existsSync(dir)) continue;
+				isPackage = true;
+				files = collectResourceFiles(dir, type);
+			}
+
+			const target = accumulator[type];
+			if (filter?.autoload === false) {
+				for (const [path, enabled] of applyAutoloadDisabledPatterns(files, patterns ?? [], packageRoot)) {
+					this.addResource(target, path, metadata, enabled);
+				}
+			} else {
+				// An empty user filter explicitly disables all files, but keeps them visible in config.
+				const enabled = patterns?.length ? applyPatterns(files, patterns, packageRoot) : undefined;
+				for (const path of files) {
+					this.addResource(target, path, metadata, enabled?.has(path) ?? patterns === undefined);
 				}
 			}
-			return true;
 		}
-
-		const manifest = readPiManifest(join(packageRoot, "package.json"));
-		if (manifest) {
-			for (const resourceType of RESOURCE_TYPES) {
-				const entries = manifest[resourceType as PiManifestResourceField];
-				this.addManifestEntries(
-					entries,
-					packageRoot,
-					resourceType,
-					this.getTargetMap(accumulator, resourceType),
-					metadata,
-				);
-			}
-			return true;
-		}
-
-		let hasAnyDir = false;
-		for (const resourceType of RESOURCE_TYPES) {
-			const dir = join(packageRoot, resourceType);
-			if (existsSync(dir)) {
-				// Collect all files from the directory (all enabled by default)
-				const files = collectResourceFiles(dir, resourceType);
-				for (const f of files) {
-					this.addResource(this.getTargetMap(accumulator, resourceType), f, metadata, true);
-				}
-				hasAnyDir = true;
-			}
-		}
-		return hasAnyDir;
-	}
-
-	private collectDefaultResources(
-		packageRoot: string,
-		resourceType: ResourceType,
-		target: Map<string, { metadata: PathMetadata; enabled: boolean }>,
-		metadata: PathMetadata,
-	): void {
-		const manifest = readPiManifest(join(packageRoot, "package.json"));
-		const entries = manifest?.[resourceType as PiManifestResourceField];
-		if (entries) {
-			this.addManifestEntries(entries, packageRoot, resourceType, target, metadata);
-			return;
-		}
-		const dir = join(packageRoot, resourceType);
-		if (existsSync(dir)) {
-			// Collect all files from the directory (all enabled by default)
-			const files = collectResourceFiles(dir, resourceType);
-			for (const f of files) {
-				this.addResource(target, f, metadata, true);
-			}
-		}
-	}
-
-	private applyPackageFilter(
-		packageRoot: string,
-		userPatterns: string[],
-		resourceType: ResourceType,
-		target: Map<string, { metadata: PathMetadata; enabled: boolean }>,
-		metadata: PathMetadata,
-	): void {
-		const allFiles = this.collectManifestFiles(packageRoot, resourceType);
-
-		if (userPatterns.length === 0) {
-			// Empty array explicitly disables all resources of this type
-			for (const f of allFiles) {
-				this.addResource(target, f, metadata, false);
-			}
-			return;
-		}
-
-		// Apply user patterns
-		const enabledByUser = applyPatterns(allFiles, userPatterns, packageRoot);
-
-		for (const f of allFiles) {
-			const enabled = enabledByUser.has(f);
-			this.addResource(target, f, metadata, enabled);
-		}
-	}
-
-	private applyPackageDeltaFilter(
-		packageRoot: string,
-		userPatterns: string[],
-		resourceType: ResourceType,
-		target: Map<string, { metadata: PathMetadata; enabled: boolean }>,
-		metadata: PathMetadata,
-	): void {
-		if (userPatterns.length === 0) {
-			return;
-		}
-
-		const allFiles = this.collectManifestFiles(packageRoot, resourceType);
-		const enabledByUser = applyAutoloadDisabledPatterns(allFiles, userPatterns, packageRoot);
-		for (const [filePath, enabled] of enabledByUser) {
-			this.addResource(target, filePath, metadata, enabled);
-		}
-	}
-
-	/** Collect a package's files for one resource type, applying the manifest's own patterns. */
-	private collectManifestFiles(packageRoot: string, resourceType: ResourceType): string[] {
-		const manifest = readPiManifest(join(packageRoot, "package.json"));
-		const entries = manifest?.[resourceType as PiManifestResourceField];
-		if (entries && entries.length > 0) {
-			const allFiles = this.collectFilesFromManifestEntries(entries, packageRoot, resourceType);
-			const manifestPatterns = entries.filter(isOverridePattern);
-			if (manifestPatterns.length === 0) return allFiles;
-			return Array.from(applyPatterns(allFiles, manifestPatterns, packageRoot));
-		}
-
-		const conventionDir = join(packageRoot, resourceType);
-		if (!existsSync(conventionDir)) return [];
-		return collectResourceFiles(conventionDir, resourceType);
-	}
-
-	private addManifestEntries(
-		entries: string[] | undefined,
-		root: string,
-		resourceType: ResourceType,
-		target: Map<string, { metadata: PathMetadata; enabled: boolean }>,
-		metadata: PathMetadata,
-	): void {
-		if (!entries) return;
-
-		const allFiles = this.collectFilesFromManifestEntries(entries, root, resourceType);
-		const patterns = entries.filter(isOverridePattern);
-		const enabledPaths = applyPatterns(allFiles, patterns, root);
-
-		for (const f of allFiles) {
-			if (enabledPaths.has(f)) {
-				this.addResource(target, f, metadata, true);
-			}
-		}
-	}
-
-	private collectFilesFromManifestEntries(entries: string[], root: string, resourceType: ResourceType): string[] {
-		const sourceEntries = entries.filter((entry) => !isOverridePattern(entry));
-		const resolved = sourceEntries.flatMap((entry) => {
-			if (!hasGlobPattern(entry)) {
-				return [resolve(root, entry)];
-			}
-
-			return expandPackageGlob(entry, root);
-		});
-		return this.collectFilesFromPaths(resolved, resourceType);
+		return isPackage;
 	}
 
 	private resolveLocalEntries(
 		entries: string[],
 		resourceType: ResourceType,
-		target: Map<string, { metadata: PathMetadata; enabled: boolean }>,
-		metadata: PathMetadata,
+		target: ResourceMap,
+		scope: InstalledSourceScope,
 		baseDir: string,
 	): void {
 		if (entries.length === 0) return;
-
-		// Collect all files from plain entries (non-pattern entries)
 		const { plain, patterns } = splitPatterns(entries);
-		const resolvedPlain = plain.map((p) => this.resolvePathFromBase(p, baseDir));
-		const allFiles = this.collectFilesFromPaths(resolvedPlain, resourceType);
-
-		// Determine which files are enabled based on patterns
-		const enabledPaths = applyPatterns(allFiles, patterns, baseDir);
-
-		// Add all files with their enabled state
-		for (const f of allFiles) {
-			this.addResource(target, f, metadata, enabledPaths.has(f));
-		}
+		const paths = plain.map((path) => this.resolvePathFromBase(path, baseDir));
+		const files = this.collectFilesFromPaths(paths, resourceType);
+		const metadata: PathMetadata = { source: "local", scope, origin: "top-level" };
+		const enabled = patterns.length ? applyPatterns(files, patterns, baseDir) : undefined;
+		for (const path of files) this.addResource(target, path, metadata, enabled?.has(path) ?? true);
 	}
 
 	private addAutoDiscoveredResources(
 		accumulator: ResourceAccumulator,
-		globalSettings: ReturnType<SettingsPort["getGlobalSettings"]>,
-		projectSettings: ReturnType<SettingsPort["getProjectSettings"]>,
-		globalBaseDir: string,
-		projectBaseDir: string,
+		settings: Settings,
+		scope: InstalledSourceScope,
+		baseDir: string,
 	): void {
-		const userMetadata: PathMetadata = {
-			source: "auto",
-			scope: "user",
-			origin: "top-level",
-			baseDir: globalBaseDir,
-		};
-		const projectMetadata: PathMetadata = {
-			source: "auto",
-			scope: "project",
-			origin: "top-level",
-			baseDir: projectBaseDir,
+		const metadata: PathMetadata = { source: "auto", scope, origin: "top-level", baseDir };
+		const add = (type: ResourceType, paths: string[], source = metadata) => {
+			if (!paths.length) return;
+			const overrides = getOverridePatterns(settings[type] ?? []);
+			const enabled = overrides.length ? applyPatterns(paths, overrides, source.baseDir ?? baseDir) : undefined;
+			for (const path of paths) this.addResource(accumulator[type], path, source, enabled?.has(path) ?? true);
 		};
 
-		const userOverrides = {
-			extensions: (globalSettings.extensions ?? []) as string[],
-			skills: (globalSettings.skills ?? []) as string[],
-			prompts: (globalSettings.prompts ?? []) as string[],
-			themes: (globalSettings.themes ?? []) as string[],
-		};
-		const projectOverrides = {
-			extensions: (projectSettings.extensions ?? []) as string[],
-			skills: (projectSettings.skills ?? []) as string[],
-			prompts: (projectSettings.prompts ?? []) as string[],
-			themes: (projectSettings.themes ?? []) as string[],
-		};
-
-		const userDirs = {
-			extensions: join(globalBaseDir, "extensions"),
-			skills: join(globalBaseDir, "skills"),
-			prompts: join(globalBaseDir, "prompts"),
-			themes: join(globalBaseDir, "themes"),
-		};
-		const projectDirs = {
-			extensions: join(projectBaseDir, "extensions"),
-			skills: join(projectBaseDir, "skills"),
-			prompts: join(projectBaseDir, "prompts"),
-			themes: join(projectBaseDir, "themes"),
-		};
-		const userAgentsSkillsDir = join(getHomeDir(), ".agents", "skills");
-		const projectTrusted = this.settingsManager.isProjectTrusted();
-		const projectAgentsSkillDirs = projectTrusted
-			? collectAncestorAgentsSkillDirs(this.cwd).filter((dir) => resolve(dir) !== resolve(userAgentsSkillsDir))
-			: [];
-
-		const addResources = (
-			resourceType: ResourceType,
-			paths: string[],
-			metadata: PathMetadata,
-			overrides: string[],
-			baseDir: string,
-		) => {
-			const target = this.getTargetMap(accumulator, resourceType);
-			for (const path of paths) {
-				const enabled = isEnabledByOverrides(path, overrides, baseDir);
-				this.addResource(target, path, metadata, enabled);
-			}
-		};
-
-		if (projectTrusted) {
-			// Project extensions from .pi/
-			addResources(
-				"extensions",
-				collectAutoExtensionEntries(projectDirs.extensions),
-				projectMetadata,
-				projectOverrides.extensions,
-				projectBaseDir,
-			);
-
-			// Project skills from .pi/
-			addResources(
-				"skills",
-				collectAutoSkillEntries(projectDirs.skills, "pi"),
-				projectMetadata,
-				projectOverrides.skills,
-				projectBaseDir,
-			);
+		add("extensions", collectAutoExtensionEntries(join(baseDir, "extensions")));
+		if (accumulator.extensionsOnly) return;
+		add("skills", collectAutoSkillEntries(join(baseDir, "skills"), "pi"));
+		const home = join(getHomeDir(), ".agents", "skills");
+		const dirs = scope === "user"
+			? [home]
+			: collectAncestorAgentsSkillDirs(this.cwd).filter((dir) => dir !== resolve(home));
+		for (const dir of dirs) {
+			add("skills", collectAutoSkillEntries(dir, "agents"), { ...metadata, baseDir: dirname(dir) });
 		}
-
-		// Project skills from .agents/ (each with its own baseDir)
-		for (const agentsSkillsDir of projectAgentsSkillDirs) {
-			const agentsBaseDir = dirname(agentsSkillsDir); // the .agents directory
-			const agentsMetadata: PathMetadata = {
-				...projectMetadata,
-				baseDir: agentsBaseDir,
-			};
-			addResources(
-				"skills",
-				collectAutoSkillEntries(agentsSkillsDir, "agents"),
-				agentsMetadata,
-				projectOverrides.skills,
-				agentsBaseDir,
-			);
-		}
-
-		if (projectTrusted) {
-			addResources(
-				"prompts",
-				collectAutoPromptEntries(projectDirs.prompts),
-				projectMetadata,
-				projectOverrides.prompts,
-				projectBaseDir,
-			);
-			addResources(
-				"themes",
-				collectAutoThemeEntries(projectDirs.themes),
-				projectMetadata,
-				projectOverrides.themes,
-				projectBaseDir,
-			);
-		}
-
-		// User extensions from ~/.pi/agent/
-		addResources(
-			"extensions",
-			collectAutoExtensionEntries(userDirs.extensions),
-			userMetadata,
-			userOverrides.extensions,
-			globalBaseDir,
-		);
-
-		// User skills from ~/.pi/agent/
-		addResources(
-			"skills",
-			collectAutoSkillEntries(userDirs.skills, "pi"),
-			userMetadata,
-			userOverrides.skills,
-			globalBaseDir,
-		);
-
-		// User skills from ~/.agents/ (with its own baseDir)
-		const userAgentsBaseDir = dirname(userAgentsSkillsDir);
-		const userAgentsMetadata: PathMetadata = {
-			...userMetadata,
-			baseDir: userAgentsBaseDir,
-		};
-		addResources(
-			"skills",
-			collectAutoSkillEntries(userAgentsSkillsDir, "agents"),
-			userAgentsMetadata,
-			userOverrides.skills,
-			userAgentsBaseDir,
-		);
-
-		addResources(
-			"prompts",
-			collectAutoPromptEntries(userDirs.prompts),
-			userMetadata,
-			userOverrides.prompts,
-			globalBaseDir,
-		);
-		addResources(
-			"themes",
-			collectAutoThemeEntries(userDirs.themes),
-			userMetadata,
-			userOverrides.themes,
-			globalBaseDir,
-		);
+		add("prompts", collectAutoPromptEntries(join(baseDir, "prompts")));
+		add("themes", collectAutoThemeEntries(join(baseDir, "themes")));
 	}
 
 	private collectFilesFromPaths(paths: string[], resourceType: ResourceType): string[] {
 		const files: string[] = [];
 		for (const p of paths) {
-			if (!existsSync(p)) continue;
-
 			try {
-				const stats = statSync(p);
+				const stats = statSync(p, { throwIfNoEntry: false });
+				if (!stats) continue;
 				if (stats.isFile()) {
 					files.push(p);
 				} else if (stats.isDirectory()) {
@@ -2046,38 +1745,13 @@ export class DefaultPackageManager implements PackageManager {
 		return files;
 	}
 
-	private getTargetMap(
-		accumulator: ResourceAccumulator,
-		resourceType: ResourceType,
-	): Map<string, { metadata: PathMetadata; enabled: boolean }> {
-		switch (resourceType) {
-			case "extensions":
-				return accumulator.extensions;
-			case "skills":
-				return accumulator.skills;
-			case "prompts":
-				return accumulator.prompts;
-			case "themes":
-				return accumulator.themes;
-			default:
-				throw new Error(`Unknown resource type: ${resourceType}`);
-		}
+	private addResource(map: ResourceMap, path: string, metadata: PathMetadata, enabled: boolean): void {
+		if (path && !map.has(path)) map.set(path, { path, enabled, metadata });
 	}
 
-	private addResource(
-		map: Map<string, { metadata: PathMetadata; enabled: boolean }>,
-		path: string,
-		metadata: PathMetadata,
-		enabled: boolean,
-	): void {
-		if (!path) return;
-		if (!map.has(path)) {
-			map.set(path, { metadata, enabled });
-		}
-	}
-
-	private createAccumulator(): ResourceAccumulator {
+	private createAccumulator(extensionsOnly: boolean): ResourceAccumulator {
 		return {
+			extensionsOnly,
 			extensions: new Map(),
 			skills: new Map(),
 			prompts: new Map(),
@@ -2086,14 +1760,9 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private toResolvedPaths(accumulator: ResourceAccumulator): ResolvedPaths {
-		const mapToResolved = (
-			entries: Map<string, { metadata: PathMetadata; enabled: boolean }>,
-		): ResolvedResource[] => {
-			const resolved = Array.from(entries.entries()).map(([path, { metadata, enabled }]) => ({
-				path,
-				enabled,
-				metadata,
-			}));
+		const mapToResolved = (entries: ResourceMap): ResolvedResource[] => {
+			const resolved = [...entries.values()];
+			if (resolved.length < 2) return resolved;
 			resolved.sort((a, b) => resourcePrecedenceRank(a.metadata) - resourcePrecedenceRank(b.metadata));
 
 			const seen = new Set<string>();

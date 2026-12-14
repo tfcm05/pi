@@ -54,43 +54,45 @@ export function withoutInitialSystemMessage(messages: Message[]): Message[] {
 	return getInitialSystemMessage(messages) ? messages.slice(1) : messages;
 }
 
+function applyToolChanges(tools: Map<string, Tool>, message: SystemMessage): void {
+	for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+	for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
+}
+
 /** Resolve the tools available after applying every transcript delta in order. */
 export function getCurrentTools(messages: TranscriptMessages): Tool[] {
-	const tools = new Map<string, Tool>();
-	for (const message of messages) {
-		if (!isSystemMessage(message)) continue;
-		for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
-		for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
-	}
-	return [...tools.values()];
+	return resolveTranscriptTools(messages, "none").requestTools;
 }
 
 /**
  * Replay every system message into one leading system message holding the current
  * prompt and tools. Later `content` is appended to the base prompt, `sections` are
- * patched by name, and tools are resolved with {@link getCurrentTools}.
+ * patched by name, and tool deltas are applied in the same pass.
  */
 export function getCurrentSystemMessage(messages: TranscriptMessages): SystemMessage | undefined {
 	const content: string[] = [];
 	const sections = new Map<string, string>();
+	const tools = new Map<string, Tool>();
 	let timestamp: number | undefined;
 	for (const message of messages) {
 		if (!isSystemMessage(message)) continue;
 		timestamp ??= message.timestamp;
 		const text = contentText(message.content);
 		if (text.length > 0) content.push(text);
-		for (const [name, value] of Object.entries(message.sections ?? {})) {
+		applyToolChanges(tools, message);
+		if (!message.sections) continue;
+		for (const name of Object.keys(message.sections)) {
+			const value = message.sections[name];
 			if (value === null) sections.delete(name);
 			else sections.set(name, value);
 		}
 	}
-	const tools = getCurrentTools(messages);
-	if (timestamp === undefined && tools.length === 0) return undefined;
+	if (timestamp === undefined && !tools.size) return undefined;
 	return {
 		role: "system",
 		content: content.join("\n\n"),
 		...(sections.size > 0 ? { sections: Object.fromEntries(sections) } : {}),
-		...(tools.length > 0 ? { toolsAdded: tools } : {}),
+		...(tools.size ? { toolsAdded: [...tools.values()] } : {}),
 		timestamp: timestamp ?? 0,
 	};
 }
@@ -107,8 +109,9 @@ export function getCurrentSystemPrompt(messages: TranscriptMessages): string {
  */
 export function collapseSystemMessages(context: TranscriptContext): TranscriptContext {
 	const head = getCurrentSystemMessage(context.messages);
-	const messages = context.messages.filter((message) => message.role !== "system");
-	return { messages: head ? [head, ...messages] : messages } as TranscriptContext;
+	const messages: Message[] = head ? [head] : [];
+	for (const message of context.messages) if (message.role !== "system") messages.push(message);
+	return { messages } as TranscriptContext;
 }
 
 /** Keep later system messages in place when the model accepts them; otherwise collapse them. */
@@ -132,13 +135,17 @@ export function toToolDeclaration(tool: Tool): Tool {
 /**
  * Whether two tools declare the same interface to the model.
  *
- * Both sides go through {@link toToolDeclaration} first: its JSON round-trip drops the
- * schema metadata keys (TypeBox's non-enumerable kind marks) and `undefined` fields that a structural comparison would see, and
- * builds both objects with the same key order, so comparing the serialized declarations
- * is exact. This avoids a deep-equal dependency in a browser-safe package.
+ * Compare the same fields as toToolDeclaration. Serializing the schemas already ignores
+ * TypeBox metadata and undefined properties, without parsing and serializing them again.
  */
 export function declarationsEqual(left: Tool, right: Tool): boolean {
-	return JSON.stringify(toToolDeclaration(left)) === JSON.stringify(toToolDeclaration(right));
+	return (
+		left.name === right.name &&
+		left.description === right.description &&
+		(left.constrainedSampling === right.constrainedSampling ||
+			JSON.stringify(left.constrainedSampling) === JSON.stringify(right.constrainedSampling)) &&
+		(left.parameters === right.parameters || JSON.stringify(left.parameters) === JSON.stringify(right.parameters))
+	);
 }
 
 export interface ToolStateChanges {
@@ -148,22 +155,26 @@ export interface ToolStateChanges {
 
 /** Compare two complete tool states. A changed definition is a removal followed by an addition. */
 export function getToolStateChanges(previous: readonly Tool[], current: readonly Tool[]): ToolStateChanges {
-	const previousTools = new Map(previous.map((tool) => [tool.name, tool]));
-	const currentTools = new Map(current.map((tool) => [tool.name, tool]));
-	return {
-		toolsAdded: current
-			.filter((tool) => {
-				const previousTool = previousTools.get(tool.name);
-				return previousTool === undefined || !declarationsEqual(previousTool, tool);
-			})
-			.map(toToolDeclaration),
-		toolsRemoved: previous
-			.filter((tool) => {
-				const currentTool = currentTools.get(tool.name);
-				return currentTool === undefined || !declarationsEqual(tool, currentTool);
-			})
-			.map((tool) => ({ name: tool.name })),
-	};
+	const byName = new Map<string, { previous: Tool; current?: Tool; unchanged?: boolean }>();
+	for (const tool of previous) byName.set(tool.name, { previous: tool });
+	const toolsAdded: Tool[] = [];
+	const toolsRemoved: ToolReference[] = [];
+	for (const tool of current) {
+		const state = byName.get(tool.name);
+		if (state) {
+			state.current = tool;
+			state.unchanged = declarationsEqual(state.previous, tool);
+			if (state.unchanged) continue;
+		}
+		toolsAdded.push(toToolDeclaration(tool));
+	}
+	for (const tool of previous) {
+		const state = byName.get(tool.name)!;
+		// Reuse the comparison, except for earlier duplicates: compare those with the last current definition.
+		if (state.previous === tool ? state.unchanged : state.current && declarationsEqual(tool, state.current)) continue;
+		toolsRemoved.push({ name: tool.name });
+	}
+	return { toolsAdded, toolsRemoved };
 }
 
 /** Every definition referenced by transcript tool state, in first-declaration order. */
@@ -198,18 +209,19 @@ export function hasToolRedefinitions(messages: TranscriptMessages): boolean {
 
 /** Whether tool history contains a removal or same-name redeclaration that an addition-only transport cannot replay. */
 export function hasNonAdditiveToolChanges(messages: TranscriptMessages): boolean {
-	return findLastNonAdditiveToolChange(messages.filter(isSystemMessage)) >= 0;
+	return findLastNonAdditiveToolChange(messages) >= 0;
 }
 
-/** Index of the last system message with a removal or same-name redeclaration, or -1. */
-function findLastNonAdditiveToolChange(systemMessages: readonly SystemMessage[]): number {
+/** Transcript index of the last removal or same-name redeclaration, or -1. */
+function findLastNonAdditiveToolChange(messages: TranscriptMessages): number {
 	// A name declared before counts as a redeclaration even after its removal: Kimi K3 ignores a
 	// removed tool that a later tool message declares again (verified October 2026).
 	const declared = new Set<string>();
 	let last = -1;
-	for (let index = 0; index < systemMessages.length; index++) {
-		const message = systemMessages[index];
-		if ((message.toolsRemoved?.length ?? 0) > 0) last = index;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
+		if (!isSystemMessage(message)) continue;
+		if (message.toolsRemoved?.length) last = index;
 		for (const tool of message.toolsAdded ?? []) {
 			if (declared.has(tool.name)) last = index;
 			declared.add(tool.name);
@@ -250,14 +262,17 @@ export interface TranscriptTools {
  * of on every later addition. With `"none"`, the top-level list is the current tool set.
  */
 export function resolveTranscriptTools(messages: TranscriptMessages, support: TranscriptToolSupport): TranscriptTools {
-	const systemMessages = messages.filter(isSystemMessage);
-	if (support === "none") {
-		return { requestTools: getCurrentTools(systemMessages), foldedSystemMessages: systemMessages.length };
-	}
 	if (support === "changes") return { requestTools: [], foldedSystemMessages: 0 };
-	const folded = Math.max(
-		getInitialSystemMessage(messages) ? 1 : 0,
-		findLastNonAdditiveToolChange(systemMessages) + 1,
-	);
-	return { requestTools: getCurrentTools(systemMessages.slice(0, folded)), foldedSystemMessages: folded };
+	const end = support === "none"
+		? messages.length
+		: Math.max(getInitialSystemMessage(messages) ? 1 : 0, findLastNonAdditiveToolChange(messages) + 1);
+	const tools = new Map<string, Tool>();
+	let foldedSystemMessages = 0;
+	for (let index = 0; index < end; index++) {
+		const message = messages[index];
+		if (!isSystemMessage(message)) continue;
+		foldedSystemMessages++;
+		applyToolChanges(tools, message);
+	}
+	return { requestTools: [...tools.values()], foldedSystemMessages };
 }

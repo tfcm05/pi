@@ -6,8 +6,6 @@ import { stripTerminalSequences } from "../text/ansi.ts";
 import { getGraphemeSegmenter, visibleWidth } from "../text/width.ts";
 import { truncateToWidth } from "../text/truncate.ts";
 
-const segmenter = getGraphemeSegmenter();
-
 interface SearchSourceSpan {
 	textStart: number;
 	textEnd: number;
@@ -80,7 +78,7 @@ function buildSearchCorpus(lines: readonly string[]): SearchCorpus {
 				index = end;
 			}
 		} else {
-			for (const grapheme of segmenter.segment(line)) {
+			for (const grapheme of getGraphemeSegmenter().segment(line)) {
 				const text = grapheme.segment;
 				const width = visibleWidth(text);
 				if (/^\s+$/u.test(text)) {

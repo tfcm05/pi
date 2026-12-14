@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -185,6 +185,62 @@ test("a new load in the same project sees edits without resetting a process-wide
 		assert.deepEqual(result.errors, []);
 		assert.deepEqual([...result.extensions[0].flags.keys()], [name]);
 	}
+});
+
+test("file loads isolate failed registrations and initialize repeated paths in order", async (t) => {
+	const cwd = extensionDir(t);
+	const entry = join(cwd, "extension.ts");
+	const invalid = join(cwd, "invalid.ts");
+	writeFileSync(invalid, "export default 0;");
+	writeFileSync(entry, `let calls = 0;
+		export default async pi => {
+			const n = ++calls;
+			pi.registerFlag(String(n), { type: "boolean", default: true });
+			if (n === 1) throw new Error("first failed");
+		}`);
+	const result = await loadExtensionsCached([entry, invalid, entry, entry], cwd);
+	assert.deepEqual(result.errors, [
+		{ path: entry, error: "Failed to load extension: first failed" },
+		{ path: invalid, error: `Extension does not export a valid factory function: ${invalid}` },
+	]);
+	assert.deepEqual(result.extensions.map((ext) => [...ext.flags.keys()]), [["2"], ["3"]]);
+	assert.deepEqual([...result.runtime.flagValues.keys()], ["2", "3"]);
+});
+
+test("a symlink uses the target's format and dependencies but keeps the configured extension path", async (t) => {
+	const cwd = extensionDir(t);
+	const entry = join(cwd, "extension.ts");
+	for (const [name, source] of [
+		["first.cjs", `exports.default = pi => pi.registerFlag(require("./value.json"), { type: "boolean" });`],
+		["second.ts", `import { flag } from "./value.js"; export default pi => pi.registerFlag(flag, { type: "boolean" });`],
+	]) {
+		const dir = join(cwd, name);
+		mkdirSync(dir);
+		writeFileSync(join(dir, name), source);
+		writeFileSync(join(dir, "value.json"), JSON.stringify(name));
+		writeFileSync(join(dir, "value.ts"), `export const flag = "${name}";`);
+		rmSync(entry, { force: true });
+		symlinkSync(join(dir, name), entry);
+		const result = await loadExtensionsCached([entry], cwd);
+		assert.deepEqual(result.errors, []);
+		assert.equal(result.extensions[0].resolvedPath, entry);
+		assert.deepEqual([...result.extensions[0].flags.keys()], [name]);
+	}
+});
+
+test("a throwing static dependency runs once per revision, before the entry factory", async (t) => {
+	const cwd = extensionDir(t);
+	const entry = join(cwd, "extension.ts");
+	const marker = join(cwd, "marker");
+	writeFileSync(entry, `import "./init.js"; export default () => {};`);
+	for (const value of ["a", "b"]) {
+		writeFileSync(join(cwd, "init.ts"), `import { appendFileSync } from "node:fs";
+			appendFileSync(${JSON.stringify(marker)}, "${value}"); throw new Error("init ${value}");`);
+		const result = await loadExtensionsCached([entry], cwd);
+		assert.equal(result.errors.length, 1);
+		assert.ok(result.errors[0].error.includes(`init ${value}`));
+	}
+	assert.equal(readFileSync(marker, "utf8"), "ab");
 });
 
 test("a top-level exception is reported without rerunning extension side effects through jiti", async (t) => {

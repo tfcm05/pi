@@ -73,17 +73,12 @@ export function normalizePath(input: string, options: PathInputOptions = {}): st
 		normalized = normalized.slice(1);
 	}
 
-	if (options.expandTilde ?? true) {
-		const home = options.homeDir ?? homedir();
-		if (normalized === "~") return home;
-		if (normalized.startsWith("~/")) {
-			return join(home, normalized.slice(2));
-		}
+	if (normalized.startsWith("~") && (options.expandTilde ?? true)) {
+		if (normalized === "~") return options.homeDir ?? homedir();
+		if (normalized.startsWith("~/")) return join(options.homeDir ?? homedir(), normalized.slice(2));
 	}
 
-	if (/^file:\/\//.test(normalized)) {
-		return fileURLToPath(normalized);
-	}
+	if (normalized.startsWith("file://")) return fileURLToPath(normalized);
 
 	return normalized;
 }
@@ -112,7 +107,7 @@ export function formatPathRelativeToCwdOrAbsolute(filePath: string, cwd: string)
 
 /** Forward slashes everywhere: ignore rules and rendered paths are POSIX. */
 export function toPosixPath(p: string): string {
-	return p.split(sep).join("/");
+	return sep === "/" ? p : p.replaceAll(sep, "/");
 }
 
 /** Whether `target` is `root` itself or sits inside it, comparing resolved absolute paths. */

@@ -351,12 +351,10 @@ export function showThinkingSelector(host: InteractiveSelectorsHost): void {
 }
 
 export async function findExactModelMatch(host: InteractiveSelectorsHost, searchTerm: string): Promise<Model<any> | undefined> {
-	const cachedModels =
-		host.session.scopedModels.length > 0
-			? host.session.scopedModels.map((scoped) => scoped.model)
-			: [...host.session.modelRuntime.getAvailableSnapshot()];
+	const scoped = host.session.scopedModels;
+	const cachedModels = scoped.length ? scoped.map(({ model }) => model) : host.session.modelRuntime.getAvailableSnapshot();
 	const cachedMatch = findExactModelReferenceMatch(searchTerm, cachedModels);
-	if (cachedMatch || host.session.scopedModels.length > 0) return cachedMatch;
+	if (cachedMatch || scoped.length) return cachedMatch;
 
 	uiHelpers.showStatus(host, "Refreshing model catalogs…");
 	const controller = new AbortController();
@@ -381,17 +379,16 @@ export async function findExactModelMatch(host: InteractiveSelectorsHost, search
 	} finally {
 		clearTimeout(timeout);
 	}
-	return findExactModelReferenceMatch(searchTerm, [...host.session.modelRuntime.getAvailableSnapshot()]);
+	return findExactModelReferenceMatch(searchTerm, host.session.modelRuntime.getAvailableSnapshot());
 }
 
 /** Update the footer's available provider count from the current snapshot without refreshing catalogs. */
 export function updateAvailableProviderCount(host: InteractiveSelectorsHost): void {
-	const models =
-		host.session.scopedModels.length > 0
-			? host.session.scopedModels.map((scoped) => scoped.model)
-			: host.session.modelRuntime.getAvailableSnapshot();
-	const uniqueProviders = new Set(models.map((model) => model.provider));
-	host.footerDataProvider.setAvailableProviderCount(uniqueProviders.size);
+	const scoped = host.session.scopedModels;
+	const providers = scoped.length
+		? scoped.map(({ model }) => model.provider)
+		: host.session.modelRuntime.getAvailableSnapshot().map((model) => model.provider);
+	host.footerDataProvider.setAvailableProviderCount(new Set(providers).size);
 	invalidateActiveFooter(host);
 }
 
@@ -517,12 +514,17 @@ export function showModelsSelector(host: InteractiveSelectorsHost): void {
 	let availableModelIds = new Set(availableModels.map((model) => `${model.provider}/${model.id}`));
 	const configuredPatterns = host.settingsManager.getEnabledModels();
 	const sessionScopedModels = host.session.scopedModels;
-	const configuredEnabledIds = (models: readonly Model<any>[]): string[] | null => {
+	const configuredEnabledIds = (): string[] | null => {
 		if (!configuredPatterns?.length) return null;
-		const resolved = resolveModelScopeFromModels(configuredPatterns, models);
-		const ids = resolved.scopedModels.map((scoped) => `${scoped.model.provider}/${scoped.model.id}`);
-		for (const diagnostic of resolved.diagnostics) {
-			if (diagnostic.code === "no-match" && !ids.includes(diagnostic.pattern)) ids.push(diagnostic.pattern);
+		const { scopedModels, diagnostics } = resolveModelScopeFromModels(configuredPatterns, availableModels);
+		const ids = scopedModels.map(({ model }) => `${model.provider}/${model.id}`);
+		if (diagnostics.length) {
+			const seen = new Set(ids);
+			for (const { code, pattern } of diagnostics) {
+				if (code !== "no-match" || seen.has(pattern)) continue;
+				seen.add(pattern);
+				ids.push(pattern);
+			}
 		}
 		return ids;
 	};
@@ -530,27 +532,21 @@ export function showModelsSelector(host: InteractiveSelectorsHost): void {
 	let currentEnabledIds =
 		sessionScopedModels.length > 0
 			? sessionScopedModels.map((scoped) => `${scoped.model.provider}/${scoped.model.id}`)
-			: configuredEnabledIds(availableModels);
+			: configuredEnabledIds();
 	let selectionChanged = false;
 
 	const updateSessionModels = (enabledIds: string[] | null): void => {
-		currentEnabledIds = enabledIds === null ? null : [...enabledIds];
-		const hasEnabledAvailableModel = enabledIds?.some((id) => availableModelIds.has(id)) ?? false;
-		const allAvailableModelsEnabled =
-			enabledIds !== null && [...availableModelIds].every((id) => enabledIds.includes(id));
-		if (enabledIds && hasEnabledAvailableModel && !allAvailableModelsEnabled) {
-			const newScopedModels = resolveModelScopeFromModels(enabledIds, availableModels).scopedModels;
-			host.session.setScopedModels(
-				newScopedModels.map((scoped) => ({
-					model: scoped.model,
-					thinkingLevel: scoped.thinkingLevel,
-				})),
-			);
-		} else {
-			host.session.setScopedModels([]);
+		currentEnabledIds = enabledIds;
+		// Only the distinct enabled IDs in the current catalog restrict cycling.
+		let count = 0;
+		for (const id of new Set(enabledIds)) {
+			if (availableModelIds.has(id)) count++;
 		}
+		const partial = count > 0 && count < availableModelIds.size;
+		host.session.setScopedModels(
+			enabledIds && partial ? resolveModelScopeFromModels(enabledIds, availableModels).scopedModels : [],
+		);
 		updateAvailableProviderCount(host);
-		host.ui.requestRender();
 	};
 
 	showSelector(host, (done) => {
@@ -577,8 +573,7 @@ export function showModelsSelector(host: InteractiveSelectorsHost): void {
 						enabledIds !== null &&
 						enabledIds.length === availableModels.length &&
 						enabledIds.every((id) => availableModelIds.has(id));
-					const newPatterns = enabledIds === null || allEnabled ? undefined : enabledIds;
-					host.settingsManager.setEnabledModels(newPatterns ? [...newPatterns] : undefined);
+					host.settingsManager.setEnabledModels(enabledIds && !allEnabled ? enabledIds : undefined);
 					uiHelpers.showStatus(host, "Model selection saved to settings");
 				},
 				onCancel: () => {
@@ -593,7 +588,7 @@ export function showModelsSelector(host: InteractiveSelectorsHost): void {
 				availableModels = [...host.session.modelRuntime.getAvailableSnapshot()];
 				availableModelIds = new Set(availableModels.map((model) => `${model.provider}/${model.id}`));
 				if (!selectionChanged && sessionScopedModels.length === 0) {
-					currentEnabledIds = configuredEnabledIds(availableModels);
+					currentEnabledIds = configuredEnabledIds();
 					selector.updateModels(availableModels, currentEnabledIds);
 				} else {
 					selector.updateModels(availableModels);

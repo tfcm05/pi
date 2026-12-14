@@ -8,11 +8,11 @@ import * as path from "node:path";
 import { Container, Markdown, Spacer, TuiAltScreen, matchesKey, visibleWidth } from "pi-tui";
 import type { Component, KeyId, Keybinding } from "pi-tui";
 import type { ExtensionContext, ExtensionRunner, UserBashEventResult } from "../../../core/extensions/index.ts";
-import { computeCacheWaste } from "../../../models/observability/cache-stats.ts";
 import { formatCacheWarmingStatus } from "../../../models/observability/cache-warmer.ts";
 import { MissingSessionCwdError } from "../../../persistence/session-cwd.ts";
+import { getResidentEntries } from "../../../persistence/session-manager.ts";
 import { SessionImportFileNotFoundError } from "../../../session/agent/runtime.ts";
-import { getUsageCostBreakdown } from "../../../session/usage-totals.ts";
+import { getSessionCostReport } from "../../../session/usage-totals.ts";
 import type { AppKeybinding } from "../../../settings/keybindings.ts";
 import type { TruncationResult } from "../../../tools/truncate.ts";
 import { formatKeyText, keyDisplayText } from "../../../ui-kit/keybinding-hints.ts";
@@ -174,13 +174,10 @@ export function handleNameCommand(host: InteractiveCommandsHost, text: string): 
 export function handleSessionCommand(host: InteractiveCommandsHost): void {
 	const stats = host.session.getSessionStats();
 	const sessionName = host.sessionManager.getSessionName();
-	const entries = host.sessionManager.getEntries();
-	const cacheWaste = computeCacheWaste(entries, host.session.modelRuntime);
-
-	// Cost/token totals per provider/model actually used (e.g. OpenRouter `auto`
-	// resolves to a concrete responseModel). Usage without model attribution is
-	// grouped separately so the breakdown reconciles with the session total.
-	const usageBreakdown = getUsageCostBreakdown(entries);
+	const { cacheWaste, usageBreakdown } = getSessionCostReport(
+		getResidentEntries(host.sessionManager),
+		host.session.modelRuntime,
+	);
 
 	// Snapshot the stats; the text is built on demand so it follows theme changes.
 	const cacheWarmingStatus = host.session.cacheWarmingStatus;

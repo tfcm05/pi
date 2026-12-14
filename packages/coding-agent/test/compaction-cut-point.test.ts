@@ -366,3 +366,15 @@ test("excluded shell commands do not split compaction turns or invalidate usage"
 		...estimateContextTokens([...messages, call.message]), lastUsageIndex: 4,
 	});
 });
+
+test("a newer prefix invalidates all older replies behind it but not an earlier valid usage", () => {
+	const reply = assistant("reply", 7).message;
+	const prefix = { ...user("prefix", 7).message, timestamp: 20 };
+	const messages = [reply, prefix, { ...reply, timestamp: 10 }, { ...reply, timestamp: 15 }];
+	assert.deepEqual(estimateContextTokens(messages), {
+		lastUsageIndex: 0, usageTokens: 2, trailingTokens: 6, tokens: 8,
+	});
+	assert.equal(estimateContextTokens([...messages, { ...reply, timestamp: 20 }]).lastUsageIndex, 4);
+	assert.equal(estimateContextTokens([prefix, ...messages.slice(2)]).lastUsageIndex, null);
+	assert.equal(estimateContextTokens([reply, { ...prefix, timestamp: NaN }, reply]).lastUsageIndex, 0);
+});

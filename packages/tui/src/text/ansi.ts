@@ -1,35 +1,44 @@
 /** ANSI escape sequence scanning and style tracking. */
 
+/** Visit escapes and intervening text in source order. Incomplete escapes stay
+ * in the text. Returning true from onText stops before the next escape.
+ */
+export function scanAnsi(
+	text: string,
+	onAnsi?: (start: number, end: number) => void,
+	onText?: (start: number, end: number) => boolean | void,
+): void {
+	let from = 0;
+	let noCsiEnd = false;
+	let noStringEnd = false;
+	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
+		const kind = text[i + 1];
+		const incomplete = kind === "[" ? noCsiEnd : noStringEnd;
+		const length = incomplete ? 0 : ansiCodeLength(text, i);
+		if (!length) {
+			// A failed search already checked the whole suffix. OSC and APC share
+			// terminators, but neither rules out a later, valid CSI (or vice versa).
+			if (kind === "[") noCsiEnd = true;
+			if (kind === "]" || kind === "_") noStringEnd = true;
+			if (noCsiEnd && noStringEnd) break;
+			i++;
+			continue;
+		}
+		if (from < i && onText?.(from, i)) return;
+		onAnsi?.(i, i + length);
+		i += length;
+		from = i;
+	}
+	if (from < text.length) onText?.(from, text.length);
+}
+
 /** Remove ANSI, OSC, and APC control sequences while preserving visible text. */
 export function stripTerminalSequences(str: string): string {
 	if (!str.includes("\x1b")) return str;
 	let result = "";
-	let i = 0;
-	while (i < str.length) {
-		const ansi = extractAnsiCode(str, i);
-		if (ansi) {
-			i += ansi.length;
-			continue;
-		}
-		result += str[i];
-		i++;
-	}
-	return result;
-}
-
-export function extractAnsiCodes(str: string): string {
-	let result = "";
-	let i = str.indexOf("\x1b");
-	while (i !== -1) {
-		const length = ansiCodeLength(str, i);
-		if (length > 0) {
-			result += str.substring(i, i + length);
-			i += length;
-		} else {
-			i++;
-		}
-		i = str.indexOf("\x1b", i);
-	}
+	scanAnsi(str, undefined, (start, end) => {
+		result += str.slice(start, end);
+	});
 	return result;
 }
 
@@ -41,10 +50,7 @@ export function extractAnsiCode(str: string, pos: number): { code: string; lengt
 	return length > 0 ? { code: str.substring(pos, pos + length), length } : null;
 }
 
-/**
- * Width of a string made of printable ASCII, tabs, and ANSI escape sequences, or -1 if it contains
- * anything else. Matches `visibleWidth` for those strings without allocating.
- */
+/** Width of printable ASCII, tabs and escapes without allocating, or -1 for other text. */
 export function asciiVisibleWidth(str: string): number {
 	let width = 0;
 	let i = 0;
@@ -99,253 +105,102 @@ export function ansiCodeLength(str: string, pos: number): number {
 	return 0;
 }
 
-type Osc8Terminator = "\x07" | "\x1b\\";
-
-interface ActiveHyperlink {
-	params: string;
-	url: string;
-	terminator: Osc8Terminator;
+// Keep the original opener, including params and the BEL/ST terminator. Some terminals
+// only make BEL-terminated links clickable, including on continuation lines.
+function parseOsc8Hyperlink(code: string): string | undefined {
+	if (!code.startsWith("\x1b]8;")) return undefined;
+	const separator = code.indexOf(";", 4);
+	if (separator < 0) return undefined;
+	const end = code.length - (code.endsWith("\x07") ? 1 : 2);
+	return separator + 1 < end ? code : "";
 }
 
-function parseOsc8Hyperlink(ansiCode: string): ActiveHyperlink | null | undefined {
-	if (!ansiCode.startsWith("\x1b]8;")) {
-		return undefined;
-	}
-
-	const terminator: Osc8Terminator = ansiCode.endsWith("\x07") ? "\x07" : "\x1b\\";
-	const body = ansiCode.slice(4, terminator === "\x07" ? -1 : -2);
-	const separatorIndex = body.indexOf(";");
-	if (separatorIndex === -1) {
-		return undefined;
-	}
-
-	const params = body.slice(0, separatorIndex);
-	const url = body.slice(separatorIndex + 1);
-	if (!url) {
-		return null;
-	}
-	return { params, url, terminator };
-}
-
-function formatOsc8Hyperlink(hyperlink: ActiveHyperlink): string {
-	return `\x1b]8;${hyperlink.params};${hyperlink.url}${hyperlink.terminator}`;
-}
-
-function formatOsc8Close(terminator: Osc8Terminator): string {
-	return `\x1b]8;;${terminator}`;
+function formatOsc8Close(opener: string): string {
+	if (!opener) return "";
+	return opener.endsWith("\x07") ? "\x1b]8;;\x07" : "\x1b]8;;\x1b\\";
 }
 
 export function getActiveOsc8Close(prefix: string): string {
-	if (!prefix.includes("\x1b]8;")) {
-		return "";
-	}
-
-	let activeHyperlink: ActiveHyperlink | null = null;
-	let i = 0;
-	while (i < prefix.length) {
-		const ansi = extractAnsiCode(prefix, i);
-		if (ansi) {
-			const hyperlink = parseOsc8Hyperlink(ansi.code);
-			if (hyperlink !== undefined) {
-				activeHyperlink = hyperlink;
-			}
-			i += ansi.length;
-		} else {
-			i++;
-		}
-	}
-	return activeHyperlink ? formatOsc8Close(activeHyperlink.terminator) : "";
+	if (!prefix.includes("\x1b]8;")) return "";
+	let opener = "";
+	scanAnsi(prefix, (start, end) => {
+		opener = parseOsc8Hyperlink(prefix.slice(start, end)) ?? opener;
+	});
+	return formatOsc8Close(opener);
 }
 
-/**
- * Track active ANSI SGR codes to preserve styling across line breaks.
- */
+/** Track active SGR attributes and OSC 8 links across line breaks. */
 export class AnsiCodeTracker {
-	// Track individual attributes separately so we can reset them specifically
-	private bold = false;
-	private dim = false;
-	private italic = false;
-	private underline = false;
-	private blink = false;
-	private inverse = false;
-	private hidden = false;
-	private strikethrough = false;
-	private fgColor: string | null = null; // Stores the full code like "31" or "38;5;240"
-	private bgColor: string | null = null; // Stores the full code like "41" or "48;5;240"
-	private activeHyperlink: ActiveHyperlink | null = null;
+	// Bit n represents SGR n. Selective resets use n + 20, except 22 which clears bold and dim.
+	private attributes = 0;
+	private fgColor: string | null = null;
+	private bgColor: string | null = null;
+	private activeHyperlink = "";
 
 	process(ansiCode: string): void {
-		// OSC 8 hyperlink: \x1b]8;;<url>\x1b\\ (open) or \x1b]8;;\x1b\\ (close).
-		// Preserve the original terminator because some terminals only make BEL-terminated
-		// links clickable. OAuth login URLs use BEL, so reopening wrapped lines with ST
-		// made only the first physical line clickable in those terminals.
-		const hyperlink = parseOsc8Hyperlink(ansiCode);
-		if (hyperlink !== undefined) {
-			this.activeHyperlink = hyperlink;
-			return;
-		}
-
 		if (!ansiCode.endsWith("m")) {
+			this.activeHyperlink = parseOsc8Hyperlink(ansiCode) ?? this.activeHyperlink;
 			return;
 		}
-
-		// Extract the parameters between \x1b[ and m
-		const match = ansiCode.match(/\x1b\[([\d;]*)m/);
-		if (!match) return;
-
-		const params = match[1];
+		const params = /\x1b\[([\d;]*)m/.exec(ansiCode)?.[1];
+		if (params === undefined) return;
 		if (params === "" || params === "0") {
-			// Full reset
 			this.reset();
 			return;
 		}
 
-		// Parse parameters (can be semicolon-separated)
 		const parts = params.split(";");
-		let i = 0;
-		while (i < parts.length) {
+		for (let i = 0; i < parts.length; i++) {
 			const code = Number.parseInt(parts[i], 10);
-
-			// Handle 256-color and RGB codes which consume multiple parameters
-			if (code === 38 || code === 48) {
-				// 38;5;N (256 color fg) or 38;2;R;G;B (RGB fg)
-				// 48;5;N (256 color bg) or 48;2;R;G;B (RGB bg)
-				if (parts[i + 1] === "5" && parts[i + 2] !== undefined) {
-					// 256 color: 38;5;N or 48;5;N
-					const colorCode = `${parts[i]};${parts[i + 1]};${parts[i + 2]}`;
-					if (code === 38) {
-						this.fgColor = colorCode;
-					} else {
-						this.bgColor = colorCode;
-					}
-					i += 3;
-					continue;
-				} else if (parts[i + 1] === "2" && parts[i + 4] !== undefined) {
-					// RGB color: 38;2;R;G;B or 48;2;R;G;B
-					const colorCode = `${parts[i]};${parts[i + 1]};${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}`;
-					if (code === 38) {
-						this.fgColor = colorCode;
-					} else {
-						this.bgColor = colorCode;
-					}
-					i += 5;
-					continue;
-				}
+			if (code === 0) {
+				this.reset();
+			} else if (code >= 1 && code <= 9 && code !== 6) {
+				this.attributes |= 1 << code;
+			} else if (code === 22) {
+				this.attributes &= ~((1 << 1) | (1 << 2));
+			} else if (code >= 21 && code <= 29) {
+				this.attributes &= ~(1 << (code - 20));
+			} else if (code === 38 || code === 48) {
+				// Preserve the original parameters of indexed (5;N) and RGB (2;R;G;B) colors.
+				const size = parts[i + 1] === "5" ? 3 : parts[i + 1] === "2" ? 5 : 0;
+				if (!size || i + size > parts.length) continue;
+				const color = size === parts.length ? params : parts.slice(i, i + size).join(";");
+				if (code === 38) this.fgColor = color;
+				else this.bgColor = color;
+				i += size - 1;
+			} else if (code === 39) {
+				this.fgColor = null;
+			} else if (code === 49) {
+				this.bgColor = null;
+			} else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+				this.fgColor = String(code);
+			} else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+				this.bgColor = String(code);
 			}
-
-			// Standard SGR codes
-			switch (code) {
-				case 0:
-					this.reset();
-					break;
-				case 1:
-					this.bold = true;
-					break;
-				case 2:
-					this.dim = true;
-					break;
-				case 3:
-					this.italic = true;
-					break;
-				case 4:
-					this.underline = true;
-					break;
-				case 5:
-					this.blink = true;
-					break;
-				case 7:
-					this.inverse = true;
-					break;
-				case 8:
-					this.hidden = true;
-					break;
-				case 9:
-					this.strikethrough = true;
-					break;
-				case 21:
-					this.bold = false;
-					break; // Some terminals
-				case 22:
-					this.bold = false;
-					this.dim = false;
-					break;
-				case 23:
-					this.italic = false;
-					break;
-				case 24:
-					this.underline = false;
-					break;
-				case 25:
-					this.blink = false;
-					break;
-				case 27:
-					this.inverse = false;
-					break;
-				case 28:
-					this.hidden = false;
-					break;
-				case 29:
-					this.strikethrough = false;
-					break;
-				case 39:
-					this.fgColor = null;
-					break; // Default fg
-				case 49:
-					this.bgColor = null;
-					break; // Default bg
-				default:
-					// Standard foreground colors 30-37, 90-97
-					if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
-						this.fgColor = String(code);
-					}
-					// Standard background colors 40-47, 100-107
-					else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
-						this.bgColor = String(code);
-					}
-					break;
-			}
-			i++;
 		}
 	}
 
+	// SGR reset does not close the active hyperlink.
 	private reset(): void {
-		this.bold = false;
-		this.dim = false;
-		this.italic = false;
-		this.underline = false;
-		this.blink = false;
-		this.inverse = false;
-		this.hidden = false;
-		this.strikethrough = false;
+		this.attributes = 0;
 		this.fgColor = null;
 		this.bgColor = null;
-		// SGR reset does not affect OSC 8 hyperlink state
 	}
 
-	/** Clear all state for reuse. */
 	clear(): void {
 		this.reset();
-		this.activeHyperlink = null;
+		this.activeHyperlink = "";
 	}
 
 	getActiveCodes(): string {
+		if (!this.attributes && !this.fgColor && !this.bgColor) return this.activeHyperlink;
 		const codes: string[] = [];
-		if (this.bold) codes.push("1");
-		if (this.dim) codes.push("2");
-		if (this.italic) codes.push("3");
-		if (this.underline) codes.push("4");
-		if (this.blink) codes.push("5");
-		if (this.inverse) codes.push("7");
-		if (this.hidden) codes.push("8");
-		if (this.strikethrough) codes.push("9");
+		for (let code = 1; code <= 9; code++) {
+			if (this.attributes & (1 << code)) codes.push(String(code));
+		}
 		if (this.fgColor) codes.push(this.fgColor);
 		if (this.bgColor) codes.push(this.bgColor);
-
-		let result = codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
-		if (this.activeHyperlink) {
-			result += formatOsc8Hyperlink(this.activeHyperlink);
-		}
-		return result;
+		return `\x1b[${codes.join(";")}m${this.activeHyperlink}`;
 	}
 
 	getActiveBackgroundCode(): string {
@@ -353,52 +208,25 @@ export class AnsiCodeTracker {
 	}
 
 	hasActiveCodes(): boolean {
-		return (
-			this.bold ||
-			this.dim ||
-			this.italic ||
-			this.underline ||
-			this.blink ||
-			this.inverse ||
-			this.hidden ||
-			this.strikethrough ||
-			this.fgColor !== null ||
-			this.bgColor !== null ||
-			this.activeHyperlink !== null
-		);
+		return !!(this.attributes || this.fgColor || this.bgColor || this.activeHyperlink);
 	}
 
-	/**
-	 * Get reset codes for attributes that need to be turned off at line end.
-	 * Underline and strikethrough must be closed to prevent bleeding into padding.
-	 * Active OSC 8 hyperlinks must be closed and re-opened on the next line.
-	 * Returns empty string if no attributes need closing.
-	 */
+	/** Don't extend underline, strikethrough or hyperlinks into line padding. */
 	getLineEndReset(): string {
 		let result = "";
-		if (this.underline) {
-			result += "\x1b[24m"; // Underline off only
-		}
-		if (this.strikethrough) {
-			result += "\x1b[29m"; // Strikethrough off only, re-opened at line start via getActiveCodes()
-		}
-		if (this.activeHyperlink) {
-			result += formatOsc8Close(this.activeHyperlink.terminator); // Re-opened at line start via getActiveCodes()
-		}
-		return result;
+		if (this.attributes & (1 << 4)) result += "\x1b[24m";
+		if (this.attributes & (1 << 9)) result += "\x1b[29m";
+		return result + formatOsc8Close(this.activeHyperlink);
 	}
 }
 
-export function updateTrackerFromText(text: string, tracker: AnsiCodeTracker): void {
-	let i = text.indexOf("\x1b");
-	while (i !== -1) {
-		const length = ansiCodeLength(text, i);
-		if (length > 0) {
-			tracker.process(text.substring(i, i + length));
-			i += length;
-		} else {
-			i++;
-		}
-		i = text.indexOf("\x1b", i);
-	}
+/** Optionally retain the codes from whitespace discarded during wrapping. */
+export function updateTrackerFromText(text: string, tracker: AnsiCodeTracker, collect = false): string {
+	let codes = "";
+	scanAnsi(text, (start, end) => {
+		const code = text.slice(start, end);
+		tracker.process(code);
+		if (collect) codes += code;
+	});
+	return codes;
 }

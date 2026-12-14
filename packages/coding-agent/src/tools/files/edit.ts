@@ -1,17 +1,17 @@
 import type { AgentTool } from "pi-agent-core";
-import { constants } from "fs";
-import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "fs/promises";
-import { type Static, Type } from "typebox";
-import { splitBom } from "../../utils/render/text.ts";
+import { constants } from "node:fs";
+import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
+import * as Type from "typebox";
+import { isRecord, splitBom } from "../../utils/render/text.ts";
 import type { ToolDefinition, ToolExecutionContext } from "../tool-protocol.ts";
 import {
 	applyEditsToNormalizedContent,
 	applyReplacementsToOriginal,
-	type Edit,
+	editAccessError,
 	generateEditDiff,
 	normalizeToLF,
 } from "./edit-diff.ts";
-import { withFileMutationQueue } from "./file-mutation-queue.ts";
+import { checkMutationAbort, withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { type EditRenderState, editRenderers } from "../renderers/edit.ts";
 import { wrapToolDefinition } from "../tool-definition-wrapper.ts";
@@ -50,22 +50,7 @@ export const editToolSystemPromptContribution = {
 	],
 } as const;
 
-export type EditToolInput = Static<typeof editSchema>;
-type LegacyEditToolInput = EditToolInput & {
-	oldText?: unknown;
-	newText?: unknown;
-};
-
-type SingleEditInput = { oldText: string; newText: string };
-
-function isSingleEditInput(value: unknown): value is SingleEditInput {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
-		return false;
-	}
-
-	const edit = value as Record<string, unknown>;
-	return typeof edit.oldText === "string" && typeof edit.newText === "string";
-}
+export type EditToolInput = Type.Static<typeof editSchema>;
 
 /**
  * Pluggable operations for the edit tool.
@@ -92,43 +77,24 @@ export interface EditToolOptions {
 }
 
 function prepareEditArguments(input: unknown): EditToolInput {
-	if (!input || typeof input !== "object") {
-		return input as EditToolInput;
-	}
+	if (!isRecord(input)) return input as EditToolInput;
 
-	const args = input as Record<string, unknown>;
-
-	// Some models (Opus 4.6, GLM-5.1) send edits as a JSON string instead of an array.
-	// Others send a single edit object instead of a one-element edits array.
-	if (typeof args.edits === "string") {
+	// Some models send JSON-encoded edits or a single replacement. Leave invalid inputs for validation.
+	let edits = input.edits;
+	if (typeof edits === "string") {
 		try {
-			const parsed = JSON.parse(args.edits);
-			if (Array.isArray(parsed)) {
-				args.edits = parsed;
-			} else if (isSingleEditInput(parsed)) {
-				args.edits = [parsed];
-			}
+			edits = JSON.parse(edits);
+			if (Array.isArray(edits)) input.edits = edits;
 		} catch {}
-	} else if (isSingleEditInput(args.edits)) {
-		args.edits = [args.edits];
 	}
-
-	const legacy = args as LegacyEditToolInput;
-	if (typeof legacy.oldText !== "string" || typeof legacy.newText !== "string") {
-		return args as EditToolInput;
+	if (isRecord(edits) && typeof edits.oldText === "string" && typeof edits.newText === "string") {
+		input.edits = [edits];
 	}
-
-	const edits = Array.isArray(legacy.edits) ? [...legacy.edits] : [];
-	edits.push({ oldText: legacy.oldText, newText: legacy.newText });
-	const { oldText: _oldText, newText: _newText, ...rest } = legacy;
-	return { ...rest, edits } as EditToolInput;
-}
-
-function validateEditInput(input: EditToolInput): { path: string; edits: Edit[] } {
-	if (!Array.isArray(input.edits) || input.edits.length === 0) {
-		throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
-	}
-	return { path: input.path, edits: input.edits };
+	if (typeof input.oldText !== "string" || typeof input.newText !== "string") return input as EditToolInput;
+	const { oldText, newText, ...rest } = input;
+	const replacements = Array.isArray(input.edits) ? [...input.edits] : [];
+	replacements.push({ oldText, newText });
+	return { ...rest, edits: replacements } as EditToolInput;
 }
 
 export function createEditToolDefinition(
@@ -148,65 +114,40 @@ export function createEditToolDefinition(
 		renderShell: "self",
 		prepareArguments: prepareEditArguments,
 		async execute(_toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, ctx?: ToolExecutionContext) {
-			const { path, edits } = validateEditInput(input);
+			const { path, edits } = input;
+			if (!Array.isArray(edits) || !edits.length) {
+				throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
+			}
 			const absolutePath = resolveToCwd(path, ctx?.cwd || cwd);
 
 			return withFileMutationQueue(absolutePath, async () => {
-				// Do not reject from an abort event listener here: that would release the
-				// mutation queue while an in-flight filesystem operation may still finish.
-				// Checking signal.aborted after each await observes the same aborts while
-				// keeping the queue locked until the current operation has settled.
-				const throwIfAborted = (): void => {
-					if (signal?.aborted) throw new Error("Operation aborted");
-				};
-
-				throwIfAborted();
-
-				// Check if file exists.
+				checkMutationAbort(signal);
 				try {
 					await ops.access(absolutePath);
 				} catch (error: unknown) {
-					throwIfAborted();
-					const errorMessage =
-						error instanceof Error && "code" in error ? `Error code: ${error.code}` : String(error);
-					throw new Error(`Could not edit file: ${path}. ${errorMessage}.`);
+					checkMutationAbort(signal);
+					throw new Error(editAccessError(path, error));
 				}
-				throwIfAborted();
-
-				// Read the file.
+				checkMutationAbort(signal);
 				const buffer = await ops.readFile(absolutePath);
-				const rawContent = buffer.toString("utf-8");
-				throwIfAborted();
+				checkMutationAbort(signal);
 
-				// Strip BOM before matching. The model will not include an invisible BOM in oldText.
-				const { bom, text: content } = splitBom(rawContent);
-				const normalizedContent = normalizeToLF(content);
+				const { bom, text } = splitBom(buffer.toString("utf8"));
 				const { baseContent, newContent, replacements } = applyEditsToNormalizedContent(
-					normalizedContent,
+					normalizeToLF(text),
 					edits,
 					path,
 				);
 				// Diff before writing, so diff computation cannot fail after the write.
 				const editDiff = generateEditDiff(path, baseContent, newContent, replacements);
-				throwIfAborted();
+				checkMutationAbort(signal);
 
-				// Splice into the original text, so untouched lines keep their line endings. Without any CR
-				// the original is the normalized text, and the normalized result is already final.
-				const finalContent =
-					bom +
-					(content === normalizedContent
-						? newContent
-						: applyReplacementsToOriginal(content, replacements));
-				await ops.writeFile(absolutePath, finalContent);
-				throwIfAborted();
-
+				// Splice back into the original only if normalization changed its line endings.
+				const content = text === baseContent ? newContent : applyReplacementsToOriginal(text, replacements);
+				await ops.writeFile(absolutePath, bom + content);
+				checkMutationAbort(signal);
 				return {
-					content: [
-						{
-							type: "text",
-							text: `Successfully replaced ${edits.length} block(s) in ${path}.`,
-						},
-					],
+					content: [{ type: "text", text: `Successfully replaced ${edits.length} block(s) in ${path}.` }],
 					details: editDiff,
 				};
 			});

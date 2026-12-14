@@ -70,38 +70,17 @@ export class DeferredDisplay {
 	}
 
 	defer(): void {
-		this.dirty = true;
-		// Retained cache skips render() unless this component is dirty; without markDirty,
-		// a bare requestRender leaves applyIfDirty unreachable and streaming rows freeze.
-		this.markDirty();
+		// Invalidate the retained subtree once per burst. Still re-arm a timer that
+		// fired while the row was offscreen and didn't get a chance to paint.
+		if (!this.dirty) {
+			this.dirty = true;
+			this.markDirty();
+		}
 		this.paint.schedule();
 	}
 
 	flush(): void {
-		this.dirty = false;
-		this.paint.cancel();
-		this.paintNow();
-	}
-
-	applyIfDirty(): void {
-		if (!this.dirty) return;
-		this.flush();
-	}
-
-	settle(): void {
-		if (!this.dirty) {
-			this.paint.cancel();
-			return;
-		}
-		this.flush();
-	}
-
-	drop(): void {
-		this.dirty = false;
-		this.paint.cancel();
-	}
-
-	private paintNow(): void {
+		this.drop();
 		if (this.painting) return;
 		this.painting = true;
 		try {
@@ -109,5 +88,14 @@ export class DeferredDisplay {
 		} finally {
 			this.painting = false;
 		}
+	}
+
+	applyIfDirty(): void {
+		if (this.dirty) this.flush();
+	}
+
+	drop(): void {
+		this.dirty = false;
+		this.paint.cancel();
 	}
 }

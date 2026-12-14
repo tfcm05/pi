@@ -9,35 +9,17 @@ type ParsedFrontmatter<T extends Record<string, unknown>> = {
 	body: string;
 };
 
-const normalizeNewlines = (value: string): string => value.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-
-const extractFrontmatter = (content: string): { yamlString: string | null; body: string } => {
-	const normalized = normalizeNewlines(stripBom(content));
-
-	if (!normalized.startsWith("---")) {
-		return { yamlString: null, body: normalized };
-	}
-
-	const endIndex = normalized.indexOf("\n---", 3);
-	if (endIndex === -1) {
-		return { yamlString: null, body: normalized };
-	}
-
-	return {
-		yamlString: normalized.slice(4, endIndex),
-		body: normalized.slice(endIndex + 4).trim(),
-	};
-};
-
 export const parseFrontmatter = <T extends Record<string, unknown> = Record<string, unknown>>(
 	content: string,
 ): ParsedFrontmatter<T> => {
-	const { yamlString, body } = extractFrontmatter(content);
-	if (!yamlString) {
-		return { frontmatter: {} as T, body };
-	}
-	const parsed = loadYaml().parse(yamlString);
-	return { frontmatter: (parsed ?? {}) as T, body };
+	const text = stripBom(content);
+	const normalized = text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
+	const end = normalized.startsWith("---") ? normalized.indexOf("\n---", 3) : -1;
+	if (end === -1) return { frontmatter: {} as T, body: normalized };
+
+	const yaml = normalized.slice(4, end);
+	const parsed: unknown = yaml ? loadYaml().parse(yaml) : undefined;
+	return { frontmatter: (parsed ?? {}) as T, body: normalized.slice(end + 4).trim() };
 };
 
 export const stripFrontmatter = (content: string): string => parseFrontmatter(content).body;

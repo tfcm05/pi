@@ -3,16 +3,10 @@
  */
 
 import type { ThinkingLevel } from "pi-agent-core";
-import {
-	type Api,
-	type AuthOperationOptions,
-	type KnownProvider,
-	type Model,
-	modelsAreEqual,
-} from "pi-ai";
+import { type Api, type AuthOperationOptions, getModelType, type KnownProvider, type Model } from "pi-ai";
 import chalk from "chalk";
-import { minimatch } from "minimatch";
 import { DEFAULT_THINKING_LEVEL } from "../../shared/settings/defaults.ts";
+import { compileGlob } from "../../utils/lazy.ts";
 import type { ModelRuntime } from "../routing/model-runtime.ts";
 import { isValidThinkingLevel } from "../routing/thinking-level.ts";
 
@@ -80,23 +74,34 @@ export interface ModelReferenceTarget {
 
 type ResolvedOrAmbiguous = Exclude<ModelReferenceResult, { status: "not-found" }>;
 
-function splitThinkingSuffix(text: string): { base: string; thinkingLevel: ThinkingLevel } | undefined {
+interface ModelPool {
+	models: readonly Model<Api>[];
+	byId?: Map<string, Model<Api>[]>;
+	byProvider?: Map<string, Model<Api>[]>;
+}
+
+function splitThinkingSuffix(text: string, mode: ModelReferenceRequest["thinkingSuffix"] = "strict") {
+	if (mode === "none") return undefined;
 	const colonIndex = text.lastIndexOf(":");
+	if (colonIndex === -1) return undefined;
 	const suffix = text.substring(colonIndex + 1);
-	if (colonIndex === -1 || !isValidThinkingLevel(suffix)) return undefined;
-	return { base: text.substring(0, colonIndex), thinkingLevel: suffix };
+	const thinkingLevel = isValidThinkingLevel(suffix) ? suffix : undefined;
+	if (!thinkingLevel && mode === "strict") return undefined;
+	return { base: text.substring(0, colonIndex), suffix, thinkingLevel };
 }
 
 function splitProviderPrefix(
 	text: string,
-	models: readonly Model<Api>[],
+	{ models, byProvider }: ModelPool,
 ): { provider: string; modelText: string } | undefined {
 	const slashIndex = text.indexOf("/");
 	if (slashIndex === -1) return undefined;
 	const prefix = text.substring(0, slashIndex).trim().toLowerCase();
 	const modelText = text.substring(slashIndex + 1).trim();
 	if (!prefix || !modelText) return undefined;
-	const provider = models.find((model) => model.provider.toLowerCase() === prefix)?.provider;
+	const provider = byProvider
+		? byProvider.get(prefix)?.[0].provider
+		: models.find((model) => model.provider.toLowerCase() === prefix)?.provider;
 	return provider ? { provider, modelText } : undefined;
 }
 
@@ -112,20 +117,20 @@ export function resolveModelReference(
 	const text = request.text.trim();
 	if (!text) return { status: "not-found" };
 	const constraint = request.provider?.toLowerCase();
-	const pool = constraint ? models.filter((model) => model.provider.toLowerCase() === constraint) : models;
+	const pool = { models: constraint ? models.filter((model) => model.provider.toLowerCase() === constraint) : models };
 	const result = resolveText(text, request, pool, usable);
-	if (result.status !== "not-found") return result;
+	if (result) return result;
 
 	const split = splitProviderPrefix(text, pool);
-	const anchor = constraint ? pool[0] : pool.find((model) => model.provider === split?.provider);
-	if (!anchor) return result;
+	const anchor = constraint ? pool.models[0] : pool.models.find((model) => model.provider === split?.provider);
+	if (!anchor) return { status: "not-found" };
 	const modelText = split?.modelText ?? text;
 	const suffix = request.thinkingSuffix === "none" ? undefined : splitThinkingSuffix(modelText);
 	return {
 		status: "not-found",
 		target: {
 			provider: anchor.provider,
-			providerModels: [anchor, ...pool.filter((model) => model.provider === anchor.provider && model !== anchor)],
+			providerModels: [anchor, ...pool.models.filter((model) => model.provider === anchor.provider && model !== anchor)],
 			modelText,
 			modelId: suffix?.base ?? modelText,
 			thinkingLevel: suffix?.thinkingLevel,
@@ -138,48 +143,34 @@ export function findExactModelReferenceMatch(
 	modelReference: string,
 	models: readonly Model<Api>[],
 ): Model<Api> | undefined {
-	const result = resolveModelReference(
-		{ text: modelReference, thinkingSuffix: "none", fuzzy: false },
-		models,
-		() => true,
-	);
-	return result.status === "resolved" ? result.model : undefined;
+	const text = modelReference.trim();
+	const result = text ? selectReference(text, { models }, false, () => true) : undefined;
+	return result?.status === "resolved" ? result.model : undefined;
 }
 
 function resolveText(
 	text: string,
-	request: ModelReferenceRequest,
-	pool: readonly Model<Api>[],
+	request: Pick<ModelReferenceRequest, "fuzzy" | "thinkingSuffix">,
+	pool: ModelPool,
 	usable: (provider: string) => boolean,
-): ModelReferenceResult {
+): ResolvedOrAmbiguous | undefined {
 	const reference = selectReference(text, pool, request.fuzzy, usable);
 	if (reference) return reference;
 
 	if (request.fuzzy) {
-		const fuzzy = selectFuzzy(fuzzyMatches(text, pool), usable);
+		const fuzzy = selectFuzzy(fuzzyMatches(text, pool.models), usable);
 		if (fuzzy) return fuzzy;
 	}
 
-	if (request.thinkingSuffix === "none") return { status: "not-found" };
-	const thinking = splitThinkingSuffix(text);
-	if (thinking) {
-		const inner = resolveText(thinking.base, request, pool, usable);
-		if (inner.status === "not-found") return inner;
-		// Only use this thinking level if no warning from inner recursion
-		return { ...inner, thinkingLevel: inner.warning ? undefined : thinking.thinkingLevel };
-	}
-	// Keep an invalid suffix as part of the id and fail, rather than resolve a different model
-	if (request.thinkingSuffix === "strict") return { status: "not-found" };
-	const colonIndex = text.lastIndexOf(":");
-	if (colonIndex === -1) return { status: "not-found" };
-
-	const suffix = text.substring(colonIndex + 1);
-	const inner = resolveText(text.substring(0, colonIndex), request, pool, usable);
-	if (inner.status === "not-found") return inner;
+	const split = splitThinkingSuffix(text, request.thinkingSuffix);
+	if (!split) return undefined;
+	const inner = resolveText(split.base, request, pool, usable);
+	if (!inner) return undefined;
+	if (split.thinkingLevel) return { ...inner, thinkingLevel: inner.warning ? undefined : split.thinkingLevel };
 	return {
 		...inner,
 		thinkingLevel: undefined,
-		warning: `Invalid thinking level "${suffix}" in pattern "${text}". Using default instead.`,
+		warning: `Invalid thinking level "${split.suffix}" in pattern "${text}". Using default instead.`,
 	};
 }
 
@@ -192,53 +183,60 @@ function resolveText(
  */
 function selectReference(
 	text: string,
-	pool: readonly Model<Api>[],
+	pool: ModelPool,
 	fuzzy: boolean,
 	usable: (provider: string) => boolean,
 ): ResolvedOrAmbiguous | undefined {
 	const lowerText = text.toLowerCase();
-	const raw = pool.filter((model) => model.id.toLowerCase() === lowerText);
+	const raw = pool.byId
+		? pool.byId.get(lowerText) ?? []
+		: pool.models.filter((model) => model.id.toLowerCase() === lowerText);
 	const split = splitProviderPrefix(text, pool);
 	let named: Model<Api> | undefined;
 	if (split) {
-		const providerModels = pool.filter((model) => model.provider === split.provider);
-		const lowerModelText = split.modelText.toLowerCase();
-		// The provider's own literal id (OpenRouter's `openrouter/free`) beats its fuzzy matches
+		const id = split.modelText.toLowerCase();
+		const candidates = pool.byId ? pool.byId.get(id) : pool.models;
+		// The provider's own literal id (OpenRouter's `openrouter/free`) beats its fuzzy matches.
 		named =
-			providerModels.find((model) => model.id.toLowerCase() === lowerModelText) ??
-			raw.find((model) => model.provider === split.provider) ??
-			(fuzzy ? bestFuzzyMatch(fuzzyMatches(split.modelText, providerModels)) : undefined);
+			candidates?.find((model) => model.provider === split.provider && model.id.toLowerCase() === id) ??
+			raw.find((model) => model.provider === split.provider);
+		if (!named && fuzzy) {
+			const group = pool.byProvider?.get(split.provider.toLowerCase()) ?? pool.models;
+			named = bestFuzzyMatch(fuzzyMatches(split.modelText, group, split.provider));
+		}
 	}
 
-	const others = raw.filter((model) => model !== named);
-	const candidates = named ? [named, ...others] : others;
-	if (candidates.length === 0) return undefined;
-	if (new Set(candidates.map((model) => model.provider)).size === 1)
-		return { status: "resolved", model: candidates[0] };
-	if (named && usable(named.provider)) return { status: "resolved", model: named };
+	const first = named ?? raw[0];
+	if (!first) return undefined;
+	if (raw.every((model) => model.provider === first.provider) || (named && usable(named.provider))) {
+		return { status: "resolved", model: first };
+	}
+	const others = named ? raw.filter((model) => model !== named) : raw;
 	const usableOthers = others.filter((model) => usable(model.provider));
 	if (usableOthers.length === 1) return { status: "resolved", model: usableOthers[0] };
 	if (usableOthers.length === 0 && named) return { status: "resolved", model: named };
-	return { status: "ambiguous", candidates, usableCount: usableOthers.length };
+	return { status: "ambiguous", candidates: named ? [named, ...others] : others, usableCount: usableOthers.length };
 }
 
-function fuzzyMatches(text: string, models: readonly Model<Api>[]): Model<Api>[] {
+function fuzzyMatches(text: string, models: readonly Model<Api>[], provider?: string): Model<Api>[] {
 	const lowerText = text.toLowerCase();
 	return models.filter(
-		(model) => model.id.toLowerCase().includes(lowerText) || model.name?.toLowerCase().includes(lowerText),
+		(model) =>
+			(provider === undefined || model.provider === provider) &&
+			(model.id.toLowerCase().includes(lowerText) || model.name?.toLowerCase().includes(lowerText)),
 	);
 }
 
 function selectFuzzy(matches: Model<Api>[], usable: (provider: string) => boolean): ResolvedOrAmbiguous | undefined {
 	if (matches.length === 0) return undefined;
-	const multipleProviders = new Set(matches.map((model) => model.provider)).size > 1;
+	const multipleProviders = matches.some((model) => model.provider !== matches[0].provider);
 	const usableMatches = multipleProviders ? matches.filter((model) => usable(model.provider)) : [];
 	const pool = usableMatches.length > 0 ? usableMatches : matches;
 	const best = bestFuzzyMatch(pool);
 	if (!best) return undefined;
 	// The same id on several providers would otherwise be decided by catalog order
 	const tied = pool.filter((model) => model.id === best.id);
-	if (new Set(tied.map((model) => model.provider)).size === 1) return { status: "resolved", model: best };
+	if (tied.every((model) => model.provider === best.provider)) return { status: "resolved", model: best };
 	return {
 		status: "ambiguous",
 		candidates: tied,
@@ -248,12 +246,16 @@ function selectFuzzy(matches: Model<Api>[], usable: (provider: string) => boolea
 
 /** Prefer aliases (`claude-sonnet-4-5`) over dated versions (`claude-sonnet-4-5-20250929`), then the latest. */
 function bestFuzzyMatch(matches: readonly Model<Api>[]): Model<Api> | undefined {
-	const aliases = matches.filter((model) => isAlias(model.id));
-	return [...(aliases.length > 0 ? aliases : matches)].sort((a, b) => b.id.localeCompare(a.id))[0];
-}
-
-function isAlias(id: string): boolean {
-	return id.endsWith("-latest") || !/-\d{8}$/.test(id);
+	let best: Model<Api> | undefined;
+	let bestDated = false;
+	for (const model of matches) {
+		const dated = /-\d{8}$/.test(model.id);
+		if (!best || (dated === bestDated ? model.id.localeCompare(best.id) > 0 : !dated)) {
+			best = model;
+			bestDated = dated;
+		}
+	}
+	return best;
 }
 
 function buildFallbackModel(providerModels: [Model<Api>, ...Model<Api>[]], modelId: string): Model<Api> {
@@ -293,71 +295,55 @@ export function resolveModelScopeFromModels(
 ): ResolveModelScopeResult {
 	const scopedModels: ScopedModel[] = [];
 	const diagnostics: ModelScopeDiagnostic[] = [];
-	const add = (model: Model<Api>, thinkingLevel: ThinkingLevel | undefined) => {
-		if (!scopedModels.some((scoped) => modelsAreEqual(scoped.model, model))) {
-			scopedModels.push({ model, thinkingLevel });
-		}
-	};
-	const noMatch = (pattern: string) =>
-		diagnostics.push({ type: "warning", code: "no-match", message: `No models match pattern "${pattern}"`, pattern });
-	const ambiguous = (pattern: string, candidates: readonly Model<Api>[]) => {
-		const providers = [...new Set(candidates.map((m) => m.provider))].sort((a, b) => a.localeCompare(b));
-		diagnostics.push({
-			type: "warning",
-			code: "ambiguous",
-			message: `Pattern "${pattern}" matches several providers: ${providers.join(", ")}. Use provider/id to choose one.`,
-			pattern,
-		});
-	};
-
+	const pool: ModelPool = { models };
+	// Short scopes are cheaper to scan. Never share indexes across catalog refreshes.
+	if (patterns.length >= 8) {
+		pool.byId = Map.groupBy(models, (model) => model.id.toLowerCase());
+		pool.byProvider = Map.groupBy(models, (model) => model.provider.toLowerCase());
+	}
+	const seen = new Map<string, Set<string>>();
 	for (const pattern of patterns) {
-		// Check if pattern contains glob characters
-		if (pattern.includes("*") || pattern.includes("?") || pattern.includes("[")) {
-			// Extract optional thinking level suffix (e.g., "provider/*:high")
-			const thinking = splitThinkingSuffix(pattern);
-			const globPattern = thinking?.base ?? pattern;
-			const thinkingLevel = thinking?.thinkingLevel;
-
-			// Ids such as `bracketed-model[1m]` are not globs
-			const exact = resolveModelReference(
-				{ text: globPattern, thinkingSuffix: "none", fuzzy: false },
-				models,
-				() => true,
-			);
-			let matches: readonly Model<Api>[] = [];
-			if (exact.status === "resolved") matches = [exact.model];
-			else if (exact.status === "ambiguous") {
-				matches = exact.candidates;
-				ambiguous(pattern, matches);
-			} else {
-				// Match against "provider/modelId" format OR just model ID
-				// This allows "*sonnet*" to match without requiring "anthropic/*sonnet*"
-				matches = models.filter(
-					(m) =>
-						minimatch(`${m.provider}/${m.id}`, globPattern, { nocase: true }) ||
-						minimatch(m.id, globPattern, { nocase: true }),
-				);
-			}
-			if (matches.length === 0) noMatch(pattern);
-			for (const model of matches) add(model, thinkingLevel);
-			continue;
-		}
-
-		const result = resolveModelReference(
-			{ text: pattern, thinkingSuffix: "lenient", fuzzy: true },
-			models,
-			() => true,
-		);
-		if (result.status === "not-found") {
-			noMatch(pattern);
-			continue;
-		}
-		if (result.warning) {
+		// A literal id such as `model[1m]` wins over interpreting it as a glob.
+		const glob = pattern.includes("*") || pattern.includes("?") || pattern.includes("[");
+		const thinking = glob ? splitThinkingSuffix(pattern) : undefined;
+		const base = thinking?.base ?? pattern;
+		const text = base.trim();
+		const result = text
+			? resolveText(text, { fuzzy: !glob, thinkingSuffix: glob ? "none" : "lenient" }, pool, () => true)
+			: undefined;
+		if (result?.warning) {
 			diagnostics.push({ type: "warning", code: "invalid-thinking-level", message: result.warning, pattern });
 		}
-		if (result.status === "ambiguous") ambiguous(pattern, result.candidates);
-		const matches = result.status === "resolved" ? [result.model] : result.candidates;
-		for (const model of matches) add(model, result.thinkingLevel);
+		let matches: Model<Api>[] = [];
+		if (result?.status === "resolved") matches = [result.model];
+		else if (result?.status === "ambiguous") {
+			matches = result.candidates;
+			const providers = [...new Set(matches.map((m) => m.provider))].sort((a, b) => a.localeCompare(b));
+			diagnostics.push({
+				type: "warning",
+				code: "ambiguous",
+				message: `Pattern "${pattern}" matches several providers: ${providers.join(", ")}. Use provider/id to choose one.`,
+				pattern,
+			});
+		} else if (glob && models.length) {
+			const matcher = compileGlob(base, { nocase: true });
+			matches = models.filter((m) => matcher.match(`${m.provider}/${m.id}`) || matcher.match(m.id));
+		}
+		if (!matches.length) {
+			diagnostics.push({ type: "warning", code: "no-match", message: `No models match pattern "${pattern}"`, pattern });
+		}
+		for (const model of matches) {
+			// First match fixes order and thinking level. Both provider and id can contain slashes.
+			const key = `${getModelType(model)}:${model.provider}`;
+			let ids = seen.get(key);
+			if (!ids) {
+				ids = new Set();
+				seen.set(key, ids);
+			}
+			if (ids.has(model.id)) continue;
+			ids.add(model.id);
+			scopedModels.push({ model, thinkingLevel: thinking?.thinkingLevel ?? result?.thinkingLevel });
+		}
 	}
 
 	return { scopedModels, diagnostics };
@@ -421,7 +407,7 @@ export function resolveCliModel(options: {
 
 	// Important: use *all* models here, not just models with pre-configured auth.
 	// This allows "--api-key" to be used for first-time setup.
-	const models = [...modelRuntime.getModels()];
+	const models = modelRuntime.getModels();
 	if (models.length === 0) {
 		return {
 			model: undefined,
@@ -430,9 +416,8 @@ export function resolveCliModel(options: {
 		};
 	}
 
-	const provider = cliProvider
-		? models.find((m) => m.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
-		: undefined;
+	const providerId = cliProvider?.toLowerCase();
+	const provider = providerId ? models.find((model) => model.provider.toLowerCase() === providerId)?.provider : undefined;
 	if (cliProvider && !provider) {
 		return {
 			model: undefined,
@@ -522,53 +507,30 @@ export async function findInitialModel(options: {
 		modelRuntime,
 	} = options;
 
-	let model: Model<Api> | undefined;
-	let thinkingLevel: ThinkingLevel = DEFAULT_THINKING_LEVEL;
-
-	// 1. Use first model from scoped models (skip if continuing/resuming)
-	if (scopedModels.length > 0 && !isContinuing) {
-		const scopedModel = scopedModels[0];
-		const perModel = modelThinkingLevels?.[`${scopedModel.model.provider}/${scopedModel.model.id}`];
+	const scoped = !isContinuing ? scopedModels[0] : undefined;
+	if (scoped) {
+		const { model } = scoped;
+		const perModel = modelThinkingLevels?.[`${model.provider}/${model.id}`];
 		return {
-			model: scopedModel.model,
-			thinkingLevel: scopedModel.thinkingLevel ?? perModel ?? defaultThinkingLevel ?? DEFAULT_THINKING_LEVEL,
+			model,
+			thinkingLevel: scoped.thinkingLevel ?? perModel ?? defaultThinkingLevel ?? DEFAULT_THINKING_LEVEL,
 			fallbackMessage: undefined,
 		};
 	}
 
-	// 2. Try saved default from settings if auth is configured.
 	if (defaultProvider && defaultModelId) {
-		const found = modelRuntime.getModel(defaultProvider, defaultModelId);
-		if (found && modelRuntime.hasConfiguredAuth(found.provider)) {
-			model = found;
+		const model = modelRuntime.getModel(defaultProvider, defaultModelId);
+		if (model && modelRuntime.hasConfiguredAuth(model.provider)) {
 			const perModel = modelThinkingLevels?.[`${defaultProvider}/${defaultModelId}`];
-			if (perModel) {
-				thinkingLevel = perModel;
-			} else if (defaultThinkingLevel) {
-				thinkingLevel = defaultThinkingLevel;
-			}
-			return { model, thinkingLevel, fallbackMessage: undefined };
+			return { model, thinkingLevel: perModel || defaultThinkingLevel || DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
 		}
 	}
 
-	// 3. Try first available model with valid API key
-	const availableModels = [...modelRuntime.getAvailableSnapshot()];
-
-	if (availableModels.length > 0) {
-		// Try to find a default model from known providers
-		for (const provider of Object.keys(defaultModelPerProvider) as KnownProvider[]) {
-			const defaultId = defaultModelPerProvider[provider];
-			const match = availableModels.find((m) => m.provider === provider && m.id === defaultId);
-			if (match) {
-				return { model: match, thinkingLevel: DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
-			}
-		}
-
-		// If no default found, use first available
-		return { model: availableModels[0], thinkingLevel: DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
+	const available = modelRuntime.getAvailableSnapshot();
+	for (const [provider, id] of Object.entries(defaultModelPerProvider)) {
+		const model = available.find((m) => m.provider === provider && m.id === id);
+		if (model) return { model, thinkingLevel: DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
 	}
-
-	// 4. No model found
-	return { model: undefined, thinkingLevel: DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
+	return { model: available[0], thinkingLevel: DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
 }
 

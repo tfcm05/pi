@@ -9,7 +9,15 @@
 
 import { Container, Spacer, Text } from "pi-tui/dist/runtime.js";
 import type { ToolDefinition } from "../../core/extensions/contract/types.ts";
-import { getTextOutput, replaceTabs, startToolTimer, str, toolTimerText } from "../../tools/renderers/render-utils.ts";
+import {
+	appendToolOutput,
+	getTextOutput,
+	moreLinesHint,
+	replaceTabs,
+	startToolTimer,
+	str,
+	toolTimerText,
+} from "../../tools/renderers/render-utils.ts";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import { VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
 import type { Theme } from "../../ui-kit/theme/theme-access.ts";
@@ -18,7 +26,6 @@ import type { CodemodeNestedCall, CodemodeToolDetails } from "./details.ts";
 
 const CODE_PREVIEW_LINES = 10;
 const CALL_PREVIEW_COUNT = 8;
-const OUTPUT_PREVIEW_LINES = 5;
 const COLLAPSED_ARGS_CHARS = 80;
 const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/;
 
@@ -26,10 +33,6 @@ const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOut
 interface CodemodeRenderState {
 	// Progress, timer ticks and expanding redraw the call, so the row keeps the script's highlighting.
 	scriptHighlighter?: CodeHighlighter;
-}
-
-function expandHint(theme: Theme, hidden: number, noun: string): string {
-	return `${theme.fg("muted", `... (${hidden} more ${noun},`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
 }
 
 function formatDuration(ms: number | undefined): string {
@@ -98,7 +101,7 @@ export const codemodeRenderers: Pick<
 							text: highlighted,
 							maxVisualLines: CODE_PREVIEW_LINES,
 							keep: "start",
-							formatHint: (hidden) => expandHint(theme, hidden, "lines"),
+							formatHint: (hidden) => moreLinesHint(hidden, theme),
 						}),
 			);
 		}
@@ -129,34 +132,15 @@ export const codemodeRenderers: Pick<
 
 		// Drop the "Script completed\nWall time ...\nOutput:\n" header. Rejected input (invalid options)
 		// has no header.
-		const [first, ...rest] = result.content;
-		const hasHeader = first?.type === "text" && SCRIPT_HEADER.test(first.text);
-		const output = options.isPartial
-			? ""
-			: getTextOutput({ ...result, content: hasHeader ? rest : result.content }, context.showImages).trim();
-		if (output) {
-			const color = context.isError ? "error" : "toolOutput";
-			const styled = replaceTabs(output)
-				.split("\n")
-				.map((line) => theme.fg(color, line))
-				.join("\n");
-			component.addChild(new Spacer(1));
-			if (options.expanded) {
-				component.addChild(new Text(styled, 0, 0));
-			} else {
-				// Limit wrapped lines, not logical ones: script output is often one long JSON line.
-				component.addChild(
-					new VisualLinePreview({
-						text: styled,
-						maxVisualLines: OUTPUT_PREVIEW_LINES,
-						keep: "start",
-						formatHint: (hidden) => expandHint(theme, hidden, "lines"),
-					}),
-				);
-				// The collapsed preview hides the truncation notice at the end, so name the file here.
-				const fullOutputPath = result.details?.fullOutputPath;
-				if (fullOutputPath) component.addChild(new Text(theme.fg("muted", `Full output: ${fullOutputPath}`), 0, 0));
-			}
+		if (!options.isPartial) {
+			const first = result.content[0];
+			const hasHeader = first?.type === "text" && SCRIPT_HEADER.test(first.text);
+			const content = hasHeader ? result.content.slice(1) : result.content;
+			appendToolOutput(component, getTextOutput({ content }, context.showImages).trim(), theme, {
+				expanded: options.expanded,
+				isError: context.isError,
+				fullOutputPath: result.details?.fullOutputPath,
+			});
 		}
 		if (timerText) {
 			component.addChild(new Spacer(1));

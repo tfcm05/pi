@@ -1,13 +1,15 @@
-import { readdir as fsReaddir, stat as fsStat } from "node:fs/promises";
-import nodePath from "path";
-import { type Static, Type } from "typebox";
+import { constants, type Dirent } from "node:fs";
+import { access, readdir, stat } from "node:fs/promises";
+import { join } from "node:path";
 import type { AgentTool } from "pi-agent-core";
-import type { ToolDefinition, ToolExecutionContext } from "../tool-protocol.ts";
-import { pathExists, resolveToCwd } from "./path-utils.ts";
+import * as Type from "typebox";
+import { FileListOutput } from "../output-accumulator.ts";
 import { lsRenderers } from "../renderers/ls.ts";
-import { wrapToolDefinition } from "../tool-definition-wrapper.ts";
-import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "../truncate.ts";
 import type { LsToolDetails } from "../renderers/tool-details.ts";
+import { wrapToolDefinition } from "../tool-definition-wrapper.ts";
+import type { ToolDefinition } from "../tool-protocol.ts";
+import { DEFAULT_MAX_BYTES } from "../truncate.ts";
+import { pathExists, resolveToCwd, runFileOperation } from "./path-utils.ts";
 export type { LsToolDetails };
 
 const lsSchema = Type.Object({
@@ -20,7 +22,7 @@ export const lsToolSystemPromptContribution = {
 	guidelines: [],
 } as const;
 
-export type LsToolInput = Static<typeof lsSchema>;
+export type LsToolInput = Type.Static<typeof lsSchema>;
 
 const DEFAULT_LIMIT = 500;
 
@@ -37,131 +39,84 @@ export interface LsOperations {
 	readdir: (absolutePath: string) => Promise<string[]> | string[];
 }
 
-const defaultLsOperations: LsOperations = {
-	exists: pathExists,
-	stat: fsStat,
-	readdir: fsReaddir,
-};
-
 export interface LsToolOptions {
 	/** Custom operations for directory listing. Default: local filesystem */
 	operations?: LsOperations;
 }
 
+const localLsOperations = {
+	exists: pathExists,
+	stat,
+	async readdir(dir: string) {
+		const entries = await readdir(dir, { withFileTypes: true });
+		// A readable but unsearchable directory used to fail every entry's stat.
+		try {
+			await access(dir, constants.X_OK);
+			return entries;
+		} catch {
+			return [];
+		}
+	},
+};
+
 export function createLsToolDefinition(
 	cwd: string,
 	options?: LsToolOptions,
 ): ToolDefinition<typeof lsSchema, LsToolDetails | undefined> {
-	const ops = options?.operations ?? defaultLsOperations;
+	const ops = options?.operations ?? localLsOperations;
 	return {
 		name: "ls",
 		label: "ls",
 		description: `List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to ${DEFAULT_LIMIT} entries or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`,
 		promptSnippet: lsToolSystemPromptContribution.snippet,
 		parameters: lsSchema,
-		async execute(
-			_toolCallId,
-			{ path, limit }: { path?: string; limit?: number },
-			signal?: AbortSignal,
-			_onUpdate?,
-			ctx?: ToolExecutionContext,
-		) {
-			return new Promise((resolve, reject) => {
-				if (signal?.aborted) {
-					reject(new Error("Operation aborted"));
-					return;
+		async execute(_toolCallId, { path, limit }, signal, _onUpdate, ctx) {
+			return runFileOperation(signal, async () => {
+				const dirPath = resolveToCwd(path || ".", ctx?.cwd || cwd);
+				const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
+				if (!(await ops.exists(dirPath))) throw new Error(`Path not found: ${dirPath}`);
+				signal?.throwIfAborted();
+				const dir = await ops.stat(dirPath);
+				if (!dir.isDirectory()) throw new Error(`Not a directory: ${dirPath}`);
+				signal?.throwIfAborted();
+				let entries: string[] | Dirent[];
+				try {
+					entries = await ops.readdir(dirPath);
+				} catch (error) {
+					throw new Error(`Cannot read directory: ${error instanceof Error ? error.message : String(error)}`);
 				}
-
-				const onAbort = () => reject(new Error("Operation aborted"));
-				signal?.addEventListener("abort", onAbort, { once: true });
-
-				(async () => {
-					try {
-						const dirPath = resolveToCwd(path || ".", ctx?.cwd || cwd);
-						// A limit of 0 would list nothing and report "(empty directory)", so it means 1.
-						const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
-
-						// Check if path exists.
-						if (!(await ops.exists(dirPath))) {
-							reject(new Error(`Path not found: ${dirPath}`));
-							return;
-						}
-
-						// Check if path is a directory.
-						const stat = await ops.stat(dirPath);
-						if (!stat.isDirectory()) {
-							reject(new Error(`Not a directory: ${dirPath}`));
-							return;
-						}
-
-						// Read directory entries.
-						let entries: string[];
-						try {
-							entries = await ops.readdir(dirPath);
-						} catch (e: any) {
-							reject(new Error(`Cannot read directory: ${e.message}`));
-							return;
-						}
-
-						// Sort alphabetically, case-insensitive.
-						entries.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
-
-						// Format entries with directory indicators.
-						const results: string[] = [];
-						let entryLimitReached = false;
-						for (const entry of entries) {
-							if (results.length >= effectiveLimit) {
-								entryLimitReached = true;
-								break;
-							}
-
-							const fullPath = nodePath.join(dirPath, entry);
-							let suffix = "";
-							try {
-								const entryStat = await ops.stat(fullPath);
-								if (entryStat.isDirectory()) suffix = "/";
-							} catch {
-								// Skip entries we cannot stat.
-								continue;
-							}
-							results.push(entry + suffix);
-						}
-
-						signal?.removeEventListener("abort", onAbort);
-
-						if (results.length === 0) {
-							resolve({ content: [{ type: "text", text: "(empty directory)" }], details: undefined });
-							return;
-						}
-
-						const rawOutput = results.join("\n");
-						// Apply byte truncation. There is no separate line limit because entry count is already capped.
-						const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
-						let output = truncation.content;
-						const details: LsToolDetails = {};
-						// Build actionable notices for truncation and entry limits.
-						const notices: string[] = [];
-						if (entryLimitReached) {
-							notices.push(`${effectiveLimit} entries limit reached. Use limit=${effectiveLimit * 2} for more`);
-							details.entryLimitReached = effectiveLimit;
-						}
-						if (truncation.truncated) {
-							notices.push(`${formatSize(DEFAULT_MAX_BYTES)} limit reached`);
-							details.truncation = truncation;
-						}
-						if (notices.length > 0) {
-							output += `\n\n[${notices.join(". ")}]`;
-						}
-
-						resolve({
-							content: [{ type: "text", text: output }],
-							details: Object.keys(details).length > 0 ? details : undefined,
-						});
-					} catch (e: any) {
-						signal?.removeEventListener("abort", onAbort);
-						reject(e);
+				signal?.throwIfAborted();
+				const sorted = entries.map((entry) => {
+					const name = typeof entry === "string" ? entry : entry.name;
+					return { entry, name, key: name.toLowerCase() };
+				});
+				sorted.sort((a, b) => a.key.localeCompare(b.key));
+				const output = new FileListOutput();
+				const details: LsToolDetails = {};
+				for (const { entry, name } of sorted) {
+					signal?.throwIfAborted();
+					if (output.count >= effectiveLimit) {
+						details.entryLimitReached = effectiveLimit;
+						break;
 					}
-				})();
+					// Follow symlinks and verify names that may not have round-tripped through UTF-8.
+					let directory: boolean;
+					if (typeof entry !== "string" && !entry.isSymbolicLink() && !name.includes("\ufffd")) {
+						directory = entry.isDirectory();
+					} else {
+						const fullPath = join(dirPath, name);
+						try {
+							directory = (await ops.stat(fullPath)).isDirectory();
+						} catch {
+							continue;
+						}
+					}
+					output.pushPath(directory ? `${name}/` : name);
+				}
+				const notice = details.entryLimitReached
+					? `${effectiveLimit} entries limit reached. Use limit=${effectiveLimit * 2} for more`
+					: undefined;
+				return output.result("(empty directory)", details, notice);
 			});
 		},
 		...lsRenderers,

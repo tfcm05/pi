@@ -73,13 +73,40 @@ export function findModelSource(path: SessionEntry[]): SessionEntry | undefined 
 	return path.findLast((entry) => entry.type === "model_change" || (entry.type === "message" && entry.message.role === "assistant"));
 }
 
-/** The index stores roles, not model IDs. Read at most one extra row for the setting, never for the prompt. */
-export function entriesForHydration(leafId: string, byId: Map<string, SessionEntry>): SessionEntry[] {
-	const path = resolveSessionPath(leafId, byId);
-	const entries = selectContextEntries(path);
-	if (entries !== path) {
-		const source = findModelSource(path);
-		if (source?.type === "message" && !("model" in source.message) && !entries.includes(source)) entries.push(source);
+/** Route using the JSONL, not the sidecar's accounting metadata. At most one extra row per cut. */
+export function entriesForHydration(path: SessionEntry[]) {
+	const context = selectContextEntries(path);
+	const source = context === path ? undefined : findModelSource(path);
+	const modelSource = source?.type === "message" && !("api" in source.message) && !context.includes(source) ? source : undefined;
+	return { context, modelSource };
+}
+
+/** Strip heavy payloads while preserving the same accounting fields on open and after a live cut. */
+export function stripColdEntry(entry: SessionEntry): SessionEntry {
+	switch (entry.type) {
+		case "message": {
+			const { message } = entry;
+			if (message.role === "bashExecution") return { ...entry, message: { ...message, output: "" } };
+			if (message.role === "branchSummary" || message.role === "compactionSummary") {
+				return { ...entry, message: { ...message, summary: "" } };
+			}
+			if (
+				message.role === "user" || message.role === "assistant" || message.role === "toolResult" ||
+				message.role === "system" || message.role === "custom"
+			) {
+				return { ...entry, message: { ...message, content: [] } };
+			}
+			return entry;
+		}
+		case "custom":
+			return { ...entry, data: undefined };
+		case "custom_message":
+			return { ...entry, content: typeof entry.content === "string" ? "" : [], details: undefined };
+		case "branch_summary":
+			return { ...entry, summary: "", details: undefined };
+		case "compaction":
+			return { ...entry, summary: "", details: undefined, systemMessage: undefined };
+		default:
+			return entry;
 	}
-	return entries;
 }

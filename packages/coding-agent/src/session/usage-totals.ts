@@ -1,6 +1,12 @@
 import type { Usage } from "pi-ai";
 import type { SessionEntry } from "../shared/schema/session-entry.ts";
-import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../shared/view/usage-totals.ts";
+import {
+	advanceCacheScanPrev,
+	detectCacheMissFromPrev,
+	type CacheScanPrev,
+	type CacheWasteTotals,
+	type ModelPriceSource,
+} from "../models/observability/cache-stats.ts";
 
 // Aggregation primitives live in shared/ so persistence can maintain footer stats
 // without a persistence→session layer edge. Re-exported here for existing callers.
@@ -36,41 +42,45 @@ export interface UsageCostBreakdownEntry {
 	tokens: number;
 }
 
-/** Group model-attributed usage by model and all other usage into a separate bucket. */
-export function getUsageCostBreakdown(entries: SessionEntry[]): UsageCostBreakdownEntry[] {
-	const totalsByKey = new Map<string, UsageTotals>();
-
+/** One /session snapshot. Price misses against the live catalog without building a transcript notice map. */
+export function getSessionCostReport(entries: readonly SessionEntry[], models: ModelPriceSource) {
+	const costs = new Map<string, UsageCostBreakdownEntry>();
+	const cacheWaste: CacheWasteTotals = { missedTokens: 0, missedCost: 0, missCount: 0 };
+	let prev: CacheScanPrev;
 	for (const entry of entries) {
-		let key: string | undefined;
+		let key = "Tools/summaries";
 		let usage: Usage | undefined;
 		if (entry.type === "message" && entry.message.role === "assistant") {
-			key = `${entry.message.provider}/${entry.message.responseModel ?? entry.message.model}`;
-			usage = entry.message.usage;
+			const { message } = entry;
+			const miss = detectCacheMissFromPrev(prev, message, models);
+			if (miss) {
+				cacheWaste.missedTokens += miss.missedTokens;
+				cacheWaste.missedCost += miss.missedCost;
+				cacheWaste.missCount++;
+			}
+			key = `${message.provider}/${message.responseModel ?? message.model}`;
+			usage = message.usage;
 		} else if (entry.type === "usage") {
 			key = `${entry.provider}/${entry.model}`;
 			usage = entry.usage;
-		} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
-			key = "Tools/summaries";
+		} else if (entry.type === "message" && entry.message.role === "toolResult") {
 			usage = entry.message.usage;
-		} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-			key = "Tools/summaries";
+		} else if (entry.type === "branch_summary" || entry.type === "compaction") {
 			usage = entry.usage;
 		}
-		if (!key || !usage) continue;
-
-		let totals = totalsByKey.get(key);
-		if (!totals) {
-			totals = createUsageTotals();
-			totalsByKey.set(key, totals);
+		// A cut resets the prompt even when it has no billable usage.
+		prev = advanceCacheScanPrev(prev, entry);
+		if (!usage) continue;
+		let bucket = costs.get(key);
+		if (!bucket) {
+			bucket = { key, cost: 0, tokens: 0 };
+			costs.set(key, bucket);
 		}
-		addUsageToTotals(totals, usage);
+		bucket.cost += usage.cost.total;
+		bucket.tokens += usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 	}
-
-	return Array.from(totalsByKey, ([key, totals]) => ({
-		key,
-		cost: totals.cost,
-		tokens: totals.input + totals.output + totals.cacheRead + totals.cacheWrite,
-	}))
+	const usageBreakdown = [...costs.values()]
 		.filter((entry) => entry.cost > 0 || entry.tokens > 0)
 		.sort((a, b) => b.cost - a.cost);
+	return { cacheWaste, usageBreakdown };
 }

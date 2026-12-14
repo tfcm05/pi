@@ -1,7 +1,6 @@
 /** Reversible, scope-local suspension of all resources from a configured package. */
-import { type PackageSource } from "../../../shared/settings/settings-schema.ts";
-import { SettingsManager } from "../../../settings/settings-manager.ts";
-import { type Scope, type State } from "../types/index.ts";
+import { type PackageSource, SettingsManager } from "../../../settings/settings-manager.ts";
+import type { Scope, State } from "../types/index.ts";
 import { getAgentDir } from "../utils/pi-paths.ts";
 import { throwIfSettingsErrors } from "../utils/settings-errors.ts";
 import { invalidatePackageCatalog } from "./catalog.ts";

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -99,4 +99,39 @@ test("help drains every extension flag even with a slow reader", { timeout: 20_0
 	for await (const chunk of child.stdout.setEncoding("utf8")) output += chunk;
 	assert.equal((await closed)[0], 0, stderr);
 	assert.equal(Array.from(output.matchAll(/^\s+--slow-\d+\s+/gm)).length, 1600, stderr);
+});
+
+test("positional help respects project trust and shows only the enabled extension flags", (t) => {
+	const options = isolated(t);
+	const local = join(options.cwd, ".pi", "extensions");
+	mkdirSync(local, { recursive: true });
+	writeFileSync(join(local, "project.ts"), `export default pi => pi.registerFlag("local-only", { type: "boolean" });`);
+	for (const decision of ["--no-approve", "--approve"]) {
+		const result = spawnSync(process.execPath, ["--import", resolver, cli, "message", "--help", decision], {
+			...options, encoding: "utf8", timeout: 15_000,
+		});
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stdout.includes("--local-only"), decision === "--approve");
+	}
+});
+
+test("a remote prefix asks before forking and --fork rejects an existing local target", (t) => {
+	const options = isolated(t);
+	const dir = join(options.cwd, "sessions");
+	mkdirSync(dir);
+	for (const [id, cwd] of [["target", options.cwd], ["remote-session", dir]]) {
+		writeFileSync(join(dir, `${id}.jsonl`), JSON.stringify({ type: "session", version: 3, id, cwd }));
+	}
+	const args = ["--import", resolver, cli, "--session-dir", dir];
+	const result = spawnSync(process.execPath, [...args, "--session", "remote"], {
+		...options, input: "n\n", encoding: "utf8", timeout: 15_000,
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stderr + result.stdout, /Fork this session into current directory\?/);
+	const conflict = spawnSync(process.execPath, [...args, "--fork", "remote", "--session-id", "target"], {
+		...options, encoding: "utf8", timeout: 15_000,
+	});
+	assert.equal(conflict.status, 1);
+	assert.match(conflict.stderr, /Session already exists with id 'target'/);
+	assert.deepEqual(readdirSync(dir).sort(), ["remote-session.jsonl", "target.jsonl"]);
 });

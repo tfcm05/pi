@@ -14,7 +14,7 @@ import { createEventBus, type EventBus } from "../../../utils/event-bus.ts";
 import type { ExecOptions } from "../../../utils/process/exec.ts";
 import { execCommand } from "../../../utils/process/exec.ts";
 import { type McpServerConfig, McpServerRegistry, mcpNamespace, validateMcpServerConfig } from "../../../shared/view/mcp-servers.ts";
-import { readPiManifest, resolveExtensionEntries } from "../../../packages/pi-manifest.ts";
+import { resolveExtensionEntries } from "../../../packages/pi-manifest.ts";
 import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../../../shared/view/source-info.ts";
 import { time } from "../../../utils/process/timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../../../models/routing/virtual-models.ts";
@@ -643,8 +643,19 @@ function evaluateJitiModule(
 
 async function loadExtensionModule(extensionPath: string): Promise<ExtensionFactory | undefined> {
 	extensionHostState.onFileLoad?.();
-	const file = canonicalizePath(extensionPath);
-	const virtualModules = usesEmbeddedModules || isTypeScriptSourceRuntime ? await getVirtualModules() : undefined;
+	let target: string | undefined;
+	if (!isBunBinary && process.env.PI_EXTENSION_CACHE !== "0") {
+		try {
+			target = fs.realpathSync.native(extensionPath);
+		} catch {
+			// Only existing files have a cache identity. Let jiti resolve other specifiers.
+		}
+	}
+	const file = target ?? canonicalizePath(extensionPath);
+	const [virtualModules, cache] = await Promise.all([
+		usesEmbeddedModules || isTypeScriptSourceRuntime ? getVirtualModules() : undefined,
+		target ? getModuleCache() : undefined,
+	]);
 	const aliases = virtualModules ? undefined : getAliases();
 	const resolutionOptions = usesEmbeddedModules
 		? { virtualModules, tryNative: false }
@@ -652,9 +663,8 @@ async function loadExtensionModule(extensionPath: string): Promise<ExtensionFact
 			? { virtualModules, tsconfigPaths: true }
 			: { alias: aliases };
 	const jitiOptions = { moduleCache: false, ...resolutionOptions };
-	if (!isBunBinary && process.env.PI_EXTENSION_CACHE !== "0") {
-		const { importExtensionModuleWithCache } = await getModuleCache();
-		const cached = await importExtensionModuleWithCache(file, {
+	if (cache) {
+		const cached = await cache.importExtensionModuleWithCache(file, {
 			aliases,
 			virtualModules,
 			// A computed dependency can first reveal its format after the factory
@@ -723,31 +733,6 @@ async function initializeExtension(
 	return extension;
 }
 
-async function loadExtension(
-	extensionPath: string,
-	cwd: string,
-	eventBus: EventBus,
-	runtime: ExtensionRuntime,
-	factories: Map<string, ExtensionFactory>,
-): Promise<{ extension: Extension | null; error: string | null }> {
-	const resolvedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
-
-	try {
-		const factory = factories.get(resolvedPath) ?? (await loadExtensionModule(resolvedPath));
-		time(`${extensionPath} module import`, "extensions");
-		if (!factory) {
-			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
-		}
-		factories.set(resolvedPath, factory);
-		const extension = await initializeExtension(factory, extensionPath, resolvedPath, cwd, eventBus, runtime);
-
-		return { extension, error: null };
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		return { extension: null, error: `Failed to load extension: ${message}` };
-	}
-}
-
 /**
  * Create an Extension from an inline factory function.
  */
@@ -771,62 +756,34 @@ export async function loadExtensionsCached(
 ): Promise<LoadExtensionsResult> {
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
-	const warnings: Array<{ path: string; warning: string }> = [];
 	const factories = new Map<string, ExtensionFactory>();
 	const resolvedCwd = resolvePath(cwd);
 	const resolvedEventBus = eventBus ?? createEventBus();
 	const resolvedRuntime = runtime ?? createExtensionRuntime();
 
 	for (const extPath of paths) {
-		const { extension, error } = await loadExtension(
-			extPath,
-			resolvedCwd,
-			resolvedEventBus,
-			resolvedRuntime,
-			factories,
-		);
-
-		if (error) {
-			errors.push({ path: extPath, error });
-			continue;
-		}
-
-		if (extension) {
-			extensions.push(extension);
+		const resolvedPath = resolvePath(extPath, resolvedCwd, { normalizeUnicodeSpaces: true });
+		try {
+			const factory = factories.get(resolvedPath) ?? (await loadExtensionModule(resolvedPath));
+			time(`${extPath} module import`, "extensions");
+			if (!factory) {
+				errors.push({ path: extPath, error: `Extension does not export a valid factory function: ${extPath}` });
+				continue;
+			}
+			factories.set(resolvedPath, factory);
+			extensions.push(
+				await initializeExtension(factory, extPath, resolvedPath, resolvedCwd, resolvedEventBus, resolvedRuntime),
+			);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			errors.push({ path: extPath, error: `Failed to load extension: ${message}` });
 		}
 	}
 
-	return {
-		extensions,
-		errors,
-		warnings,
-		runtime: resolvedRuntime,
-	};
+	return { extensions, errors, warnings: [], runtime: resolvedRuntime };
 }
 
-function isExtensionFile(name: string): boolean {
-	return name.endsWith(".ts") || name.endsWith(".js");
-}
-
-/**
- * Resolve extension entry points from a directory.
- *
- * Checks for:
- * 1. package.json with "pi.extensions" field -> returns declared paths
- * 2. index.ts or index.js -> returns the index file
- *
- * Returns resolved paths or null if no entry points found.
- */
-/**
- * Discover extensions in a directory.
- *
- * Discovery rules:
- * 1. Direct files: `extensions/*.ts` or `*.js` → load
- * 2. Subdirectory with index: `extensions/* /index.ts` or `index.js` → load
- * 3. Subdirectory with package.json: `extensions/* /package.json` with "pi" field → load what it declares
- *
- * No recursion beyond one level. Complex packages must use package.json manifest.
- */
+/** Discover loose scripts and package entries one level below the extension directory. */
 function discoverExtensionsInDir(dir: string): string[] {
 	if (!fs.existsSync(dir)) {
 		return [];
@@ -840,13 +797,12 @@ function discoverExtensionsInDir(dir: string): string[] {
 		for (const entry of entries) {
 			const entryPath = path.join(dir, entry.name);
 
-			// 1. Direct files: *.ts or *.js
-			if ((entry.isFile() || entry.isSymbolicLink()) && isExtensionFile(entry.name)) {
+			const script = entry.name.endsWith(".ts") || entry.name.endsWith(".js");
+			if (script && (entry.isFile() || entry.isSymbolicLink())) {
 				discovered.push(entryPath);
 				continue;
 			}
 
-			// 2 & 3. Subdirectories
 			if (entry.isDirectory() || entry.isSymbolicLink()) {
 				const entries = resolveExtensionEntries(entryPath);
 				if (entries) {

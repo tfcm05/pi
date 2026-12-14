@@ -1,8 +1,15 @@
-import { type Static, Type } from "typebox";
+import * as Type from "typebox";
+import {
+	deferSessionHistory,
+	getResidentBranch,
+	getResidentEntries,
+	hydrateSessionEntries,
+	hydrateSessionMessages,
+	type SessionManager,
+} from "../persistence/session-manager.ts";
 import type { SessionEntry } from "../shared/schema/session-entry.ts";
-import { buildCorpus } from "./recall-entries.ts";
 import { normalizeToolParams, parseToolRequest, type RecallRequest } from "./recall-request.ts";
-import { RECENT_COUNT, runRecall, SEARCH_PAGE_SIZE, type RecallContext, type RecallPagingHints } from "./recall-run.ts";
+import { type RecallContext, type RecallPagingHints, runRecall, SEARCH_PAGE_SIZE } from "./recall-run.ts";
 import type { ToolDefinition } from "./tool-protocol.ts";
 
 const recallSchema = Type.Object({
@@ -39,94 +46,6 @@ const recallSchema = Type.Object({
 	),
 });
 
-export interface RecallToolOptions {
-	/** Session entries in file order; a summary's references index into this array. */
-	getEntries: () => readonly SessionEntry[];
-	/** Re-read one cold stub so recall can search or expand its original body. */
-	hydrateEntry?: (id: string) => SessionEntry | undefined;
-	/** Re-read every cold stub in one pass, when a search must scan the whole session. */
-	hydrateAll?: () => void;
-	getCwd: () => string;
-	/** Entry ids on the active path, when the session can tell. */
-	getLineageIds?: () => readonly string[] | undefined;
-	/** Positions of the turn in progress, which the model already has in context. */
-	getCurrentTurnIndices?: () => readonly number[] | undefined;
-}
-
-const idAt = (entries: readonly SessionEntry[], index: number): string | undefined =>
-	index >= 0 && index < entries.length ? entries[index]?.id : undefined;
-
-/** Entry ids whose bodies this request will read. Stubs keep type and role, so the set can be chosen before hydrate. */
-function idsToHydrateForRecall(
-	entries: readonly SessionEntry[],
-	request: RecallRequest,
-	options: RecallToolOptions,
-): string[] {
-	const action = request.action;
-	const scopedIds = (): string[] => {
-		if (request.scope === "lineage") {
-			const lineage = options.getLineageIds?.();
-			if (lineage && lineage.length > 0) return [...lineage];
-		}
-		return entries.map((entry) => entry.id);
-	};
-
-	switch (action.kind) {
-		case "expand": {
-			const ids: string[] = [];
-			for (const index of action.indices) {
-				const id = idAt(entries, index);
-				if (id) ids.push(id);
-				for (let i = index + 1; i < entries.length; i++) {
-					const entry = entries[i];
-					if (entry?.type !== "message" || entry.message.role !== "toolResult") break;
-					ids.push(entry.id);
-				}
-			}
-			return ids;
-		}
-		case "range": {
-			const ids: string[] = [];
-			const start = Math.max(0, action.from);
-			const end = Math.min(entries.length - 1, action.to);
-			for (let i = start; i <= end; i++) {
-				const id = entries[i]?.id;
-				if (id) ids.push(id);
-			}
-			return ids;
-		}
-		case "drill": {
-			const id = idAt(entries, action.target.index);
-			return id ? [id] : [];
-		}
-		case "recent":
-			return scopedIds().slice(-RECENT_COUNT);
-		case "touched":
-			return scopedIds();
-		case "search":
-			return entries.map((entry) => entry.id);
-	}
-}
-
-function hydrateRecallEntries(
-	options: RecallToolOptions,
-	entries: readonly SessionEntry[],
-	request: RecallRequest,
-): void {
-	if (!options.hydrateEntry && !options.hydrateAll) return;
-	const ids = [...new Set(idsToHydrateForRecall(entries, request, options))];
-	if (ids.length === 0) return;
-	if (options.hydrateAll && ids.length >= entries.length) {
-		options.hydrateAll();
-		return;
-	}
-	if (options.hydrateEntry) {
-		for (const id of ids) options.hydrateEntry(id);
-		return;
-	}
-	options.hydrateAll?.();
-}
-
 const HINTS: RecallPagingHints = {
 	outOfRange: (totalPages, truncated) =>
 		truncated ? `Use a page from 1 to ${totalPages}.` : `Use a page from 1 to ${totalPages}, or narrow the query.`,
@@ -135,26 +54,52 @@ const HINTS: RecallPagingHints = {
 		`\n\n--- Around a hit: range:[${Math.max(0, index - 3)}, ${index + 3}]; in full: expand:[${index}]${scope === "all" ? " scope:'all'" : ""} ---`,
 };
 
-const contextOf = (options: RecallToolOptions, entries: readonly SessionEntry[]): RecallContext => {
-	const positionById = new Map(entries.map((entry, index) => [entry.id, index]));
-	const lineageIds = options.getLineageIds?.();
-	const lineage = lineageIds
-		? new Set(lineageIds.flatMap((id) => (positionById.has(id) ? [positionById.get(id) as number] : [])))
-		: undefined;
-	const turn = options.getCurrentTurnIndices?.();
-	return {
-		entries,
-		cwd: options.getCwd(),
-		...(lineage && { lineage }),
-		...(turn && turn.length > 0 && { currentTurn: new Set(turn) }),
+function contextOf(manager: SessionManager, { action, scope }: RecallRequest): RecallContext {
+	const cold = !manager.isFullyHydrated();
+	if (cold && action.kind === "touched") {
+		// Include calls visible from earlier restores and recall selections, but not their results.
+		const path = scope === "all" ? getResidentEntries(manager) : getResidentBranch(manager);
+		hydrateSessionMessages(manager, "assistant", path);
+	}
+	const entries = getResidentEntries(manager);
+	const context: RecallContext = { entries, cwd: manager.getCwd() };
+	if (action.kind === "touched") return context;
+	if (cold) {
+		// Public history still covers the original span (even for a missing page) or the whole search file.
+		if (action.kind === "range") deferSessionHistory(manager, entries, action.from, action.to + 1);
+		if (action.kind === "search") deferSessionHistory(manager, entries);
+		context.read = (indices) => {
+			if (indices) hydrateSessionEntries(manager, Array.from(indices, (index) => entries[index]).filter(Boolean));
+			else manager.hydrateAll("recall");
+			return getResidentEntries(manager);
+		};
+	}
+	if (scope === "all" && action.kind !== "search") return context;
+	const branch = getResidentBranch(manager);
+	// Both views hold the same rows. A short live turn only needs a scan of the tail, not a file-wide id map.
+	const positions = (path: SessionEntry[]) => {
+		const selected = new Set(path);
+		const indices = new Set<number>();
+		for (let i = entries.length - 1; i >= 0 && indices.size < selected.size; i--) {
+			if (selected.has(entries[i])) indices.add(i);
+		}
+		return indices;
 	};
-};
+	if (scope === "lineage" && branch.length !== entries.length) context.lineage = positions(branch);
+	if (action.kind === "search") {
+		const start = branch.findLastIndex((e) => e.type === "compaction" || (e.type === "message" && e.message.role === "user"));
+		if (start >= 0 && start < branch.length - 1 && branch[start].type === "message") {
+			context.currentTurn = positions(branch.slice(start));
+		}
+	}
+	return context;
+}
 
 /**
  * Reads back what a compaction summary refers to. Summary and tool count the same
  * entry array, so there is no second index to keep in sync.
  */
-export function createRecallToolDefinition(options: RecallToolOptions): ToolDefinition<typeof recallSchema, undefined> {
+export function createRecallToolDefinition(manager: SessionManager): ToolDefinition<typeof recallSchema, undefined> {
 	return {
 		name: "recall",
 		label: "recall",
@@ -184,13 +129,11 @@ export function createRecallToolDefinition(options: RecallToolOptions): ToolDefi
 			"or query:'#N:path' (a file as entry N recorded it).",
 		parameters: recallSchema,
 		// Repair argument mistakes before validation, so a recoverable slip never fails the call.
-		prepareArguments: (args: unknown) => normalizeToolParams(args) as Static<typeof recallSchema>,
+		prepareArguments: (args: unknown) => normalizeToolParams(args) as Type.Static<typeof recallSchema>,
 		async execute(_toolCallId, params) {
 			// prepareArguments may have recorded what it had to remove; the request reads that back.
 			const request = parseToolRequest(params as Parameters<typeof parseToolRequest>[0]);
-			hydrateRecallEntries(options, options.getEntries(), request);
-			const entries = options.getEntries();
-			const text = runRecall(request, contextOf(options, entries), buildCorpus(entries), HINTS);
+			const text = runRecall(request, contextOf(manager, request), HINTS);
 			return { content: [{ type: "text", text }], details: undefined };
 		},
 	};

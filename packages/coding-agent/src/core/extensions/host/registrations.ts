@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import type { AnyToolDefinition } from "../../../tools/tool-protocol.ts";
+import { errorMessage } from "../../../utils/render/text.ts";
 import type { ExtensionAPI, ExtensionError, ExtensionRuntime, ToolInfo } from "../contract/types.ts";
 
 /** Node CLI entries supply a file; embedded runtimes and the SDK supply the namespace. */
@@ -78,6 +79,16 @@ export function registerToolBatch(api: ExtensionAPI, tools: readonly AnyToolDefi
 	}
 }
 
+export function extensionError(extensionPath: string, event: string, cause: unknown, prefix = ""): ExtensionError {
+	const message = errorMessage(cause);
+	return {
+		extensionPath,
+		event,
+		error: prefix ? prefix + message : message,
+		stack: cause instanceof Error ? cause.stack : undefined,
+	};
+}
+
 type Registrars = Pick<ExtensionRuntime, "registerProvider" | "registerNativeProvider" | "registerVirtualModel">;
 
 /** Startup and reload must apply the same queues in order, isolating failures per extension. */
@@ -91,12 +102,7 @@ export function flushPendingRegistrations(
 			try {
 				register(item);
 			} catch (error) {
-				onError({
-					extensionPath: item.extensionPath,
-					event,
-					error: error instanceof Error ? error.message : String(error),
-					stack: error instanceof Error ? error.stack : undefined,
-				});
+				onError(extensionError(item.extensionPath, event, error));
 			}
 		}
 	}

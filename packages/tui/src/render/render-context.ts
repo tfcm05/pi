@@ -48,9 +48,14 @@ export function getRenderingContext(): RenderContext | undefined {
 	return rendering;
 }
 
-/** Drop retained cache for this component and its ancestors. The only dirty channel. */
+/** Drop the retained subtree and any ancestor composites containing it. */
 export function markComponentDirty(component: Component): void {
 	contextFor(component)?.markDirty(component);
+}
+
+/** Moving a viewport changes its ancestors' composites, not the content inside it. */
+export function markViewportDirty(component: Component): void {
+	contextFor(component)?.markDirty(component, false);
 }
 
 /**
@@ -85,8 +90,8 @@ export class RenderContext {
 	private origin = 0;
 	/** Content-row window for this frame; main screen sets it so transcripts can skip offscreen work. */
 	private window: { top: number; bottom: number } | undefined;
-	/** Previous frame lines for stitching offscreen transcript rows without re-render. */
-	private backup: string[] | undefined;
+	/** Last main-screen render per transcript. Share its existing lines, not a copy of the entire screen. */
+	readonly transcripts = new WeakMap<Component, CacheEntry & { children: Array<{ component: Component; height: number }> }>();
 
 	beginFrame(): void {
 		this.touched.clear();
@@ -98,7 +103,6 @@ export class RenderContext {
 		this.misses = 0;
 		this.ended = false;
 		this.window = undefined;
-		this.backup = undefined;
 	}
 
 	setRenderWindow(top: number, bottom: number): void {
@@ -107,14 +111,6 @@ export class RenderContext {
 
 	getRenderWindow(): { top: number; bottom: number } | undefined {
 		return this.window;
-	}
-
-	setLineBackup(lines: string[] | undefined): void {
-		this.backup = lines;
-	}
-
-	getLineBackup(): string[] | undefined {
-		return this.backup;
 	}
 
 	isDirty(component: Component): boolean {
@@ -133,27 +129,20 @@ export class RenderContext {
 		this.generation++;
 	}
 
-	markDirty(component: Component): void {
-		this.dirty.add(component);
-		this.dropEntry(component);
-		let parent = componentParent(component);
-		while (parent) {
-			this.dirty.add(parent);
-			this.dropEntry(parent);
-			parent = componentParent(parent);
+	markDirty(component: Component, subtree = true): void {
+		for (let node: Component | undefined = component; node; node = componentParent(node)) {
+			this.dirty.add(node);
+			this.cache.delete(node);
 		}
+		if (!subtree) return;
 		// Descendants keep their own entries, and a container re-render reuses them, so a
 		// subtree invalidation has to drop them too. The cache only holds the last frame's
 		// window, so this walks a few dozen entries instead of the whole transcript.
 		for (const cached of this.cache.keys()) {
 			let ancestor = componentParent(cached);
 			while (ancestor && ancestor !== component) ancestor = componentParent(ancestor);
-			if (ancestor === component) this.dropEntry(cached);
+			if (ancestor === component) this.cache.delete(cached);
 		}
-	}
-
-	private dropEntry(component: Component): void {
-		this.cache.delete(component);
 	}
 
 	/** True when a global generation bump happened since this component was last prepared. */

@@ -23,13 +23,14 @@ export function transcriptIndexFor(component: Component): TranscriptIndex | unde
 
 /**
  * Prefix sums over a transcript's direct children.
- * Structural edits rebuild the Fenwick tree (N is a few thousand). Height updates are O(log N).
+ * Appends are amortized O(1); height updates and row lookups are O(log N). Other edits rebuild in O(N).
  */
 export class TranscriptIndex {
 	private slots: Slot[] = [];
 	private fenwick: number[] = [0];
 	private byComponent = new Map<Component, number>();
 	private layoutWidth = 0;
+	private measuredCount = 0;
 
 	get length(): number {
 		return this.slots.length;
@@ -38,35 +39,21 @@ export class TranscriptIndex {
 	beginLayout(width: number): void {
 		if (width === this.layoutWidth) return;
 		this.layoutWidth = width;
-		for (const slot of this.slots) {
+		this.measuredCount = 0;
+		// Width changes reset heights, not ownership. Each cell covers lowbit(i) estimates.
+		for (let i = 1; i <= this.slots.length; i++) {
+			const slot = this.slots[i - 1]!;
 			slot.measured = false;
 			slot.height = UNMEASURED_FLOW_CHILD_HEIGHT;
+			this.fenwick[i] = (i & -i) * slot.height;
 		}
-		this.rebuild();
 	}
 
 	append(component: Component, height = UNMEASURED_FLOW_CHILD_HEIGHT): number {
-		const value = sanitizeHeight(height);
-		const index = this.slots.length;
-		this.slots.push({ component, height: value, measured: false });
-		// Growing the Fenwick array is not enough on its own: leaves appended while the
-		// array was short ended their add() walk at the old length, so ancestor cells
-		// beyond it never received their mass and every prefix sum under-reports.
-		// When the array grows, rebuild so every slot's add() runs against the grown
-		// tree. Doubling keeps these rebuilds amortized O(1) per append.
-		const needed = index + 1;
-		let size = 1;
-		while (size < needed) size <<= 1;
-		this.bind(component);
-		this.byComponent.set(component, index);
-		if (this.fenwick.length < size + 1) {
-			while (this.fenwick.length < size + 1) this.fenwick.push(0);
-			this.fenwick.fill(0);
-			for (let i = 0; i < this.slots.length; i++) this.add(i, this.slots[i]!.height);
-			return index;
-		}
-		this.add(index, value);
-		return index;
+		const slot = { component, height: sanitizeHeight(height), measured: false };
+		this.slots.push(slot);
+		this.bind(slot);
+		return this.slots.length - 1;
 	}
 
 	insertAt(index: number, component: Component, height = UNMEASURED_FLOW_CHILD_HEIGHT): void {
@@ -113,8 +100,10 @@ export class TranscriptIndex {
 		const next = sanitizeHeight(height);
 		const delta = next - slot.height;
 		slot.height = next;
+		if (!slot.measured) this.measuredCount++;
 		slot.measured = true;
-		if (delta !== 0) this.add(index, delta);
+		if (delta === 0) return;
+		for (let i = index + 1; i < this.fenwick.length; i += i & -i) this.fenwick[i]! += delta;
 	}
 
 	setMeasuredComponent(component: Component, width: number, height: number): void {
@@ -135,7 +124,7 @@ export class TranscriptIndex {
 	}
 
 	allMeasured(): boolean {
-		return this.slots.every((slot) => slot.measured);
+		return this.measuredCount === this.slots.length;
 	}
 
 	isMeasuredAt(index: number): boolean {
@@ -158,20 +147,18 @@ export class TranscriptIndex {
 	}
 
 	rangeForWindow(top: number, bottom: number): [number, number] {
-		const n = this.slots.length;
-		if (n === 0) return [0, 0];
 		const clampedTop = Math.max(0, top);
-		let lo = 0;
-		let hi = n;
-		while (lo < hi) {
-			const mid = (lo + hi) >> 1;
-			if (this.prefix(mid + 1) <= clampedTop) lo = mid + 1;
-			else hi = mid;
+		let start = this.indexAt(clampedTop);
+		let y = this.prefix(start);
+		while (start > 0) {
+			const previousTop = y - this.heightAt(start - 1);
+			if (previousTop + this.overlapAt(start - 1) <= clampedTop) break;
+			y = previousTop;
+			start--;
 		}
-		let start = lo;
-		while (start > 0 && this.prefix(start - 1) + this.overlapAt(start - 1) > clampedTop) start--;
+		if (bottom === Infinity) return [start, this.slots.length];
 		let end = start;
-		while (end < n && this.prefix(end) < bottom) end++;
+		while (end < this.slots.length && y < bottom) y += this.heightAt(end++);
 		return [start, end];
 	}
 
@@ -179,19 +166,17 @@ export class TranscriptIndex {
 	indexAt(y: number): number {
 		const n = this.slots.length;
 		if (n === 0) return 0;
-		const clamped = Math.max(0, y);
-		let lo = 0;
-		let hi = n;
-		while (lo < hi) {
-			const mid = (lo + hi) >> 1;
-			if (this.prefix(mid + 1) <= clamped) lo = mid + 1;
-			else hi = mid;
+		// Descend the Fenwick tree to find the longest prefix ending at or before y.
+		let remaining = Math.max(0, y);
+		let index = 0;
+		for (let step = 1 << (31 - Math.clz32(n)); step > 0; step >>>= 1) {
+			const next = index + step;
+			if (next <= n && this.fenwick[next]! <= remaining) {
+				remaining -= this.fenwick[next]!;
+				index = next;
+			}
 		}
-		return lo;
-	}
-
-	private bind(component: Component): void {
-		owners.set(component, this);
+		return index;
 	}
 
 	private unbind(component: Component): void {
@@ -200,20 +185,20 @@ export class TranscriptIndex {
 
 	private rebuild(): void {
 		this.byComponent.clear();
-		this.fenwick = new Array(this.slots.length + 1).fill(0);
-		for (let index = 0; index < this.slots.length; index++) {
-			const slot = this.slots[index]!;
-			this.bind(slot.component);
-			this.byComponent.set(slot.component, index);
-			this.add(index, slot.height);
-		}
+		this.fenwick = [0];
+		this.measuredCount = 0;
+		for (const slot of this.slots) this.bind(slot);
 	}
 
-	private add(index: number, delta: number): void {
-		let i = index + 1;
-		while (i < this.fenwick.length) {
-			this.fenwick[i] = (this.fenwick[i] ?? 0) + delta;
-			i += i & -i;
-		}
+	/** Bind the next slot and fold its already-built left siblings into the new Fenwick cell. */
+	private bind(slot: Slot): void {
+		const i = this.fenwick.length;
+		owners.set(slot.component, this);
+		this.byComponent.set(slot.component, i - 1);
+		if (slot.measured) this.measuredCount++;
+		let height = slot.height;
+		const start = i - (i & -i);
+		for (let j = i - 1; j > start; j -= j & -j) height += this.fenwick[j]!;
+		this.fenwick.push(height);
 	}
 }

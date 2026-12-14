@@ -3,7 +3,12 @@ import { allocateStackSizes, visibleStackEntries } from "../components/layout/st
 import { getLayoutNode } from "./layout-node.ts";
 import { cachedComponentLines, getRenderingContext, RenderContext, setRenderingContext } from "./render-context.ts";
 import { cropKittyImageLine, getKittyImageMetadata, isImageLine } from "../terminal/terminal-image.ts";
-import { type TranscriptIndex, transcriptIndexFor } from "./transcript-index.ts";
+import {
+	MAX_UNMEASURED_PROBE,
+	type TranscriptIndex,
+	transcriptIndexFor,
+	UNMEASURED_FLOW_CHILD_HEIGHT,
+} from "./transcript-index.ts";
 import { type Component, Container, CURSOR_MARKER, compositeTuiLine, TranscriptContainer } from "../tui.ts";
 import { extractAnsiCode } from "../text/ansi.ts";
 import { getActiveBackgroundAnsi, getGraphemeCellRange, visibleWidth } from "../text/width.ts";
@@ -62,8 +67,6 @@ interface LayoutContext {
 }
 
 const FLOW_OVERSCAN_LINES = 64;
-const UNMEASURED_FLOW_CHILD_HEIGHT = 6;
-const MAX_UNMEASURED_PROBE = 256;
 
 interface MeasuredSize {
 	width: number;
@@ -129,11 +132,6 @@ function isMeasured(component: Component, width: number): boolean {
 	return rememberedHeight(component, width) !== undefined;
 }
 
-function overlapHeight(component: Component, width: number): number {
-	const estimated = estimateHeight(component, width);
-	return isMeasured(component, width) ? estimated : Math.max(estimated, MAX_UNMEASURED_PROBE);
-}
-
 function intersect(a: LayoutRect, b: LayoutRect): LayoutRect {
 	const x = Math.max(a.x, b.x);
 	const y = Math.max(a.y, b.y);
@@ -170,7 +168,11 @@ function layoutFlowContainer(
 		children: [],
 		layer: 0,
 	};
-	if (context.retained.generationChanged(container)) container.invalidate();
+	// A transparent container has no lines of its own. Refresh leaves as they enter the window,
+	// not every descendant of every ancestor on resize. Keep custom invalidation hooks.
+	if (context.retained.generationChanged(container) && container.invalidate !== Container.prototype.invalidate) {
+		container.invalidate();
+	}
 	const indexed = transcriptOf(container);
 	if (indexed) indexed.beginLayout(Math.max(1, Math.floor(width)));
 	const start = indexed ? indexed.rangeForWindow(windowTop, windowBottom)[0] : 0;
@@ -178,65 +180,47 @@ function layoutFlowContainer(
 	const mouseChildren: Array<{ component: Component; height: number }> = [];
 	for (let index = start; index < container.children.length; index++) {
 		const child = container.children[index]!;
-		const childTop = indexed ? indexed.prefix(index) : contentY;
 		// Measured heights replace estimates as we walk, so the window grows in this same pass.
-		if (indexed && childTop >= windowBottom) break;
-		const overlap = indexed ? indexed.overlapAt(index) : overlapHeight(child, width);
-		const overlaps = childTop < windowBottom && childTop + overlap > windowTop;
+		if (indexed && contentY >= windowBottom) break;
 		let height = indexed ? indexed.heightAt(index) : estimateHeight(child, width);
-		let childBox: LayoutBox | undefined;
-		if (overlaps) {
-			if (isFlowContainer(child)) {
-				childBox = layoutFlowContainer(
-					context,
-					child,
-					x,
-					y + childTop,
-					width,
-					clip,
-					windowTop - childTop,
-					windowBottom - childTop,
-				);
-				height = childBox.rect.height;
-			} else {
-				childBox = layoutComponent(context, child, x, y + childTop, width, undefined, clip);
-				height = childBox.rect.height;
-			}
+		const overlap = indexed
+			? indexed.overlapAt(index)
+			: isMeasured(child, width)
+				? height
+				: Math.max(height, MAX_UNMEASURED_PROBE);
+		if (contentY < windowBottom && contentY + overlap > windowTop) {
+			const childBox = isFlowContainer(child)
+				? layoutFlowContainer(context, child, x, y + contentY, width, clip, windowTop - contentY, windowBottom - contentY)
+				: layoutComponent(context, child, x, y + contentY, width, undefined, clip);
+			height = childBox.rect.height;
 			indexed?.setHeight(index, height);
+			if (contentY + height > windowTop) box.children.push(withParent(childBox, box));
 		}
-		if (childBox && childTop < windowBottom && childTop + height > windowTop) {
-			box.children.push(withParent(childBox, box));
-		}
-		if (!indexed) {
-			contentY += height;
-			mouseChildren.push({ component: child, height });
-		}
+		contentY += height;
+		if (!indexed) mouseChildren.push({ component: child, height });
 	}
 	container.setMouseLayout(Math.max(1, Math.floor(width)), mouseChildren);
-	contentY = indexed ? indexed.totalHeight() : contentY;
-	box.rect.height = safeHeight(contentY);
-	box.clip = intersect(clip, box.rect);
-	for (const child of box.children) updateClips(child, box.clip);
+	box.rect.height = safeHeight(indexed?.totalHeight() ?? contentY);
+	// The scroll view clips the entire subtree once after aligning it to the final scrollTop.
 	return box;
 }
 
-function collectVisibleLines(box: LayoutBox, contentOriginY: number, length: number): string[] {
-	const total = Number.isFinite(length) ? Math.max(0, Math.floor(length)) : 0;
-	const lines: string[] = [];
-	lines.length = total;
-	const fill = (node: LayoutBox): void => {
-		if (node.lines) {
-			const start = node.rect.y - contentOriginY;
-			for (let index = 0; index < node.lines.length; index++) {
-				const row = start + index;
-				if (row >= 0 && row < total) lines[row] = node.lines[index]!;
-			}
-			return;
-		}
-		for (const child of node.children) fill(child);
-	};
-	fill(box);
-	return lines;
+/** Read the last painted raw line at y, including overscan and OSC prompt markers. */
+function layoutLineAt(box: LayoutBox, y: number): string | undefined {
+	if (box.lines) {
+		const row = y - box.rect.y;
+		return row >= 0 && row < box.lines.length ? box.lines[row] : undefined;
+	}
+	// A prompt jump or selection may scan thousands of rows outside the laid-out window.
+	if (box.component instanceof TranscriptContainer && box.children.length) {
+		const last = box.children[box.children.length - 1]!.rect;
+		if (y < box.children[0]!.rect.y || y >= last.y + last.height) return undefined;
+	}
+	for (let i = box.children.length - 1; i >= 0; i--) {
+		const line = layoutLineAt(box.children[i]!, y);
+		if (line !== undefined) return line;
+	}
+	return undefined;
 }
 
 function readFlowLine(ctx: RenderContext | undefined, component: Component, width: number, row: number): string {
@@ -250,25 +234,13 @@ function readFlowLine(ctx: RenderContext | undefined, component: Component, widt
 		if (!child) return "";
 		const offset = indexed.prefix(childIndex);
 		if (row >= offset + indexed.heightAt(childIndex)) return "";
-		if (!isFlowContainer(child) && rememberedHeight(child, safeWidth) === undefined) {
-			const lines = cachedComponentLines(ctx, child, safeWidth);
-			rememberHeight(child, safeWidth, lines.length);
-			return lines[row - offset] ?? "";
-		}
 		return readFlowLine(ctx, child, safeWidth, row - offset);
 	}
 	if (isFlowContainer(component)) {
 		let offset = 0;
 		for (const child of component.children) {
 			const height = estimateHeight(child, safeWidth);
-			if (row < offset + height) {
-				if (!isFlowContainer(child) && rememberedHeight(child, safeWidth) === undefined) {
-					const lines = cachedComponentLines(ctx, child, safeWidth);
-					rememberHeight(child, safeWidth, lines.length);
-					return lines[row - offset] ?? "";
-				}
-				return readFlowLine(ctx, child, safeWidth, row - offset);
-			}
+			if (row < offset + height) return readFlowLine(ctx, child, safeWidth, row - offset);
 			offset += height;
 		}
 		return "";
@@ -379,23 +351,21 @@ function layoutComponent(
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
 		const rect = { x, y, width: safeWidth, height: resolvedViewportHeight };
 		const childClip = intersect(clip, rect);
-		childBox.parent = undefined;
 		const box: LayoutBox = {
 			component,
 			rect,
 			clip: childClip,
 			children: [childBox],
 			scrollView,
+			// Search needs the full document. Windowed flow reads rows directly from the layout tree.
 			scrollContentLines: context.fullScrollContent
 				? renderCached(context, node.component, contentWidth)
 				: flowChild
-					? collectVisibleLines(childBox, y - scrollTop, contentHeight)
-					: (childBox.lines ??
-						// Flow content is windowed; materializing it here would re-render the
-						// whole transcript every frame. Row readers fall back to readFlowLine.
-						[]),
+					? undefined
+					: (childBox.lines ?? []),
 			layer: 0,
 		};
+		boxRenderContext.set(box, context.retained);
 		childBox.parent = box;
 		updateClips(childBox, childClip);
 		return box;
@@ -480,35 +450,33 @@ function layoutComponent(
 	return box;
 }
 
-function replaceScrollbarCell(
+function splitScrollbarRow(
 	line: string,
 	column: number,
 	totalWidth: number,
-	replacement: string,
-	preserveTargetBackground: boolean,
-): string {
-	if (isImageLine(line)) return line;
-
+	preserveBackground: boolean,
+): ScrollbarRow {
 	const graphemeRange = getGraphemeCellRange(line, column);
 	const start = graphemeRange?.start ?? column;
 	const end = graphemeRange?.end ?? column + 1;
 	const before = sliceByColumn(line, 0, start, true);
-	const target = sliceByColumn(line, start, end - start, true);
+	const target = preserveBackground ? sliceByColumn(line, start, end - start, true) : "";
 	const after = sliceByColumn(line, end, Math.max(0, totalWidth - end), true);
 
-	let targetPrefix = "";
 	let targetIndex = 0;
 	while (targetIndex < target.length) {
 		const ansi = extractAnsiCode(target, targetIndex);
 		if (!ansi) break;
-		targetPrefix += ansi.code;
 		targetIndex += ansi.length;
 	}
-	const beforePadding = " ".repeat(Math.max(0, start - visibleWidth(before)));
-	const cellPaddingBefore = " ".repeat(Math.max(0, column - start));
-	const cellPaddingAfter = " ".repeat(Math.max(0, end - column - 1));
-	const targetStyle = `\x1b[0m\x1b]8;;\x07${preserveTargetBackground ? getActiveBackgroundAnsi(targetPrefix) : ""}`;
-	return `${before}${beforePadding}${targetStyle}${cellPaddingBefore}${replacement}${cellPaddingAfter}${after}`;
+	const padding = " ".repeat(Math.max(0, start - visibleWidth(before)));
+	const background = targetIndex ? getActiveBackgroundAnsi(target.slice(0, targetIndex)) : "";
+	return {
+		column,
+		preserveBackground,
+		before: `${before}${padding}\x1b[0m\x1b]8;;\x07${background}${" ".repeat(column - start)}`,
+		after: " ".repeat(end - column - 1) + after,
+	};
 }
 
 export function getScrollbarGeometry(box: LayoutBox, includeHiddenAuto = false): ScrollbarGeometry | undefined {
@@ -543,28 +511,49 @@ export function getScrollbarGeometry(box: LayoutBox, includeHiddenAuto = false):
 	};
 }
 
-function paintScrollbar(box: LayoutBox, screen: string[], totalWidth: number): void {
-	const geometry = getScrollbarGeometry(box);
-	if (!geometry || !box.scrollView) return;
+interface ScrollbarRow {
+	column: number;
+	preserveBackground: boolean;
+	before: string;
+	after: string;
+}
 
-	for (let offset = 0; offset < geometry.trackHeight; offset++) {
-		const row = geometry.trackTop + offset;
-		if (row < box.clip.y || row >= box.clip.y + box.clip.height || row < 0 || row >= screen.length) continue;
-		const isThumb = row >= geometry.thumbTop && row < geometry.thumbTop + geometry.thumbHeight;
-		const replacement = isThumb
-			? box.scrollView.scrollbarThumbStyle(box.scrollView.isScrollbarActive ? "█" : "┃")
-			: box.scrollView.scrollbarTrackStyle("│");
-		screen[row] = replaceScrollbarCell(
-			screen[row] ?? "",
-			geometry.column,
-			totalWidth,
-			replacement,
-			box.scrollView.scrollbar !== "always",
-		);
+interface PaintedRows {
+	width: number;
+	gutter: Map<string, string>;
+	scrollbar: Map<string, ScrollbarRow>;
+}
+
+// Key by source text, not screen position: scrolling moves most rows intact. Only
+// keep the last frame's visible rows; the thumb and dynamic styles are never cached.
+const lastPaint = new WeakMap<RenderContext, PaintedRows>();
+
+function paintScrollbar(box: LayoutBox, screen: string[], paint: PaintedRows, previous?: PaintedRows): void {
+	const view = box.scrollView;
+	if (!view) return;
+	const geometry = getScrollbarGeometry(box);
+	if (!geometry) return;
+	const { column, trackTop, trackHeight, thumbTop, thumbHeight } = geometry;
+	const bottom = Math.min(trackTop + trackHeight, box.clip.y + box.clip.height, screen.length);
+	for (let row = Math.max(trackTop, box.clip.y, 0); row < bottom; row++) {
+		const replacement =
+			row >= thumbTop && row < thumbTop + thumbHeight
+				? view.scrollbarThumbStyle(view.isScrollbarActive ? "█" : "┃")
+				: view.scrollbarTrackStyle("│");
+		const line = screen[row] ?? "";
+		if (isImageLine(line)) continue;
+		const preserveBackground = view.scrollbar !== "always";
+		let parts = paint.scrollbar.get(line) ?? previous?.scrollbar.get(line);
+		if (parts?.column !== column || parts.preserveBackground !== preserveBackground) {
+			parts = splitScrollbarRow(line, column, paint.width, preserveBackground);
+		}
+		paint.scrollbar.set(line, parts);
+		screen[row] = parts.before + replacement + parts.after;
 	}
 }
 
-function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
+function paintBox(box: LayoutBox, screen: string[], paint: PaintedRows, previous?: PaintedRows): void {
+	const totalWidth = paint.width;
 	if (box.lines) {
 		const offset = box.lineOffset ?? 0;
 		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
@@ -579,34 +568,26 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 				const visibleRows = Math.min(imageMetadata.rows, clipBottom - row);
 				if (visibleRows < imageMetadata.rows) line = cropKittyImageLine(line, 0, visibleRows);
 			}
-			// Fast path: a full-width box painting onto an untouched row can use the
-			// source line reference directly. Compositing here would rebuild the row
-			// string through ANSI/grapheme segmentation every frame; padding is
-			// unnecessary because rows are written with erase-line and the final
-			// width clamp still truncates over-wide lines.
+			// An untouched full row needs no composition. An always-visible scrollbar
+			// reserves one column, so reuse that clipped and padded row at the same width.
 			if (box.rect.x === 0 && box.rect.width >= totalWidth && (isImageLine(line) || !screen[row])) {
 				screen[row] = line;
+			} else if (box.rect.x === 0 && box.rect.width === totalWidth - 1 && !screen[row] && !isImageLine(line)) {
+				const padded =
+					paint.gutter.get(line) ?? previous?.gutter.get(line) ?? compositeTuiLine("", line, 0, box.rect.width, totalWidth);
+				paint.gutter.set(line, padded);
+				screen[row] = padded;
 			} else {
 				screen[row] = compositeTuiLine(screen[row] ?? "", line, box.rect.x, box.rect.width, totalWidth);
 			}
 		}
 	}
-	for (const child of box.children) paintBox(child, screen, totalWidth);
+	for (const child of box.children) paintBox(child, screen, paint, previous);
 
-	if (box.scrollView && box.scrollContentLines && box.scrollView.scrollTop > 0 && box.rect.height > 0) {
+	if (box.scrollView && box.scrollView.scrollTop > 0 && box.rect.height > 0) {
 		const minImageRow = Math.max(0, box.scrollView.scrollTop - FLOW_OVERSCAN_LINES);
 		for (let imageRow = box.scrollView.scrollTop - 1; imageRow >= minImageRow; imageRow--) {
-			const imageLine =
-				box.scrollContentLines[imageRow] ??
-				(box.children[0]
-					? readFlowLine(
-							boxRenderContext.get(box),
-							box.children[0].component,
-							box.children[0].rect.width,
-							imageRow,
-						)
-					: undefined);
-			if (imageLine === undefined) continue;
+			const imageLine = getScrollContentLine(box, imageRow);
 			const metadata = getKittyImageMetadata(imageLine);
 			if (metadata) {
 				const hiddenRows = box.scrollView.scrollTop - imageRow;
@@ -621,7 +602,7 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 		}
 	}
 
-	paintScrollbar(box, screen, totalWidth);
+	paintScrollbar(box, screen, paint, previous);
 }
 
 export function renderLayoutFrame(
@@ -656,11 +637,6 @@ export function renderLayoutFrame(
 			width: safeWidth,
 			height: safeHeight,
 		});
-		const tag = (box: LayoutBox): void => {
-			boxRenderContext.set(box, retained);
-			for (const child of box.children) tag(child);
-		};
-		tag(rootBox);
 		const tree: LayoutTree = {
 			root: rootBox,
 			width: safeWidth,
@@ -668,8 +644,11 @@ export function renderLayoutFrame(
 			...(context.primaryScrollView === undefined ? {} : { primaryScrollView: context.primaryScrollView }),
 		};
 		options?.afterLayout?.(tree);
-		const lines = Array.from({ length: safeHeight }, () => "");
-		paintBox(rootBox, lines, safeWidth);
+		const lines = new Array<string>(safeHeight).fill("");
+		const paint: PaintedRows = { width: safeWidth, gutter: new Map(), scrollbar: new Map() };
+		const previous = lastPaint.get(retained);
+		paintBox(rootBox, lines, paint, previous?.width === safeWidth ? previous : undefined);
+		lastPaint.set(retained, paint);
 		return { ...tree, lines };
 	} finally {
 		retained.endFrame();
@@ -683,6 +662,10 @@ export function getScrollContentLine(box: LayoutBox, row: number): string {
 	if (lines && Object.hasOwn(lines, row)) return lines[row] ?? "";
 	const content = box.children[0];
 	if (!content) return lines?.[row] ?? "";
+	if (!lines && row >= 0 && row < content.rect.height) {
+		const line = layoutLineAt(content, content.rect.y + row);
+		if (line !== undefined) return line;
+	}
 	return readFlowLine(boxRenderContext.get(box), content.component, content.rect.width, row);
 }
 

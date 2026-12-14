@@ -12,6 +12,7 @@ import {
 	isModelType,
 	type Model,
 	type ModelAuth,
+	type ModelType,
 	type OAuthAuth,
 	type OAuthCredentials,
 	type OAuthLoginCallbacks,
@@ -208,7 +209,7 @@ function modelFromJson(
 	providerId: string,
 	definition: ModelsJsonModel,
 	providerConfig: ModelsJsonProvider,
-	defaults: Model<Api> | undefined,
+	defaults: AnyModel | undefined,
 ): Model<Api> {
 	const api = definition.api ?? providerConfig.api ?? defaults?.api;
 	if (!api) {
@@ -245,53 +246,27 @@ function modelFromJson(
 	};
 }
 
-function findModelDefaults(models: readonly AnyModel[], modelId: string, api?: Api): Model<Api> | undefined {
-	const chatModels = models.filter((model) => isModelType(model, "chat"));
-	return (
-		chatModels.find((model) => model.id === modelId) ??
-		(api ? chatModels.find((model) => model.api === api) : undefined) ??
-		chatModels.find((model) => model.api === "openai-completions") ??
-		chatModels[0]
-	);
-}
-
-function findExtensionModelDefaults(
-	models: readonly AnyModel[],
-	definition: ProviderModelConfig,
-): AnyModel | undefined {
-	const type = definition.type ?? "chat";
-	const candidates = models.filter((model) => isModelType(model, type));
-	return (
-		candidates.find((model) => model.id === definition.id) ??
-		(definition.api ? candidates.find((model) => model.api === definition.api) : undefined) ??
-		(type === "chat" ? candidates.find((model) => model.api === "openai-completions") : undefined) ??
-		candidates[0]
-	);
-}
-
-function extensionModelFromDefinition(
-	providerId: string,
-	models: readonly AnyModel[],
-	config: ProviderConfigInput,
-	definition: ProviderModelConfig,
-): AnyModel {
-	const type = definition.type ?? "chat";
-	const defaults = findExtensionModelDefaults(models, definition);
-	const api = definition.api ?? (type === "chat" ? config.api : undefined) ?? defaults?.api;
-	if (!api) {
-		throw new Error(
-			`Provider ${providerId}, model ${definition.id}: no "api" specified. Set it at model level${type === "chat" ? " or provider level" : ""}.`,
+/** First match per operation, local to one composition. Appended JSON models can supply later defaults. */
+function createDefaultsLookup(models: readonly AnyModel[], type: ModelType) {
+	const byApi = new Map<string, AnyModel>();
+	const byId = new Map<string, AnyModel>();
+	let first: AnyModel | undefined;
+	let scanned = 0;
+	return (api?: string, id?: string): AnyModel | undefined => {
+		for (; scanned < models.length; scanned++) {
+			const model = models[scanned];
+			if (!isModelType(model, type)) continue;
+			first ??= model;
+			if (!byApi.has(model.api)) byApi.set(model.api, model);
+			if (!byId.has(model.id)) byId.set(model.id, model);
+		}
+		return (
+			(id !== undefined ? byId.get(id) : undefined) ??
+			(api ? byApi.get(api) : undefined) ??
+			(type === "chat" ? byApi.get("openai-completions") : undefined) ??
+			first
 		);
-	}
-	const baseUrl = definition.baseUrl ?? config.baseUrl ?? defaults?.baseUrl;
-	if (!baseUrl) throw new Error(`Provider ${providerId}: "baseUrl" is required when defining custom models.`);
-	if (definition.type === "image") {
-		return { ...definition, api: api as ImageApi, provider: providerId, baseUrl, headers: undefined };
-	}
-	if (definition.type === "classifier") {
-		return { ...definition, api: api as ClassifierApi, provider: providerId, baseUrl, headers: undefined };
-	}
-	return { ...definition, api: api as Api, provider: providerId, baseUrl, headers: undefined };
+	};
 }
 
 function applyModelsJson(
@@ -315,31 +290,67 @@ function applyModelsJson(
 		);
 	}
 
-	const models: AnyModel[] = baseModels.map((model) => {
+	// Upserts replace the first chat slot, never an image or classifier with the same ID.
+	const positions = new Map<string, number>();
+	const models: AnyModel[] = baseModels.map((model, index) => {
 		const baseUrl = config.baseUrl ?? model.baseUrl;
-		if (isModelType(model, "chat")) return { ...model, baseUrl, compat: mergeCompat(model.compat, config.compat) };
-		return { ...model, baseUrl };
+		if (!isModelType(model, "chat")) return { ...model, baseUrl };
+		if (config.models?.length && !positions.has(model.id)) positions.set(model.id, index);
+		return { ...model, baseUrl, compat: mergeCompat(model.compat, config.compat) };
 	});
+	let lookup: ReturnType<typeof createDefaultsLookup> | undefined;
 	for (const definition of config.models ?? []) {
-		const existingIndex = models.findIndex((model) => isModelType(model, "chat") && model.id === definition.id);
-		const defaults = findModelDefaults(models, definition.id, definition.api ?? config.api);
-		const model = modelFromJson(providerId, definition, config, defaults);
-		if (existingIndex >= 0) models[existingIndex] = model;
-		else models.push(model);
+		const index = positions.get(definition.id) ?? models.length;
+		let defaults: AnyModel | undefined = models[index];
+		if (defaults) {
+			// An in-place replacement can change which API or URL comes first.
+			lookup = undefined;
+		} else {
+			positions.set(definition.id, index);
+			const api = definition.api ?? config.api;
+			if (!api || !(definition.baseUrl ?? config.baseUrl)) {
+				lookup ??= createDefaultsLookup(models, "chat");
+				defaults = lookup(api);
+			}
+		}
+		models[index] = modelFromJson(providerId, definition, config, defaults);
 	}
 	return models;
 }
 
 function applyExtension(
 	providerId: string,
-	models: readonly AnyModel[],
+	models: AnyModel[],
 	config: ProviderConfigInput | undefined,
 ): AnyModel[] {
-	if (!config) return [...models];
-	if (!config.models) {
-		return config.baseUrl ? models.map((model) => ({ ...model, baseUrl: config.baseUrl! })) : [...models];
+	if (!config?.models) {
+		const baseUrl = config?.baseUrl;
+		return baseUrl ? models.map((model) => ({ ...model, baseUrl })) : models;
 	}
-	return config.models.map((definition) => extensionModelFromDefinition(providerId, models, config, definition));
+	const lookups = new Map<ModelType, ReturnType<typeof createDefaultsLookup>>();
+	return config.models.map((definition) => {
+		const type = definition.type ?? "chat";
+		let api = definition.api ?? (type === "chat" ? config.api : undefined);
+		let baseUrl = definition.baseUrl ?? config.baseUrl;
+		if (!api || !baseUrl) {
+			let lookup = lookups.get(type);
+			if (!lookup) {
+				lookup = createDefaultsLookup(models, type);
+				lookups.set(type, lookup);
+			}
+			// Only the definition's own API influences which base URL an extension inherits.
+			const defaults = lookup(definition.api, definition.id);
+			api ??= defaults?.api;
+			baseUrl ??= defaults?.baseUrl;
+		}
+		if (!api) {
+			throw new Error(
+				`Provider ${providerId}, model ${definition.id}: no "api" specified. Set it at model level${type === "chat" ? " or provider level" : ""}.`,
+			);
+		}
+		if (!baseUrl) throw new Error(`Provider ${providerId}: "baseUrl" is required when defining custom models.`);
+		return { ...definition, api, provider: providerId, baseUrl, headers: undefined };
+	});
 }
 
 function adaptOAuth(config: ExtensionOAuthConfig): OAuthAuth {
@@ -540,15 +551,13 @@ export function composeModelProvider(
 	const config = modelConfig.getProvider(providerId);
 	let extensionOAuthCredential: OAuthCredentials | undefined;
 	let refreshedExtensionModels: ProviderConfigInput["models"];
-	const currentExtension = (): ProviderConfigInput | undefined =>
-		extension && refreshedExtensionModels ? { ...extension, models: refreshedExtensionModels } : extension;
 	// models.json modelOverrides are the topmost user-config layer: they apply once,
 	// after custom-model upserts, extension model replacement, and legacy OAuth projection.
 	const getAllModels = (): AnyModel[] => {
 		let models = applyExtension(
 			providerId,
 			applyModelsJson(providerId, getAllProviderModels(base), config),
-			currentExtension(),
+			extension && refreshedExtensionModels ? { ...extension, models: refreshedExtensionModels } : extension,
 		);
 		if (extensionOAuthCredential && extension?.oauth?.modifyModels) {
 			// The extension hook is chat-only; other model types pass through untouched.
@@ -560,8 +569,10 @@ export function composeModelProvider(
 				...models.filter((model) => !isModelType(model, "chat")),
 			];
 		}
+		const overrides = config?.modelOverrides;
+		if (!overrides) return models;
 		return models.map((model) => {
-			const override = config?.modelOverrides?.[model.id];
+			const override = overrides[model.id];
 			return override && isModelType(model, "chat") ? applyModelOverride(model, override) : model;
 		});
 	};

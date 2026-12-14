@@ -1,8 +1,7 @@
 import { markComponentDirty } from "../../render/render-context.ts";
 import type { Component } from "../../tui.ts";
-import { visibleWidth } from "../../text/width.ts";
+import { applyBackgroundToLine, clipFirstLine } from "../../text/truncate.ts";
 import { flattenLines, wrapTextWithAnsi } from "../../text/wrap.ts";
-import { applyBackgroundToLine, truncateToWidth } from "../../text/truncate.ts";
 
 export type TextOverflow = "wrap" | "clip";
 
@@ -75,42 +74,27 @@ export class Text implements Component {
 
 		const normalizedText = this.text.replace(/\t/g, "   ");
 		const paddingX = Math.min(this.paddingX, Math.max(0, Math.floor((width - 1) / 2)));
-		const contentWidth = Math.max(1, width - paddingX * 2);
-		const leftMargin = " ".repeat(paddingX);
-		const rightMargin = " ".repeat(paddingX);
 		const emptyLine = " ".repeat(width);
-		const padEmpty = (): string => (this.customBgFn ? applyBackgroundToLine(emptyLine, width, this.customBgFn) : emptyLine);
-
-		const contentLines: string[] = [];
+		let lines: string[];
 		if (this.overflow === "clip") {
-			let singleLineText = normalizedText;
-			const newlineIndex = normalizedText.indexOf("\n");
-			if (newlineIndex !== -1) {
-				singleLineText = normalizedText.substring(0, newlineIndex);
-			}
-			const displayText = truncateToWidth(singleLineText, contentWidth);
-			contentLines.push(this.finishLine(leftMargin + displayText + rightMargin, width));
+			lines = [clipFirstLine(normalizedText, width, paddingX, this.customBgFn)];
 		} else {
-			for (const line of wrapTextWithAnsi(normalizedText, contentWidth)) {
-				contentLines.push(this.finishLine(leftMargin + line + rightMargin, width));
+			const margin = " ".repeat(paddingX);
+			lines = wrapTextWithAnsi(normalizedText, Math.max(1, width - paddingX * 2));
+			for (let i = 0; i < lines.length; i++) {
+				lines[i] = applyBackgroundToLine(margin + lines[i] + margin, width, this.customBgFn);
 			}
 		}
 
-		const emptyLines: string[] = [];
-		for (let i = 0; i < this.paddingY; i++) {
-			emptyLines.push(padEmpty());
+		if (this.paddingY > 0) {
+			const padding: string[] = [];
+			for (let i = 0; i < this.paddingY; i++) {
+				const bg = this.customBgFn;
+				padding.push(bg ? bg(emptyLine) : emptyLine);
+			}
+			lines = padding.concat(lines, padding);
 		}
-
-		const result = [...emptyLines, ...contentLines, ...emptyLines];
-		flattenLines(result);
-		return result.length > 0 ? result : [""];
-	}
-
-	private finishLine(lineWithMargins: string, width: number): string {
-		if (this.customBgFn) {
-			return applyBackgroundToLine(lineWithMargins, width, this.customBgFn);
-		}
-		const visibleLen = visibleWidth(lineWithMargins);
-		return lineWithMargins + " ".repeat(Math.max(0, width - visibleLen));
+		flattenLines(lines);
+		return lines.length > 0 ? lines : [""];
 	}
 }

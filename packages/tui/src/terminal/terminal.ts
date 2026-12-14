@@ -47,10 +47,18 @@ type TtyWindowSizeHandle = {
 	getWindowSize: (out: [number, number]) => number;
 };
 
-function ttyWindowSizeHandle(stream: NodeJS.WriteStream): TtyWindowSizeHandle | undefined {
+function tryRefreshStreamSize(stream: NodeJS.WriteStream | undefined): boolean {
+	if (stream?.isTTY !== true) return false;
 	const handle = (stream as NodeJS.WriteStream & { _handle?: Partial<TtyWindowSizeHandle> })._handle;
-	if (!handle || typeof handle.getWindowSize !== "function") return undefined;
-	return handle as TtyWindowSizeHandle;
+	const winSize: [number, number] = [0, 0];
+	if (typeof handle?.getWindowSize !== "function" || handle.getWindowSize(winSize) !== 0) return false;
+	const [columns, rows] = winSize;
+	if (stream.columns !== columns || stream.rows !== rows) {
+		stream.columns = columns;
+		stream.rows = rows;
+		stream.emit("resize");
+	}
+	return true;
 }
 
 /**
@@ -60,22 +68,14 @@ function ttyWindowSizeHandle(stream: NodeJS.WriteStream): TtyWindowSizeHandle | 
  * until this runs.
  */
 export function refreshTerminalStreamSize(stream: NodeJS.WriteStream | undefined): void {
-	if (!stream || stream.isTTY !== true) return;
-	const handle = ttyWindowSizeHandle(stream);
-	if (!handle) return;
-	const winSize: [number, number] = [0, 0];
-	if (handle.getWindowSize(winSize) !== 0) return;
-	const [columns, rows] = winSize;
-	if (stream.columns === columns && stream.rows === rows) return;
-	stream.columns = columns;
-	stream.rows = rows;
-	stream.emit("resize");
+	tryRefreshStreamSize(stream);
 }
 
-/** Refresh process.stdout and process.stderr TTY sizes from the kernel. */
-function refreshProcessTerminalSize(): void {
-	refreshTerminalStreamSize(process.stdout);
+/** Both streams may have been adopted; only stdout determines the layout. */
+function refreshProcessTerminalSize(): boolean {
+	const measured = tryRefreshStreamSize(process.stdout);
 	refreshTerminalStreamSize(process.stderr);
+	return measured;
 }
 
 /**
@@ -86,6 +86,10 @@ function refreshProcessTerminalSize(): void {
  */
 export function refreshTerminalDimensions(): void {
 	refreshProcessTerminalSize();
+	signalResize();
+}
+
+function signalResize(): void {
 	if (process.pid <= 0) return;
 	try {
 		process.kill(process.pid, "SIGWINCH");
@@ -242,9 +246,9 @@ export class ProcessTerminal implements Terminal {
 		if (process.platform === "win32") process.stdout.on("resize", this.resizeHandler);
 		else process.on("SIGWINCH", this.resizeHandler);
 
-		// Refresh terminal dimensions - they may be stale after suspend/resume
-		// (SIGWINCH is lost while process is stopped). Unix only, best-effort.
-		refreshTerminalDimensions();
+		// Read stale dimensions before the first paint, including after suspend. A
+		// synthetic SIGWINCH forces another full repaint; keep it only as a fallback.
+		if (!refreshProcessTerminalSize()) signalResize();
 
 		// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
 		// See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/

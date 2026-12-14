@@ -1,6 +1,7 @@
 import type { Model } from "pi-ai";
 import {
 	centeredVisibleRange,
+	clampIndex,
 	Container,
 	type Focusable,
 	fuzzyFilter,
@@ -16,61 +17,6 @@ import { getDistinctModelName, getModelSearchText } from "../../view/model-searc
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyDisplayText } from "../../../../ui-kit/keybinding-hints.ts";
-
-// EnabledIds: null = all enabled (no filter), string[] = explicit ordered list
-type EnabledIds = string[] | null;
-
-function isEnabled(enabledIds: EnabledIds, id: string): boolean {
-	return enabledIds === null || enabledIds.includes(id);
-}
-
-/** Collapse an explicit list back to null (= all enabled) when it covers every available model. */
-function normalizeEnabled(result: string[], allIds: string[]): EnabledIds {
-	return result.length === allIds.length && result.every((id) => allIds.includes(id)) ? null : result;
-}
-
-function toggle(enabledIds: EnabledIds, allIds: string[], id: string): EnabledIds {
-	if (enabledIds === null) return allIds.filter((modelId) => modelId !== id);
-	const index = enabledIds.indexOf(id);
-	if (index >= 0) return [...enabledIds.slice(0, index), ...enabledIds.slice(index + 1)];
-	return normalizeEnabled([...enabledIds, id], allIds);
-}
-
-function enableAll(enabledIds: EnabledIds, allIds: string[], targetIds?: string[]): EnabledIds {
-	if (enabledIds === null) return null; // Already all enabled
-	const targets = targetIds ?? allIds;
-	const result = [...enabledIds];
-	for (const id of targets) {
-		if (!result.includes(id)) result.push(id);
-	}
-	return normalizeEnabled(result, allIds);
-}
-
-function clearAll(enabledIds: EnabledIds, allIds: string[], targetIds?: string[]): EnabledIds {
-	if (enabledIds === null) {
-		return targetIds ? allIds.filter((id) => !targetIds.includes(id)) : [];
-	}
-	const targets = new Set(targetIds ?? enabledIds);
-	return enabledIds.filter((id) => !targets.has(id));
-}
-
-function move(enabledIds: EnabledIds, id: string, delta: number): EnabledIds {
-	if (enabledIds === null) return null;
-	const list = [...enabledIds];
-	const index = list.indexOf(id);
-	if (index < 0) return list;
-	const newIndex = index + delta;
-	if (newIndex < 0 || newIndex >= list.length) return list;
-	const result = [...list];
-	[result[index], result[newIndex]] = [result[newIndex], result[index]];
-	return result;
-}
-
-function getSortedIds(enabledIds: EnabledIds, allIds: string[]): string[] {
-	if (enabledIds === null) return allIds;
-	const enabledSet = new Set(enabledIds);
-	return [...enabledIds, ...allIds.filter((id) => !enabledSet.has(id))];
-}
 
 interface ModelItem {
 	fullId: string;
@@ -99,7 +45,9 @@ export interface ModelsCallbacks {
 export class ScopedModelsSelectorComponent extends Container implements Focusable {
 	private modelsById: Map<string, Model<any>> = new Map();
 	private allIds: string[] = [];
-	private enabledIds: EnabledIds = null;
+	// null enables everything. Explicit lists are owned here and copied at the callback boundary.
+	private enabledIds: string[] | null = null;
+	private items: ModelItem[] = [];
 	private filteredItems: ModelItem[] = [];
 	private selectedIndex = 0;
 	private searchInput: Input;
@@ -123,15 +71,6 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 	constructor(config: ModelsConfig, callbacks: ModelsCallbacks) {
 		super();
 		this.callbacks = callbacks;
-
-		for (const model of config.allModels) {
-			const fullId = `${model.provider}/${model.id}`;
-			this.modelsById.set(fullId, model);
-			this.allIds.push(fullId);
-		}
-
-		this.enabledIds = config.enabledModelIds === null ? null : [...config.enabledModelIds];
-		this.filteredItems = this.buildItems();
 
 		// Header
 		this.addChild(new DynamicBorder());
@@ -157,16 +96,16 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 			this.refreshStatusText = new Text(theme.fg("muted", `  ${config.refreshStatus}`), 0, 0);
 			this.addChild(this.refreshStatusText);
 		}
-		this.footerText = new Text(this.getFooterText(), 0, 0);
+		this.footerText = new Text("", 0, 0);
 		this.addChild(this.footerText);
 
 		this.addChild(new DynamicBorder());
-		this.updateList();
+		this.updateModels(config.allModels, config.enabledModelIds);
 	}
 
 	updateModels(models: readonly Model<any>[], enabledModelIds?: string[] | null): void {
 		const selectedId = this.filteredItems[this.selectedIndex]?.fullId;
-		if (enabledModelIds !== undefined) this.enabledIds = enabledModelIds === null ? null : [...enabledModelIds];
+		if (enabledModelIds !== undefined) this.enabledIds = enabledModelIds?.slice() ?? null;
 		this.modelsById.clear();
 		this.allIds = [];
 		for (const model of models) {
@@ -174,29 +113,21 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 			this.modelsById.set(fullId, model);
 			this.allIds.push(fullId);
 		}
-		this.refresh();
-		const refreshedIndex = selectedId ? this.filteredItems.findIndex((item) => item.fullId === selectedId) : -1;
-		if (refreshedIndex >= 0) {
-			this.selectedIndex = refreshedIndex;
-			this.updateList();
-		}
+		this.refresh(selectedId);
 	}
 
 	setRefreshStatus(message: string, kind: "muted" | "success" | "warning"): void {
 		this.refreshStatusText?.setText(theme.fg(kind, `  ${message}`));
 	}
 
-	private buildItems(): ModelItem[] {
-		return getSortedIds(this.enabledIds, this.allIds).map((id) => ({
-			fullId: id,
-			model: this.modelsById.get(id),
-			enabled: isEnabled(this.enabledIds, id),
-		}));
-	}
-
 	private getFooterText(): string {
-		const enabledCount = this.enabledIds?.filter((id) => this.modelsById.has(id)).length ?? this.allIds.length;
-		const unavailableCount = this.enabledIds?.filter((id) => !this.modelsById.has(id)).length ?? 0;
+		let unavailableCount = 0;
+		if (this.enabledIds) {
+			for (const id of this.enabledIds) {
+				if (!this.modelsById.has(id)) unavailableCount++;
+			}
+		}
+		const enabledCount = (this.enabledIds?.length ?? this.allIds.length) - unavailableCount;
 		const allEnabled = this.enabledIds === null;
 		const countText = allEnabled
 			? "all enabled"
@@ -215,23 +146,54 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 			: theme.fg("dim", `  ${parts.join(" · ")}`);
 	}
 
-	private refresh(): void {
-		const query = this.searchInput.getValue();
-		const items = this.buildItems();
-		this.filteredItems = query
-			? fuzzyFilter(items, query, (item) =>
-					item.model
-						? getModelSearchText({ id: item.model.id, provider: item.model.provider, name: item.model.name })
-						: item.fullId,
-				)
-			: items;
-		this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredItems.length - 1));
-		this.updateList();
+	/** Keep explicit order (including unavailable IDs) ahead of the remaining catalog. */
+	private refresh(selectedId?: string): void {
+		this.items = (this.enabledIds ?? this.allIds).map((fullId) => ({
+			fullId,
+			model: this.modelsById.get(fullId),
+			enabled: true,
+		}));
+		if (this.enabledIds) {
+			const enabled = new Set(this.enabledIds);
+			for (const fullId of this.allIds) {
+				if (!enabled.has(fullId)) this.items.push({ fullId, model: this.modelsById.get(fullId), enabled: false });
+			}
+		}
+		this.filterItems(selectedId);
 		this.footerText.setText(this.getFooterText());
 	}
 
+	private filterItems(selectedId?: string): void {
+		const query = this.searchInput.getValue();
+		this.filteredItems = query
+			? fuzzyFilter(this.items, query, (item) => (item.model ? getModelSearchText(item.model) : item.fullId))
+			: this.items;
+		const index = selectedId ? this.filteredItems.findIndex((item) => item.fullId === selectedId) : -1;
+		this.selectedIndex = index >= 0 ? index : clampIndex(this.selectedIndex, this.filteredItems.length);
+		this.updateList();
+	}
+
+	private enableAll(targetIds: string[], enabled = new Set(this.enabledIds)): void {
+		if (!this.enabledIds) return;
+		for (const id of targetIds) {
+			if (enabled.has(id)) continue;
+			enabled.add(id);
+			this.enabledIds.push(id);
+		}
+		if (this.enabledIds.length === this.allIds.length && this.enabledIds.every((id) => this.modelsById.has(id))) {
+			this.enabledIds = null;
+		}
+	}
+
+	private clearAll(targetIds?: string[]): void {
+		const targets = new Set(targetIds);
+		this.enabledIds = targetIds ? (this.enabledIds ?? this.allIds).filter((id) => !targets.has(id)) : [];
+	}
+
 	private notifyChange(): void {
-		this.callbacks.onChange(this.enabledIds === null ? null : [...this.enabledIds]);
+		this.isDirty = true;
+		this.refresh();
+		this.callbacks.onChange(this.enabledIds?.slice() ?? null);
 	}
 
 	private updateList(): void {
@@ -264,110 +226,72 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 			);
 		}
 
-		if (this.filteredItems.length > 0) {
-			const selected = this.filteredItems[this.selectedIndex];
-			this.listContainer.addChild(new Spacer(1));
-			this.listContainer.addChild(
-				new Text(
-					theme.fg("muted", `  ${selected.model ? `Model Name: ${selected.model.name}` : "Model unavailable"}`),
-					0,
-					0,
-				),
-			);
-		}
+		const selected = this.filteredItems[this.selectedIndex];
+		this.listContainer.addChild(new Spacer(1));
+		this.listContainer.addChild(
+			new Text(theme.fg("muted", `  ${selected.model ? `Model Name: ${selected.model.name}` : "Model unavailable"}`), 0, 0),
+		);
 	}
 
 	handleInput(data: string): void {
 		const kb = getKeybindings();
 
 		// Navigation
-		if (kb.matches(data, "tui.select.up")) {
+		const up = kb.matches(data, "tui.select.up");
+		if (up || kb.matches(data, "tui.select.down")) {
 			if (this.filteredItems.length === 0) return;
-			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, -1);
-			this.updateList();
-			return;
-		}
-		if (kb.matches(data, "tui.select.down")) {
-			if (this.filteredItems.length === 0) return;
-			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, 1);
+			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, up ? -1 : 1);
 			this.updateList();
 			return;
 		}
 
-		// Reorder enabled models
+		const item = this.filteredItems[this.selectedIndex];
+		const ids = this.enabledIds;
 		const reorderUp = kb.matches(data, "app.models.reorderUp");
-		const reorderDown = kb.matches(data, "app.models.reorderDown");
-		if (reorderUp || reorderDown) {
-			if (this.enabledIds === null) return;
-			const item = this.filteredItems[this.selectedIndex];
-			if (item && isEnabled(this.enabledIds, item.fullId)) {
-				const delta = reorderUp ? -1 : 1;
-				const currentIndex = this.enabledIds.indexOf(item.fullId);
-				const newIndex = currentIndex + delta;
-				// Only move if within bounds
-				if (newIndex >= 0 && newIndex < this.enabledIds.length) {
-					this.enabledIds = move(this.enabledIds, item.fullId, delta);
-					this.isDirty = true;
-					this.selectedIndex += delta;
-					this.refresh();
-					this.notifyChange();
-				}
-			}
+		if (reorderUp || kb.matches(data, "app.models.reorderDown")) {
+			if (!ids || !item?.enabled) return;
+			const delta = reorderUp ? -1 : 1;
+			const index = ids.indexOf(item.fullId);
+			const next = index + delta;
+			if (next < 0 || next >= ids.length) return;
+			[ids[index], ids[next]] = [ids[next], ids[index]];
+			this.selectedIndex += delta;
+			this.notifyChange();
 			return;
 		}
 
-		// Toggle on Enter
 		if (kb.matches(data, "tui.select.confirm")) {
-			const item = this.filteredItems[this.selectedIndex];
-			if (item) {
-				this.enabledIds = toggle(this.enabledIds, this.allIds, item.fullId);
-				this.isDirty = true;
-				this.refresh();
-				this.notifyChange();
-			}
-			return;
-		}
-
-		// Enable all (filtered if search active, otherwise all)
-		if (kb.matches(data, "app.models.enableAll")) {
-			const targetIds = this.searchInput.getValue() ? this.filteredItems.map((i) => i.fullId) : undefined;
-			this.enabledIds = enableAll(this.enabledIds, this.allIds, targetIds);
-			this.isDirty = true;
-			this.refresh();
+			if (!item) return;
+			if (ids && item.enabled) ids.splice(ids.indexOf(item.fullId), 1);
+			else if (item.enabled) this.clearAll([item.fullId]);
+			else this.enableAll([item.fullId]);
 			this.notifyChange();
 			return;
 		}
 
-		// Clear all (filtered if search active, otherwise all)
-		if (kb.matches(data, "app.models.clearAll")) {
-			const targetIds = this.searchInput.getValue() ? this.filteredItems.map((i) => i.fullId) : undefined;
-			this.enabledIds = clearAll(this.enabledIds, this.allIds, targetIds);
-			this.isDirty = true;
-			this.refresh();
+		const enable = kb.matches(data, "app.models.enableAll");
+		if (enable || kb.matches(data, "app.models.clearAll")) {
+			const targets = this.searchInput.getValue() ? this.filteredItems.map((row) => row.fullId) : undefined;
+			if (enable) this.enableAll(targets ?? this.allIds);
+			else this.clearAll(targets);
 			this.notifyChange();
 			return;
 		}
 
-		// Toggle provider of current item
 		if (kb.matches(data, "app.models.toggleProvider")) {
-			const item = this.filteredItems[this.selectedIndex];
-			if (item?.model) {
-				const provider = item.model.provider;
-				const providerIds = this.allIds.filter((id) => this.modelsById.get(id)!.provider === provider);
-				const allEnabled = providerIds.every((id) => isEnabled(this.enabledIds, id));
-				this.enabledIds = allEnabled
-					? clearAll(this.enabledIds, this.allIds, providerIds)
-					: enableAll(this.enabledIds, this.allIds, providerIds);
-				this.isDirty = true;
-				this.refresh();
-				this.notifyChange();
-			}
+			if (!item?.model) return;
+			const provider = item.model.provider;
+			const targets = this.allIds.filter((id) => this.modelsById.get(id)?.provider === provider);
+			const enabled = new Set(ids);
+			if (ids && targets.some((id) => !enabled.has(id))) this.enableAll(targets, enabled);
+			else this.clearAll(targets);
+			this.notifyChange();
 			return;
 		}
 
 		// Save/persist to settings
 		if (kb.matches(data, "app.models.save")) {
-			this.callbacks.onPersist(this.enabledIds === null ? null : [...this.enabledIds]);
+			this.callbacks.onPersist(ids?.slice() ?? null);
 			this.isDirty = false;
 			this.footerText.setText(this.getFooterText());
 			return;
@@ -377,7 +301,7 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 		if (matchesKey(data, Key.ctrl("c"))) {
 			if (this.searchInput.getValue()) {
 				this.searchInput.setValue("");
-				this.refresh();
+				this.filterItems();
 			} else {
 				this.callbacks.onCancel();
 			}
@@ -392,7 +316,7 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 
 		// Pass everything else to search input
 		this.searchInput.handleInput(data);
-		this.refresh();
+		this.filterItems();
 	}
 
 	getSearchInput(): Input {

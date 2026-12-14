@@ -23,7 +23,7 @@ import { canonicalizePath as _canonicalizePath } from "../../../../utils/storage
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyHint, keyText } from "../../../../ui-kit/keybinding-hints.ts";
-import { filterAndSortSessions, hasSessionName, type NameFilter, type SortMode } from "./session-selector-search.ts";
+import { filterAndSortSessions, type NameFilter, type SortMode } from "./session-selector-search.ts";
 
 type SessionScope = "current" | "all";
 
@@ -218,54 +218,60 @@ interface FlatSessionNode {
 	ancestorContinues: boolean[];
 }
 
-/**
- * Build a tree structure from sessions based on parentSessionPath.
- * Returns root nodes sorted by modified date (descending).
- */
-function buildSessionTree(sessions: SessionInfo[]): SessionTreeNode[] {
-	const byPath = new Map<string, SessionTreeNode>();
+interface TreePaths {
+	source: string;
+	sourceParent?: string;
+	path: string;
+	parent?: string;
+}
 
-	for (const session of sessions) {
-		const sessionPath = canonicalizePath(session.path) ?? session.path;
-		byPath.set(sessionPath, { session, children: [], latestActivity: session.modified.getTime() });
+/**
+ * Progress snapshots share SessionInfo objects. Resolve aliases once per loaded session,
+ * never for flat lists, and never reuse these display hints for deletion checks.
+ */
+function buildSessionTree(sessions: SessionInfo[], paths: WeakMap<SessionInfo, TreePaths>): SessionTreeNode[] {
+	const nodes = sessions.map((session): SessionTreeNode => ({
+		session,
+		children: [],
+		latestActivity: session.modified.getTime(),
+	}));
+	const byActivity = (a: SessionTreeNode, b: SessionTreeNode) => b.latestActivity - a.latestActivity;
+	if (!sessions.some((s) => s.parentSessionPath)) return nodes.sort(byActivity);
+
+	const byPath = new Map<string, SessionTreeNode>();
+	for (const node of nodes) {
+		const { session } = node;
+		let resolved = paths.get(session);
+		if (!resolved || resolved.source !== session.path || resolved.sourceParent !== session.parentSessionPath) {
+			resolved = {
+				source: session.path,
+				sourceParent: session.parentSessionPath,
+				path: _canonicalizePath(session.path),
+				parent: canonicalizePath(session.parentSessionPath),
+			};
+			paths.set(session, resolved);
+		}
+		byPath.set(resolved.path, node);
 	}
 
 	const roots: SessionTreeNode[] = [];
-
-	for (const session of sessions) {
-		const sessionPath = canonicalizePath(session.path) ?? session.path;
-		const node = byPath.get(sessionPath)!;
-		const parentPath = canonicalizePath(session.parentSessionPath);
-
-		if (parentPath && byPath.has(parentPath)) {
-			byPath.get(parentPath)!.children.push(node);
-		} else {
-			roots.push(node);
-		}
+	for (const node of nodes) {
+		const path = paths.get(node.session)!.parent;
+		const parent = path && byPath.get(path);
+		if (parent) parent.children.push(node);
+		else roots.push(node);
 	}
 
-	const updateLatestActivity = (node: SessionTreeNode): number => {
-		let latestActivity = node.session.modified.getTime();
-		for (const child of node.children) {
-			latestActivity = Math.max(latestActivity, updateLatestActivity(child));
-		}
-		node.latestActivity = latestActivity;
-		return latestActivity;
-	};
-
-	for (const root of roots) {
-		updateLatestActivity(root);
-	}
-
-	// Sort children and roots by latest activity in each subtree (descending)
-	const sortNodes = (nodes: SessionTreeNode[]): void => {
-		nodes.sort((a, b) => b.latestActivity - a.latestActivity);
-		for (const node of nodes) {
+	// Order siblings by the newest activity anywhere below them, in one post-order walk.
+	const sortNodes = (siblings: SessionTreeNode[]): void => {
+		for (const node of siblings) {
+			if (!node.children.length) continue;
 			sortNodes(node.children);
+			for (const child of node.children) node.latestActivity = Math.max(node.latestActivity, child.latestActivity);
 		}
+		if (siblings.length > 1) siblings.sort(byActivity);
 	};
 	sortNodes(roots);
-
 	return roots;
 }
 
@@ -278,11 +284,10 @@ function flattenSessionTree(roots: SessionTreeNode[]): FlatSessionNode[] {
 	const walk = (node: SessionTreeNode, depth: number, ancestorContinues: boolean[], isLast: boolean): void => {
 		result.push({ session: node.session, depth, isLast, ancestorContinues });
 
+		if (!node.children.length) return;
+		const prefix = [...ancestorContinues, depth > 0 && !isLast];
 		for (let i = 0; i < node.children.length; i++) {
-			const childIsLast = i === node.children.length - 1;
-			// Only show continuation line for non-root ancestors
-			const continues = depth > 0 ? !isLast : false;
-			walk(node.children[i]!, depth + 1, [...ancestorContinues, continues], childIsLast);
+			walk(node.children[i]!, depth + 1, prefix, i === node.children.length - 1);
 		}
 	};
 
@@ -303,6 +308,7 @@ class SessionList implements Component, Focusable {
 	}
 	private allSessions: SessionInfo[] = [];
 	private filteredSessions: FlatSessionNode[] = [];
+	private readonly treePaths = new WeakMap<SessionInfo, TreePaths>();
 	private selectedIndex: number = 0;
 	private selectionTouched = false;
 	private searchInput: Input;
@@ -392,17 +398,10 @@ class SessionList implements Component, Focusable {
 	}
 
 	private filterSessions(query: string): void {
-		const trimmed = query.trim();
-		const nameFiltered =
-			this.nameFilter === "all" ? this.allSessions : this.allSessions.filter((session) => hasSessionName(session));
-
-		if (this.sortMode === "threaded" && !trimmed) {
-			// Threaded mode without search: show tree structure
-			const roots = buildSessionTree(nameFiltered);
-			this.filteredSessions = flattenSessionTree(roots);
+		const filtered = filterAndSortSessions(this.allSessions, query, this.sortMode, this.nameFilter);
+		if (this.sortMode === "threaded" && !query.trim()) {
+			this.filteredSessions = flattenSessionTree(buildSessionTree(filtered, this.treePaths));
 		} else {
-			// Other modes or with search: flat list
-			const filtered = filterAndSortSessions(nameFiltered, query, this.sortMode, "all");
 			this.filteredSessions = filtered.map((session) => ({
 				session,
 				depth: 0,
@@ -502,8 +501,8 @@ class SessionList implements Component, Focusable {
 
 			// Calculate available width for message
 			const prefixWidth = visibleWidth(prefix);
-			const rightWidth = visibleWidth(rightPart) + 2; // +2 for spacing
-			const availableForMsg = width - 2 - prefixWidth - rightWidth; // -2 for cursor
+			const rightWidth = visibleWidth(rightPart);
+			const availableForMsg = width - 4 - prefixWidth - rightWidth; // Cursor and spacing
 
 			const truncatedMsg = truncateToWidth(normalizedMessage, Math.max(10, availableForMsg), "…");
 
@@ -524,7 +523,7 @@ class SessionList implements Component, Focusable {
 			// Build line
 			const leftPart = cursor + theme.fg("dim", prefix) + styledMsg;
 			const leftWidth = visibleWidth(leftPart);
-			const spacing = Math.max(1, width - leftWidth - visibleWidth(rightPart));
+			const spacing = Math.max(1, width - leftWidth - rightWidth);
 			const styledRight = theme.fg(isConfirmingDelete ? "error" : "dim", rightPart);
 
 			let line = leftPart + " ".repeat(spacing) + styledRight;

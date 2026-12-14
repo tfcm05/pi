@@ -15,7 +15,12 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "../../shared/schema/messages.ts";
-import type { ReadonlySessionManager } from "../../persistence/session-manager.ts";
+import {
+	getResidentBranch,
+	hydrateSessionEntries,
+	type ReadonlySessionManager,
+	SessionManager,
+} from "../../persistence/session-manager.ts";
 import type { SessionEntry } from "../../shared/schema/session-entry.ts";
 import { toBriefInput } from "./brief/adapter.ts";
 import { compileRanked } from "./brief/summarize.ts";
@@ -70,39 +75,22 @@ export function collectEntriesForBranchSummary(
 	oldLeafId: string | null,
 	targetId: string,
 ): CollectEntriesResult {
-	// If no old position, nothing to summarize
-	if (!oldLeafId) {
-		return { entries: [], commonAncestorId: null };
+	if (!oldLeafId) return { entries: [], commonAncestorId: null };
+
+	// Both paths are root-first. A jump to an ancestor needs only the current path.
+	const manager = session instanceof SessionManager ? session : undefined;
+	const path = getResidentBranch(session, manager?.getLeafId() === oldLeafId ? undefined : oldLeafId);
+	let shared = path.findLastIndex((entry) => entry.id === targetId) + 1;
+	if (!shared) {
+		const target = getResidentBranch(session, targetId);
+		while (shared < path.length && path[shared].id === target[shared]?.id) shared++;
 	}
 
-	// Find common ancestor (deepest node that's on both paths)
-	const oldPath = new Set(session.getBranch(oldLeafId).map((e) => e.id));
-	const targetPath = session.getBranch(targetId);
-
-	// targetPath is root-first, so iterate backwards to find deepest common ancestor
-	let commonAncestorId: string | null = null;
-	for (let i = targetPath.length - 1; i >= 0; i--) {
-		if (oldPath.has(targetPath[i].id)) {
-			commonAncestorId = targetPath[i].id;
-			break;
-		}
-	}
-
-	// Collect entries from old leaf back to common ancestor
-	const entries: SessionEntry[] = [];
-	let current: string | null = oldLeafId;
-
-	while (current && current !== commonAncestorId) {
-		const entry = session.getEntry(current);
-		if (!entry) break;
-		entries.push(entry);
-		current = entry.parentId;
-	}
-
-	// Reverse to get chronological order
-	entries.reverse();
-
-	return { entries, commonAncestorId };
+	const suffix = path.slice(shared);
+	const entries = manager
+		? hydrateSessionEntries(manager, suffix)
+		: suffix.map((entry) => session.getEntry(entry.id) ?? entry);
+	return { entries, commonAncestorId: path[shared - 1]?.id ?? null };
 }
 
 // ============================================================================

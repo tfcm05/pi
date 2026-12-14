@@ -129,31 +129,29 @@ export function findLatestResponse(messages: readonly AgentMessage[]): Assistant
 export function getBranchSelection(
 	branch: readonly SessionEntry[],
 	getModel: (provider: string, modelId: string) => Model<Api> | undefined,
+	session: { getEntry(id: string): SessionEntry | undefined },
 ): { provider: string; modelId: string } | undefined {
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (entry.type === "model_change") {
-			return { provider: entry.provider, modelId: entry.modelId };
-		}
-		if (entry.type === "message" && entry.message.role === "assistant" && !isVirtualModel(entry.message)) {
-			const response = { provider: entry.message.provider, modelId: entry.message.model };
-			const change = findLastModelChange(branch, i);
-			const model = change && getModel(change.provider, change.modelId);
-			return change && model && isVirtualModel(model) ? change : response;
-		}
+	let change: { provider: string; modelId: string } | undefined;
+	let boundary = branch.length - 1;
+	for (; boundary >= 0; boundary--) {
+		const entry = branch[boundary];
+		if (entry.type !== "model_change") continue;
+		change = { provider: entry.provider, modelId: entry.modelId };
+		if (boundary === branch.length - 1) return change;
+		const model = getModel(change.provider, change.modelId);
+		if (model && isVirtualModel(model)) return change;
+		break;
 	}
-	return undefined;
-}
-
-function findLastModelChange(
-	branch: readonly SessionEntry[],
-	before: number,
-): { provider: string; modelId: string } | undefined {
-	for (let i = before - 1; i >= 0; i--) {
+	for (let i = branch.length - 1; i > boundary; i--) {
 		const entry = branch[i];
-		if (entry.type === "model_change") return { provider: entry.provider, modelId: entry.modelId };
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		// A failed virtual route can hide an earlier physical response outside the working set.
+		// Index-only messages carry prices and model IDs, but only JSONL supplies the API.
+		const row = "api" in entry.message ? entry : session.getEntry(entry.id);
+		if (row?.type !== "message" || row.message.role !== "assistant" || !("api" in row.message)) continue;
+		if (!isVirtualModel(row.message)) return { provider: row.message.provider, modelId: row.message.model };
 	}
-	return undefined;
+	return change;
 }
 
 /** Latest router state a session branch stores for a virtual model. */

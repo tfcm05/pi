@@ -4,6 +4,7 @@ import {
 	Container,
 	Markdown,
 	type MarkdownTheme,
+	markComponentDirty,
 	MouseRegion,
 	Spacer,
 	Text,
@@ -13,17 +14,12 @@ import { getMarkdownTheme, theme } from "../../../../ui-kit/theme/theme.ts";
 import { createMarkdownTransform } from "../render/markdown-transform.ts";
 import { wrapInOsc133Zone } from "./osc133-zone.ts";
 
+type SlotKind = "spacer" | "text" | "thinking" | "hidden" | "stop";
+
 interface ContentSlot {
 	key: string;
-	text: string;
 	component: Component;
-	setText?: (text: string) => void;
-}
-
-interface ContentSpec {
-	key: string;
-	text: string;
-	create: () => Pick<ContentSlot, "component" | "setText">;
+	body?: Markdown | Text;
 }
 
 /**
@@ -104,8 +100,82 @@ export class AssistantMessageComponent extends Container {
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
 		this.contentDirty = false;
-		this.adoptSpecs(this.contentSpecs(message));
-		super.invalidate();
+
+		// The streaming prefix normally stays in place. Only index the old suffix when
+		// a block is inserted, removed or toggled, so later Markdown instances survive.
+		const slots = this.contentSlots;
+		let displaced: Map<string, ContentSlot> | undefined;
+		let cursor = 0;
+		const append = (kind: SlotKind, index: number, text = "") => {
+			const key = `${kind}:${index}`;
+			let slot = slots[cursor];
+			if (slot?.key !== key) {
+				if (slot) displaced ??= new Map(slots.slice(cursor).map((item) => [item.key, item]));
+				slot = displaced?.get(key) ?? this.createSlot(key, kind, index);
+				slots[cursor] = slot;
+			}
+			slot.body?.setText(text);
+			cursor++;
+		};
+
+		let thinkingRun = 0;
+		let needsSpace = true;
+		this.hasToolCalls = false;
+		for (let i = 0; i < message.content.length; i++) {
+			const block = message.content[i];
+			if (block.type === "toolCall") {
+				this.hasToolCalls = true;
+				continue;
+			}
+			if (block.type === "text") {
+				const text = block.text.trim();
+				if (!text) continue;
+				if (needsSpace) append("spacer", thinkingRun);
+				append("text", i, text);
+				needsSpace = false;
+			} else if (block.type === "thinking") {
+				const hidden = this.thinkingVisibilityOverrides.get(thinkingRun) ?? this.hideThinkingBlock;
+				let body = "";
+				for (; i < message.content.length; i++) {
+					const part = message.content[i];
+					if (part.type !== "thinking") break;
+					if (hidden && body) continue;
+					const text = part.thinking.trim();
+					if (text) body = body ? `${body}\n\n${text}` : text;
+				}
+				i--;
+				if (!body) continue;
+				if (needsSpace) append("spacer", thinkingRun);
+				if (hidden) append("hidden", thinkingRun, theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel)));
+				else append("thinking", thinkingRun, body);
+				thinkingRun++;
+				needsSpace = true;
+			}
+		}
+
+		let stop: string | undefined;
+		if (message.stopReason === "length") {
+			stop = "Response was truncated before completion.";
+		} else if (!this.hasToolCalls && message.stopReason === "aborted") {
+			stop =
+				message.errorMessage && message.errorMessage !== "Request was aborted"
+					? message.errorMessage
+					: "Operation aborted";
+		} else if (!this.hasToolCalls && message.stopReason === "error") {
+			stop = `Error: ${message.errorMessage || "Unknown error"}`;
+		}
+		if (stop) {
+			append("spacer", -1);
+			append("stop", 0, theme.fg("error", stop));
+		}
+
+		slots.length = cursor;
+		const container = this.contentContainer;
+		if (container.children.some((child, i) => child !== slots[i]?.component)) container.clear();
+		for (let i = container.children.length; i < cursor; i++) container.addChild(slots[i].component);
+		// Transforms can change even with identical text (notably on stream end).
+		// One subtree eviction suffices; don't recursively invalidate every child twice.
+		markComponentDirty(this);
 	}
 
 	private toggleThinking(runIndex: number): void {
@@ -114,173 +184,33 @@ export class AssistantMessageComponent extends Container {
 		if (this.lastMessage) this.updateContent(this.lastMessage);
 	}
 
-	private adoptSpecs(specs: ContentSpec[]): void {
-		const previous = this.contentSlots;
-		const used = new Array<boolean>(previous.length).fill(false);
-		const adopted: ContentSlot[] = [];
-		for (const spec of specs) {
-			let match = -1;
-			const preferred = adopted.length;
-			if (preferred < previous.length && !used[preferred] && previous[preferred]?.key === spec.key) {
-				match = preferred;
-			} else {
-				for (let index = 0; index < previous.length; index++) {
-					if (!used[index] && previous[index]?.key === spec.key) {
-						match = index;
-						break;
-					}
-				}
-			}
-			if (match === -1) {
-				adopted.push({ key: spec.key, text: spec.text, ...spec.create() });
-				continue;
-			}
-			used[match] = true;
-			const existing = previous[match]!;
-			if (spec.text !== existing.text && existing.setText) {
-				existing.setText(spec.text);
-				existing.text = spec.text;
-			}
-			adopted.push(existing);
+	private createSlot(key: string, kind: SlotKind, index: number): ContentSlot {
+		if (kind === "spacer") return { key, component: new Spacer(1) };
+		const thinking = kind === "thinking";
+		let body: Markdown | Text;
+		if (thinking || kind === "text") {
+			const transform = createMarkdownTransform(
+				thinking ? "assistant-thinking" : "assistant",
+				() => this.isStreaming,
+				this.markdownTransformers,
+			);
+			body = new Markdown(
+				"",
+				this.outputPad,
+				0,
+				this.markdownTheme,
+				thinking ? { color: (value) => theme.fg("thinkingText", value), italic: true } : undefined,
+				{ transform },
+			);
+		} else {
+			body = new Text("", this.outputPad, 0);
 		}
-		const children = this.contentContainer.children;
-		const same =
-			adopted.length === children.length && adopted.every((slot, index) => slot.component === children[index]);
-		if (!same) {
-			this.contentContainer.clear();
-			for (const slot of adopted) this.contentContainer.addChild(slot.component);
-		}
-		this.contentSlots = adopted;
-		this.contentContainer.invalidate();
-	}
-
-	private contentSpecs(message: AssistantMessage): ContentSpec[] {
-		const specs: ContentSpec[] = [];
-		const hasVisibleContent = message.content.some(
-			(block) =>
-				(block.type === "text" && block.text.trim()) || (block.type === "thinking" && block.thinking.trim()),
-		);
-		if (hasVisibleContent) {
-			specs.push({
-				key: "spacer:lead",
-				text: "",
-				create: () => ({ component: new Spacer(1) }),
-			});
-		}
-
-		let thinkingRunIndex = 0;
-		for (let index = 0; index < message.content.length; index++) {
-			const content = message.content[index];
-			if (content?.type === "text" && content.text.trim()) {
-				const text = content.text.trim();
-				specs.push({
-					key: `text:${index}`,
-					text,
-					create: () => {
-						const markdown = new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, {
-							transform: createMarkdownTransform("assistant", () => this.isStreaming, this.markdownTransformers),
-						});
-						return { component: markdown, setText: (value) => markdown.setText(value) };
-					},
-				});
-			} else if (content?.type === "thinking") {
-				const thinkingBlocks: string[] = [];
-				for (; index < message.content.length; index++) {
-					const thinkingContent = message.content[index];
-					if (thinkingContent?.type !== "thinking") break;
-					const thinking = thinkingContent.thinking.trim();
-					if (thinking) thinkingBlocks.push(thinking);
-				}
-				index--;
-				if (thinkingBlocks.length === 0) continue;
-
-				const hasVisibleContentAfter = message.content
-					.slice(index + 1)
-					.some(
-						(block) =>
-							(block.type === "text" && block.text.trim()) ||
-							(block.type === "thinking" && block.thinking.trim()),
-					);
-				const runIndex = thinkingRunIndex++;
-				const hidden = this.thinkingVisibilityOverrides.get(runIndex) ?? this.hideThinkingBlock;
-				const body = thinkingBlocks.join("\n\n");
-				const visibleText = hidden ? this.hiddenThinkingLabel : body;
-				specs.push({
-					key: `think:${runIndex}:${hidden}`,
-					text: visibleText,
-					create: () => {
-						const inner = hidden
-							? new Text(theme.italic(theme.fg("thinkingText", visibleText)), this.outputPad, 0)
-							: new Markdown(
-									body,
-									this.outputPad,
-									0,
-									this.markdownTheme,
-									{
-										color: (value: string) => theme.fg("thinkingText", value),
-										italic: true,
-									},
-									{
-										transform: createMarkdownTransform(
-											"assistant-thinking",
-											() => this.isStreaming,
-											this.markdownTransformers,
-										),
-									},
-								);
-						const region = new MouseRegion(inner, (event) => {
-							if (event.type !== "click" || event.button !== "left") return undefined;
-							this.toggleThinking(runIndex);
-							return { handled: true };
-						});
-						return {
-							component: region,
-							setText: hidden
-								? (value) => inner.setText(theme.italic(theme.fg("thinkingText", value)))
-								: (value) => inner.setText(value),
-						};
-					},
-				});
-				if (hasVisibleContentAfter) {
-					specs.push({
-						key: `spacer:after:${runIndex}`,
-						text: "",
-						create: () => ({ component: new Spacer(1) }),
-					});
-				}
-			}
-		}
-
-		const hasToolCalls = message.content.some((block) => block.type === "toolCall");
-		this.hasToolCalls = hasToolCalls;
-		if (message.stopReason === "length") {
-			this.pushStop(specs, "length", "Response was truncated before completion.");
-		} else if (!hasToolCalls && message.stopReason === "aborted") {
-			const abortMessage =
-				message.errorMessage && message.errorMessage !== "Request was aborted"
-					? message.errorMessage
-					: "Operation aborted";
-			this.pushStop(specs, "aborted", abortMessage);
-		} else if (!hasToolCalls && message.stopReason === "error") {
-			this.pushStop(specs, "error", `Error: ${message.errorMessage || "Unknown error"}`);
-		}
-		return specs;
-	}
-
-	private pushStop(specs: ContentSpec[], reason: string, message: string): void {
-		const text = theme.fg("error", message);
-		specs.push({
-			key: `spacer:stop:${reason}`,
-			text: "",
-			create: () => ({ component: new Spacer(1) }),
+		if (!thinking && kind !== "hidden") return { key, component: body, body };
+		const component = new MouseRegion(body, (event) => {
+			if (event.type !== "click" || event.button !== "left") return undefined;
+			this.toggleThinking(index);
+			return { handled: true };
 		});
-		specs.push({
-			key: `stop:${reason}`,
-			text,
-			create: () => {
-				const label = new Text(text, this.outputPad, 0);
-				return { component: label, setText: (value) => label.setText(value) };
-			},
-		});
+		return { key, component, body };
 	}
 }

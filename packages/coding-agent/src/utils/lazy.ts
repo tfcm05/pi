@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import type * as Diff from "diff";
 import type { createJiti, Jiti } from "jiti";
+import type * as Glob from "minimatch";
 import type * as SyntaxHighlight from "./render/syntax-highlight.ts";
 import { getBundleEntryUrl, isBunBinary, isBundledNode } from "./storage/config.ts";
 
@@ -32,6 +33,14 @@ export function lazyModule<T>(id: string, bundled: () => T, from = import.meta.u
 		cached = await fallback.import<T>(url);
 	};
 	return load;
+}
+
+const loadMinimatch = /* @__PURE__ */ lazyModule<typeof Glob>("minimatch", () => require("minimatch"));
+
+/** Load glob support only for patterns, then reuse the matcher across candidates. */
+export function compileGlob(pattern: string, options?: Glob.MinimatchOptions): Glob.Minimatch {
+	const { Minimatch } = loadMinimatch();
+	return new Minimatch(pattern, options);
 }
 
 export const loadDiff = /* @__PURE__ */ lazyModule<typeof Diff>("diff", () => require("diff"));

@@ -1,4 +1,4 @@
-import type { AssistantMessage, ImageContent, Message, TextContent, TranscriptContext, Usage } from "../../types.ts";
+import type { ImageContent, Message, TextContent, TranscriptContext, Usage } from "../../types.ts";
 import { getSystemMessageText } from "../wire/text.ts";
 
 export interface ContextUsageEstimate {
@@ -68,47 +68,36 @@ export function estimateMessageTokens(message: Message): number {
 	return Math.ceil(chars / CHARS_PER_TOKEN);
 }
 
-function getLastAssistantUsageInfo(messages: readonly Message[]): { usage: Usage; index: number } | undefined {
-	let latestPrefixTimestamp = Number.NEGATIVE_INFINITY;
-	let usageInfo: { usage: Usage; index: number } | undefined;
-
-	for (let i = 0; i < messages.length; i++) {
-		const message = messages[i];
-		if (message.role === "assistant") {
-			const assistant = message as AssistantMessage;
-			// A newer prefix message was inserted after this response (for example, a
-			// compaction summary), so its usage cannot describe the current prefix.
-			const usageAppliesToPrefix = assistant.timestamp >= latestPrefixTimestamp;
-			if (
-				usageAppliesToPrefix &&
-				assistant.stopReason !== "aborted" &&
-				assistant.stopReason !== "error" &&
-				calculateContextTokens(assistant.usage) > 0
-			) {
-				usageInfo = { usage: assistant.usage, index: i };
-			}
-		}
-		latestPrefixTimestamp = Math.max(latestPrefixTimestamp, message.timestamp);
-	}
-
-	return usageInfo;
-}
-
 export function estimateContextTokens(context: TranscriptContext | readonly Message[]): ContextUsageEstimate {
 	const messages = "messages" in context ? context.messages : context;
-	const usageInfo = getLastAssistantUsageInfo(messages);
-	if (usageInfo) {
-		const usageTokens = calculateContextTokens(usageInfo.usage);
-		let trailingTokens = 0;
-		for (let i = usageInfo.index + 1; i < messages.length; i++) {
-			trailingTokens += estimateMessageTokens(messages[i]);
+	let lastUsageIndex: number | null = null;
+	let usageTimestamp = 0;
+	let usageTokens = 0;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		// A newer prefix (e.g. an inserted summary) invalidates the candidate and every
+		// reply we skipped behind it. In chronological order we only read one usage block.
+		if (lastUsageIndex !== null) {
+			if (message.timestamp <= usageTimestamp) continue;
+			lastUsageIndex = null;
+			usageTokens = 0;
 		}
-		return { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, lastUsageIndex: usageInfo.index };
+		if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error") continue;
+		const timestamp = Number(message.timestamp);
+		if (Number.isNaN(timestamp) || !message.usage) continue;
+		const tokens = calculateContextTokens(message.usage);
+		if (tokens > 0) {
+			lastUsageIndex = i;
+			usageTimestamp = timestamp;
+			usageTokens = tokens;
+		}
 	}
 
-	let tokens = 0;
-	for (const message of messages) tokens += estimateMessageTokens(message);
-	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+	let trailingTokens = 0;
+	for (let i = (lastUsageIndex ?? -1) + 1; i < messages.length; i++) {
+		trailingTokens += estimateMessageTokens(messages[i]);
+	}
+	return { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, lastUsageIndex };
 }
 
 function estimateToolsTokens(tools: readonly unknown[] | undefined): number {

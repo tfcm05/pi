@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import chalk from "chalk";
 import lockfile from "proper-lockfile";
+import { getPackageCommandName } from "../input/args.ts";
 import { selectConfig } from "./config-selector.ts";
 import { createProjectTrustContext, resolveProjectTrustedWithExtensions } from "./project-trust.ts";
 import { APP_NAME, CONFIG_DIR_NAME, getAgentDir, getPackageDir } from "../../utils/storage/config.ts";
@@ -210,15 +211,8 @@ Options:
 
 function parsePackageCommand(args: string[]): PackageCommandOptions | undefined {
 	const [rawCommand, ...rest] = args;
-	let command: PackageCommand | undefined;
-	if (rawCommand === "uninstall") {
-		command = "remove";
-	} else if (rawCommand === "install" || rawCommand === "remove" || rawCommand === "update" || rawCommand === "list") {
-		command = rawCommand;
-	}
-	if (!command) {
-		return undefined;
-	}
+	const command = getPackageCommandName(rawCommand);
+	if (!command) return undefined;
 
 	let local = false;
 	let projectTrustOverride: boolean | undefined;

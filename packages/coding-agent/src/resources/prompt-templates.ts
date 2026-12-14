@@ -124,85 +124,6 @@ export function substituteArgs(content: string, args: string[]): string {
 	);
 }
 
-function loadTemplateFromFile(
-	filePath: string,
-	sourceInfo: SourceInfo,
-): { template: PromptTemplate | null; diagnostics: ResourceDiagnostic[] } {
-	const diagnostics: ResourceDiagnostic[] = [];
-	let rawContent: string;
-	try {
-		rawContent = readFileSync(filePath, "utf-8");
-	} catch (error) {
-		const message = error instanceof Error ? error.message : "failed to read prompt template file";
-		diagnostics.push({ type: "warning", message, path: filePath });
-		return { template: null, diagnostics };
-	}
-
-	let frontmatter: Record<string, unknown>;
-	let body: string;
-	try {
-		({ frontmatter, body } = parseFrontmatter(rawContent));
-	} catch (error) {
-		const message = error instanceof Error ? error.message : "failed to parse prompt template file";
-		diagnostics.push({ type: "warning", message, path: filePath });
-		return { template: null, diagnostics };
-	}
-
-	const name = basename(filePath).replace(/\.md$/, "");
-
-	// Get description from frontmatter or first non-empty line
-	let description = typeof frontmatter.description === "string" ? frontmatter.description : "";
-	if (!description) {
-		const firstLine = body.split("\n").find((line) => line.trim());
-		if (firstLine) {
-			// Truncate if too long
-			description = firstLine.slice(0, 60);
-			if (firstLine.length > 60) description += "...";
-		}
-	}
-
-	const argumentHint = typeof frontmatter["argument-hint"] === "string" ? frontmatter["argument-hint"] : undefined;
-	return {
-		template: {
-			name,
-			description,
-			...(argumentHint && { argumentHint }),
-			content: body,
-			sourceInfo,
-			filePath,
-		},
-		diagnostics,
-	};
-}
-
-/**
- * Scan a directory for .md files (non-recursive) and load them as prompt templates.
- */
-function loadTemplatesFromDir(dir: string, getSourceInfo: (filePath: string) => SourceInfo): LoadPromptTemplatesResult {
-	const templates: PromptTemplate[] = [];
-	const diagnostics: ResourceDiagnostic[] = [];
-
-	if (!existsSync(dir)) {
-		return { templates, diagnostics };
-	}
-
-	try {
-		for (const entry of readDirEntries(dir)) {
-			if (entry.isFile && entry.name.endsWith(".md")) {
-				const result = loadTemplateFromFile(entry.path, getSourceInfo(entry.path));
-				if (result.template) {
-					templates.push(result.template);
-				}
-				diagnostics.push(...result.diagnostics);
-			}
-		}
-	} catch {
-		return { templates, diagnostics };
-	}
-
-	return { templates, diagnostics };
-}
-
 export interface LoadPromptTemplatesOptions {
 	/** Working directory for project-local templates. */
 	cwd: string;
@@ -226,71 +147,80 @@ export interface LoadPromptTemplatesResult {
  * 3. Explicit prompt paths
  */
 export function loadPromptTemplates(options: LoadPromptTemplatesOptions): LoadPromptTemplatesResult {
-	const resolvedCwd = resolvePath(options.cwd);
-	const resolvedAgentDir = resolvePath(options.agentDir);
-	const promptPaths = options.promptPaths;
-	const includeDefaults = options.includeDefaults;
-
+	const cwd = resolvePath(options.cwd);
+	const userDir = join(resolvePath(options.agentDir), "prompts");
+	const projectDir = resolve(cwd, CONFIG_DIR_NAME, "prompts");
 	const templates: PromptTemplate[] = [];
 	const diagnostics: ResourceDiagnostic[] = [];
-	const addResult = (result: LoadPromptTemplatesResult): void => {
-		templates.push(...result.templates);
-		diagnostics.push(...result.diagnostics);
-	};
 
-	const globalPromptsDir = join(resolvedAgentDir, "prompts");
-	const projectPromptsDir = resolve(resolvedCwd, CONFIG_DIR_NAME, "prompts");
-
-	const getSourceInfo = (resolvedPath: string): SourceInfo => {
-		if (isUnderPath(resolvedPath, globalPromptsDir)) {
-			return createSyntheticSourceInfo(resolvedPath, {
-				source: "local",
-				scope: "user",
-				baseDir: globalPromptsDir,
-			});
-		}
-		if (isUnderPath(resolvedPath, projectPromptsDir)) {
-			return createSyntheticSourceInfo(resolvedPath, {
-				source: "local",
-				scope: "project",
-				baseDir: projectPromptsDir,
-			});
-		}
-		return createSyntheticSourceInfo(resolvedPath, {
-			source: "local",
-			baseDir: statSync(resolvedPath).isDirectory() ? resolvedPath : dirname(resolvedPath),
-		});
-	};
-
-	if (includeDefaults) {
-		addResult(loadTemplatesFromDir(globalPromptsDir, getSourceInfo));
-		addResult(loadTemplatesFromDir(projectPromptsDir, getSourceInfo));
-	}
-
-	// 3. Load explicit prompt paths
-	for (const rawPath of promptPaths) {
-		const resolvedPath = resolvePath(rawPath, resolvedCwd, { trim: true });
-		if (!existsSync(resolvedPath)) {
-			continue;
-		}
-
+	function addFile(filePath: string) {
+		let raw: string;
 		try {
-			const stats = statSync(resolvedPath);
-			if (stats.isDirectory()) {
-				addResult(loadTemplatesFromDir(resolvedPath, getSourceInfo));
-			} else if (stats.isFile() && resolvedPath.endsWith(".md")) {
-				const result = loadTemplateFromFile(resolvedPath, getSourceInfo(resolvedPath));
-				if (result.template) {
-					templates.push(result.template);
-				}
-				diagnostics.push(...result.diagnostics);
-			}
+			raw = readFileSync(filePath, "utf8");
 		} catch (error) {
-			const message = error instanceof Error ? error.message : "failed to read prompt template path";
-			diagnostics.push({ type: "warning", message, path: resolvedPath });
+			const message = error instanceof Error ? error.message : "failed to read prompt template file";
+			diagnostics.push({ type: "warning", message, path: filePath });
+			return;
 		}
+
+		let frontmatter: Record<string, unknown>;
+		let body: string;
+		try {
+			({ frontmatter, body } = parseFrontmatter(raw));
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "failed to parse prompt template file";
+			diagnostics.push({ type: "warning", message, path: filePath });
+			return;
+		}
+
+		let description = typeof frontmatter.description === "string" ? frontmatter.description : "";
+		if (!description) {
+			// Preserve indentation on the first nonblank line without splitting the entire template.
+			const first = body.search(/\S/);
+			if (first !== -1) {
+				const start = body.lastIndexOf("\n", first) + 1;
+				const line = body.slice(start, start + 61).split("\n", 1)[0];
+				description = line.length > 60 ? `${line.slice(0, 60)}...` : line;
+			}
+		}
+		const hint = frontmatter["argument-hint"];
+		const scope = isUnderPath(filePath, userDir) ? "user" : isUnderPath(filePath, projectDir) ? "project" : undefined;
+		const baseDir = scope === "user" ? userDir : scope === "project" ? projectDir : dirname(filePath);
+		templates.push({
+			name: basename(filePath).replace(/\.md$/, ""),
+			description,
+			...(typeof hint === "string" && hint && { argumentHint: hint }),
+			content: body,
+			sourceInfo: createSyntheticSourceInfo(filePath, { source: "local", scope, baseDir }),
+			filePath,
+		});
 	}
 
+	function addDirectory(dir: string) {
+		try {
+			for (const entry of readDirEntries(dir)) {
+				if (entry.isFile && entry.name.endsWith(".md")) addFile(entry.path);
+			}
+		} catch {
+			// Missing or unreadable directories are optional.
+		}
+	}
+	if (options.includeDefaults) {
+		if (existsSync(userDir)) addDirectory(userDir);
+		if (existsSync(projectDir)) addDirectory(projectDir);
+	}
+	for (const rawPath of options.promptPaths) {
+		const path = resolvePath(rawPath, cwd, { trim: true });
+		try {
+			const stats = statSync(path, { throwIfNoEntry: false });
+			if (stats?.isDirectory()) addDirectory(path);
+			else if (stats?.isFile() && path.endsWith(".md")) addFile(path);
+		} catch (error) {
+			if (!existsSync(path)) continue;
+			const message = error instanceof Error ? error.message : "failed to read prompt template path";
+			diagnostics.push({ type: "warning", message, path });
+		}
+	}
 	return { templates, diagnostics };
 }
 
@@ -298,7 +228,7 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): LoadPr
  * Expand a prompt template if it matches a template name.
  * Returns the expanded content or the original text if not a template.
  */
-export function expandPromptTemplate(text: string, templates: PromptTemplate[]): string {
+export function expandPromptTemplate(text: string, templates: readonly PromptTemplate[]): string {
 	if (!text.startsWith("/")) return text;
 
 	const match = text.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);

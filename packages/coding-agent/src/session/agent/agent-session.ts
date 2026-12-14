@@ -38,23 +38,19 @@ import {
 	isRetryableAssistantError,
 	modelsAreEqual,
 	retryDelayMs,
+	type Api,
 	type AssistantMessage,
-	type AuthResult,
 	type ImageContent,
 	type Model,
-	type ProviderHeaders,
-	type RetryCallbacks,
 	type SystemMessage,
 	type TextContent,
 	type ToolResultMessage,
-	type Usage,
 	type UserMessage,
 } from "pi-ai";
 import { resetApiProviders } from "pi-ai/compat";
 import { sleep } from "pi-ai/utils/http/sleep";
 import { normalizeToolResultImages } from "../../utils/image/image-process.ts";
-import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "../../models/auth/auth-guidance.ts";
-import { type BashResult, executeBashWithOperations } from "../../tools/bash/bash-executor.ts";
+import type { BashResult } from "../../tools/bash/bash-executor.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "../../models/observability/cache-warmer.ts";
 import {
 	type CompactionResult,
@@ -62,33 +58,21 @@ import {
 } from "../compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../shared/settings/defaults.ts";
 import {
-	type AgentActivityOutcome,
 	type BoundaryContextPreview,
 	type ContextUsage,
 	type ExecuteToolOptions,
 	ExtensionRunner,
 	type InputSource,
-	type MessageEndEvent,
-	type MessageStartEvent,
-	type MessageUpdateEvent,
 	type ReplacedSessionContext,
-	type SessionBeforeCompactResult,
-	type SessionBeforeTreeResult,
 	type SessionBoundaryDraft,
 	type SessionCompactFailedEvent,
 	type SessionStartEvent,
 	type ToolDefinition,
-	type ToolExecutionEndEvent,
-	type ToolExecutionStartEvent,
-	type ToolExecutionUpdateEvent,
 	type ToolInfo,
-	type TreePreparation,
-	type TurnStartEvent,
 } from "../../core/extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "../../core/extensions/host/runner.ts";
 import { createToolNameMatcher } from "../../shared/view/mcp-servers.ts";
 import {
-	type BashExecutionMessage,
 	type CustomMessage,
 	convertToLlm,
 	invalidateConvertToLlmCacheForMessage,
@@ -97,33 +81,23 @@ import { ModelRegistry } from "../../models/catalog/model-registry.ts";
 import type { ModelRuntime } from "../../models/routing/model-runtime.ts";
 import { NestedToolCallRunner } from "../nested-tool-calls.ts";
 import type { PromptTemplate } from "../../resources/prompt-templates.ts";
-import type { ResourceExtensionPaths, ResourceLoader } from "../../resources/resource-loader.ts";
+import type { ResourceLoader } from "../../resources/resource-loader.ts";
+import { getResidentBranch, restoreBranchSystems, type SessionManager } from "../../persistence/session-manager.ts";
 import { exportSessionToJsonl } from "../../persistence/session-export.ts";
-import { hydrateSessionEntries, type SessionManager } from "../../persistence/session-manager.ts";
-import type {
-	BranchSummaryEntry,
-	CompactionEntry,
-	ContextEditEntry,
-	SessionEntry,
-} from "../../shared/schema/session-entry.ts";
-import { getLatestCompactionEntry, type SessionProjection } from "../../persistence/session-projection.ts";
+import type { BranchSummaryEntry, SessionEntry } from "../../shared/schema/session-entry.ts";
+import type { SessionProjection } from "../../persistence/session-projection.ts";
 import {
 	applyToolModifiers,
 	type CacheWarmingMode,
 	DEFAULT_TOOL_NAMES,
 	type SettingsManager,
 } from "../../settings/settings-manager.ts";
-import type { SlashCommandInfo } from "../../shared/view/slash-commands.ts";
-import {
-	buildSystemPrompt,
-	type NormalizedBuildSystemPromptOptions,
-} from "../../resources/system-prompt.ts";
-import { type BashOperations, createLocalBashOperations } from "../../tools/bash/bash.ts";
+import { buildSystemPrompt, type NormalizedBuildSystemPromptOptions } from "../../resources/system-prompt.ts";
+import type { BashOperations } from "../../tools/bash/bash.ts";
 import { createAllToolDefinitions } from "../../tools/index.ts";
 import { createRecallToolDefinition } from "../../tools/recall.ts";
-import { currentTurnPositions } from "../../tools/recall-run.ts";
 import { createToolDefinitionFromAgentTool } from "../../tools/tool-definition-wrapper.ts";
-import { addUsageToTotals, combineUsage, createUsageTotals } from "../usage-totals.ts";
+import { combineUsage } from "../usage-totals.ts";
 import {
 	findLatestResponse,
 	getBranchSelection,
@@ -133,19 +107,12 @@ import {
 	type VirtualModelStateData,
 } from "../../models/routing/virtual-models.ts";
 
-import {
-	parseSkillBlock,
-	withoutDeletedHeaders,
-	estimateMessagesTokens,
-} from "./types.ts";
 import type {
-	ParsedSkillBlock,
 	AgentSessionEvent,
 	AgentSessionEventListener,
 	AgentSessionConfig,
 	ExtensionBindings,
 	QueuedInputDisposition,
-	PromptDisposition,
 	PromptOptions,
 	ModelMutationOptions,
 	ModelCycleResult,
@@ -174,25 +141,13 @@ export {
 } from "./types.ts";
 
 import {
-	sessionSetSessionName,
 	sessionNavigateTree,
 	sessionGetUserMessagesForForking,
 	sessionGetSessionStats,
 	sessionGetContextUsage,
-	sessionExportToJsonl,
-	sessionGetLastAssistantText,
 } from "./inspect.ts";
 
-import {
-	sessionCompact,
-	sessionAbortCompaction,
-	sessionAbortBranchSummary,
-	session_checkCompaction,
-	session_runAutoCompaction,
-	sessionSetAutoCompactionEnabled,
-	sessionAutoCompactionEnabled,
-} from "./compaction.ts";
-import type { SessionCompactionAccess } from "./compaction.ts";
+import { sessionCompact, session_checkCompaction } from "./compaction.ts";
 import {
 	sessionExecuteBash,
 	sessionRecordBashResult,
@@ -214,13 +169,7 @@ import {
 	session_refreshToolRegistry,
 	session_isActivatedOnRegistration,
 } from "./tools.ts";
-import {
-	sessionBindExtensions,
-	sessionExtendResourcesFromExtensions,
-	session_applyExtensionBindings,
-	session_bindExtensionCore,
-} from "./extensions.ts";
-import type { SessionExtensionBindAccess } from "./extensions.ts";
+import { sessionStartExtensions, session_applyExtensionBindings, session_bindExtensionCore } from "./extensions.ts";
 
 import {
 	session_dispatchTurnEndBoundary,
@@ -234,14 +183,12 @@ import {
 	session_reportInvalidBoundaryContinuation,
 	session_runBeforeSettleBoundary,
 } from "./boundary.ts";
-import type { SessionBoundaryAccess } from "./boundary.ts";
 import { sessionTurnGovernor } from "./turn-governor.ts";
 import {
 	session_installAgentNextTurnRefresh,
 	session_rebuildSystemPrompt,
 	session_preparePromptAndToolLoadout,
-	session_installHiddenDeclarationsProjection,
-	session_installAgentForcedPromptProjection,
+	session_installPromptProjection,
 	session_startRun,
 	session_prepareRun,
 	session_runInputHandlers,
@@ -250,22 +197,7 @@ import {
 	session_tryExecuteExtensionCommand,
 	session_expandSkillCommand,
 } from "./prompting.ts";
-import type { SessionPromptingAccess } from "./prompting.ts";
-import {
-	session_handlePostAgentRun,
-	session_queueUserInput,
-	sessionSteer,
-	sessionFollowUp,
-	session_queueSteer,
-	session_queueFollowUp,
-	session_throwIfExtensionCommand,
-	session_emitQueueUpdate,
-	sessionClearQueue,
-	sessionPendingMessageCount,
-	sessionGetSteeringMessages,
-	sessionGetFollowUpMessages,
-} from "./queue.ts";
-import type { SessionQueueAccess } from "./queue.ts";
+import { session_handlePostAgentRun, session_queueUserInput, session_enqueueMessage } from "./queue.ts";
 import { createAgentSessionState } from "./state.ts";
 import { STALE_EXTENSION_CTX_MESSAGE } from "../../core/extensions/contract/extension-values.ts";
 
@@ -313,182 +245,6 @@ export class AgentSession {
 		return this._state.extension;
 	}
 
-	private _boundaryAccess(): SessionBoundaryAccess {
-		return {
-			_run: this._run,
-			_queue: this._queue,
-			agent: this.agent,
-			sessionManager: this.sessionManager,
-			_cwd: this._cwd,
-			_extensionRunner: this._extensionRunner,
-			emit: (event: AgentSessionEvent) => this._emit(event),
-			applyBoundaryDrafts: (manager: SessionManager, drafts: SessionBoundaryDraft[]) =>
-				this._applyBoundaryDrafts(manager, drafts),
-			buildBoundaryContext: (drafts: SessionBoundaryDraft[], boundary: "turn_end" | "agent_before_settle") =>
-				this._buildBoundaryContext(drafts, boundary),
-			commitBoundaryDrafts: (drafts: SessionBoundaryDraft[]) => this._commitBoundaryDrafts(drafts),
-			createBoundaryPreviewManager: (drafts: SessionBoundaryDraft[]) => this._createBoundaryPreviewManager(drafts),
-			getPendingBoundaryMessages: () => this._getPendingBoundaryMessages(),
-			flushPendingCustomMessages: () => this._flushPendingCustomMessages(),
-			reportInvalidBoundaryContinuation: (event: "turn_end" | "agent_before_settle") =>
-				this._reportInvalidBoundaryContinuation(event),
-		};
-	}
-
-	private _queueAccess(): SessionQueueAccess {
-		return {
-			_queue: this._queue,
-			_run: this._run,
-			agent: this.agent,
-			isStreaming: this.isStreaming,
-			promptTemplates: this.promptTemplates,
-			extensionRunnerGetCommand: (name: string) => this._extensionRunner.getCommand(name),
-			emit: (event: AgentSessionEvent) => this._emit(event),
-			finishCancelledRetry: () => this._finishCancelledRetry(),
-			isRetryableError: (message: AssistantMessage) => this._isRetryableError(message),
-			prepareRetry: (message: AssistantMessage) => this._prepareRetry(message),
-			checkCompaction: (message: AssistantMessage) => this._checkCompaction(message),
-			runInputHandlers: (
-				text: string,
-				images: ImageContent[] | undefined,
-				source: InputSource,
-				streamingBehavior?: "steer" | "followUp",
-			) => this._runInputHandlers(text, images, source, streamingBehavior),
-			expandSkillCommand: (text: string) => this._expandSkillCommand(text),
-			queueSteer: (text: string, images?: ImageContent[]) => this._queueSteer(text, images),
-			queueFollowUp: (text: string, images?: ImageContent[]) => this._queueFollowUp(text, images),
-		};
-	}
-
-	private _compactionAccess(): SessionCompactionAccess {
-		return {
-			_recovery: this._recovery,
-			_run: this._run,
-			agent: this.agent,
-			sessionManager: this.sessionManager,
-			settingsManager: this.settingsManager,
-			getModel: () => this.model,
-			_extensionRunner: this._extensionRunner,
-			emit: (event: AgentSessionEvent) => this._emit(event),
-			refreshFinalizedContext: () => this._refreshFinalizedContext(),
-			resolveIdleWaitIfIdle: () => this._resolveIdleWaitIfIdle(),
-			emitSessionCompactFailed: (event: Omit<SessionCompactFailedEvent, "type">) =>
-				this._emitSessionCompactFailed(event),
-			omitRecoveryAttempt: (message: AssistantMessage) => this._omitRecoveryAttempt(message),
-			modelForMessage: (message: AssistantMessage) => this._modelForMessage(message),
-			abort: () => this.abort(),
-		};
-	}
-
-	private _promptingAccess(): SessionPromptingAccess {
-		const session = this;
-		return {
-			_queue: this._queue,
-			_recovery: this._recovery,
-			_run: this._run,
-			agent: this.agent,
-			settingsManager: this.settingsManager,
-			resourceLoader: this._resourceLoader,
-			promptTemplates: this.promptTemplates,
-			isStreaming: this.isStreaming,
-			getModel: () => session.model,
-			_cwd: this._cwd,
-			_pendingToolNames: this._pendingToolNames,
-			_hiddenDeclarations: this._hiddenDeclarations,
-			_toolRegistry: this._toolRegistry,
-			_toolPromptSnippets: this._toolPromptSnippets,
-			_toolPromptGuidelines: this._toolPromptGuidelines,
-			get _baseSystemPromptOptions() {
-				return session._baseSystemPromptOptions;
-			},
-			get _runSystemPromptOptions() {
-				return session._runSystemPromptOptions;
-			},
-			setRunSystemPromptOptions: (options: NormalizedBuildSystemPromptOptions | undefined) => {
-				session._runSystemPromptOptions = options;
-			},
-			setBaseSystemPromptOptions: (options: NormalizedBuildSystemPromptOptions) => {
-				session._baseSystemPromptOptions = options;
-			},
-			_extensionRunner: this._extensionRunner,
-			_modelRuntime: this._modelRuntime,
-			limitsModel: () => session._limitsModel(),
-			applyToolLoadout: (toolNames: string[]) => session._applyToolLoadout(toolNames),
-			compactBeforeNextAssistantResponse: (context: any) => session._compactBeforeNextAssistantResponse(context),
-			checkCompaction: (message: AssistantMessage, skipAbortedCheck?: boolean) =>
-				session._checkCompaction(message, skipAbortedCheck),
-			emitAgentSettled: () => session._emitAgentSettled(),
-			expandSkillCommand: (text: string) => session._expandSkillCommand(text),
-			findLastAssistantMessage: () => session._findLastAssistantMessage(),
-			finishCancelledRetry: () => session._finishCancelledRetry(),
-			flushPendingBashMessages: () => session._flushPendingBashMessages(),
-			flushPendingCustomMessages: () => session._flushPendingCustomMessages(),
-			handlePostAgentRun: () => session._handlePostAgentRun(),
-			normalizePromptImages: (images: ImageContent[] | undefined) => session._normalizePromptImages(images),
-			preparePromptAndToolLoadout: (options: NormalizedBuildSystemPromptOptions, messages?: AgentMessage[]) =>
-				session._preparePromptAndToolLoadout(options, messages),
-			prepareRun: (trigger: BeforeAgentStartTrigger) => session._prepareRun(trigger),
-			queueFollowUp: (text: string, images?: ImageContent[]) => session._queueFollowUp(text, images),
-			queueSteer: (text: string, images?: ImageContent[]) => session._queueSteer(text, images),
-			recordSelection: () => session._recordSelection(),
-			resolveIdleWaitIfIdle: () => session._resolveIdleWaitIfIdle(),
-			runBeforeSettleBoundary: () => session._runBeforeSettleBoundary(),
-			runInputHandlers: (
-				text: string,
-				images: ImageContent[] | undefined,
-				source: InputSource,
-				streamingBehavior?: "steer" | "followUp",
-			) => session._runInputHandlers(text, images, source, streamingBehavior),
-			startRun: (trigger: BeforeAgentStartTrigger, onStarted?: () => void) => session._startRun(trigger, onStarted),
-			tryExecuteExtensionCommand: (text: string) => session._tryExecuteExtensionCommand(text),
-			prompt: (text: string, options?: PromptOptions) => session.prompt(text, options),
-		};
-	}
-
-	private _extensionBindAccess(): SessionExtensionBindAccess {
-		const session = this;
-		return {
-			_ext: this._ext,
-			agent: this.agent,
-			sessionManager: this.sessionManager,
-			settingsManager: this.settingsManager,
-			promptTemplates: this.promptTemplates,
-			getSystemPrompt: () => session.systemPrompt,
-			getThinkingLevel: () => session.thinkingLevel,
-			getModel: () => session.model,
-			getPendingMessageCount: () => session.pendingMessageCount,
-			isIdle: () => session.isIdle,
-			_cwd: this._cwd,
-			_extensionRunner: this._extensionRunner,
-			_sessionStartEvent: this._sessionStartEvent,
-			_resourceLoader: this._resourceLoader,
-			_modelRuntime: this._modelRuntime,
-			_scopedModels: this._scopedModels,
-			_baseSystemPromptOptions: this._baseSystemPromptOptions,
-			emit: (event: AgentSessionEvent) => session._emit(event),
-			rebuildSystemPrompt: (toolNames: string[]) => session._rebuildSystemPrompt(toolNames),
-			refreshToolRegistry: (registrationOrder) => session_refreshToolRegistry(session, { registrationOrder }),
-			refreshCurrentModelFromRegistry: () => session._refreshCurrentModelFromRegistry(),
-			getCallableTools: (active?: ReadonlySet<string>) => session._getCallableTools(active),
-			executeNestedToolCall: (callerId: string, name: string, args: unknown, options?: ExecuteToolOptions) =>
-				session._executeNestedToolCall(callerId, name, args, options ?? {}),
-			abort: () => session.abort(),
-			compact: (customInstructions?: string) => session.compact(customInstructions),
-			getActiveToolNames: () => session.getActiveToolNames(),
-			getAllTools: () => session.getAllTools(),
-			getContextUsage: () => session.getContextUsage(),
-			prompt: (text: string, options?: unknown) => session.prompt(text, options as PromptOptions | undefined),
-			sendCustomMessage: (message: unknown, options?: unknown) =>
-				session.sendCustomMessage(message as any, options as any),
-			sendUserMessage: (content: unknown, options?: unknown) =>
-				session.sendUserMessage(content as any, options as any),
-			setActiveToolsByName: (toolNames: string[]) => session.setActiveToolsByName(toolNames),
-			setModel: (model: Model<any>, options?: unknown) => session.setModel(model, options as ModelMutationOptions | undefined),
-			setSessionName: (name: string) => session.setSessionName(name),
-			setThinkingLevel: (level: ThinkingLevel) => session.setThinkingLevel(level),
-		};
-	}
-
 	_resourceLoader: ResourceLoader;
 	_customTools: ToolDefinition[];
 	_baseToolDefinitions: Map<string, ToolDefinition> = new Map();
@@ -515,6 +271,8 @@ export class AgentSession {
 	_excludedTools?: (name: string) => boolean;
 	private _baseToolsOverride?: Record<string, AgentTool>;
 	_sessionStartEvent: SessionStartEvent;
+	// Even a headless bindExtensions({}) opts into session_start and resources_discover on reload.
+	private _extensionsBound = false;
 
 	_modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
@@ -563,11 +321,10 @@ export class AgentSession {
 		// (session persistence, extensions, auto-compaction, retry logic)
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
 		this._installAgentToolHooks();
-		this._installAgentNextTurnRefresh();
+		session_installAgentNextTurnRefresh(this);
 		this._installAgentRequestProjection();
-		this._installAgentBoundaryHooks();
-		this._installHiddenDeclarationsProjection();
-		this._installAgentForcedPromptProjection();
+		session_installAgentBoundaryHooks(this, (message, results) => this._dispatchTurnEndBoundary(message, results));
+		session_installPromptProjection(this);
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -579,47 +336,6 @@ export class AgentSession {
 	get modelRuntime(): ModelRuntime {
 		return this._modelRuntime;
 	}
-
-	private async _getRequiredRequestAuth(
-		model: Model<any>,
-		signal?: AbortSignal,
-	): Promise<{
-		model: Model<any>;
-		apiKey?: string;
-		headers?: Record<string, string>;
-		env?: Record<string, string>;
-	}> {
-		let result: AuthResult | undefined;
-		try {
-			result = await this._modelRuntime.getAuth(model, { signal });
-		} catch (error) {
-			const cause = error instanceof Error ? error.cause : undefined;
-			if (cause instanceof Error && cause.message === "authHeader requires a resolved API key") {
-				throw new Error(formatNoApiKeyFoundMessage(model.provider));
-			}
-			throw error;
-		}
-		if (result && (result.auth.apiKey || result.auth.headers)) {
-			const requestModel = result.auth.baseUrl ? { ...model, baseUrl: result.auth.baseUrl } : model;
-			return {
-				model: requestModel,
-				apiKey: result.auth.apiKey,
-				headers: withoutDeletedHeaders(result.auth.headers),
-				env: result.env,
-			};
-		}
-
-		const isOAuth = this._modelRuntime.isUsingOAuth(model.provider);
-		if (isOAuth) {
-			throw new Error(
-				`Authentication failed for "${model.provider}". ` +
-					`Credentials may have expired or network is unavailable. ` +
-					`Run '/login ${model.provider}' to re-authenticate.`,
-			);
-		}
-		throw new Error(formatNoApiKeyFoundMessage(model.provider));
-	}
-
 
 	/**
 	 * The model whose limits apply to `message`, or undefined when the message came from another
@@ -633,7 +349,7 @@ export class AgentSession {
 
 	/** Record the live model and thinking level on the current branch, so a resume restores them. */
 	_recordSelection(): void {
-		const branch = this.sessionManager.getBranch();
+		const branch = getResidentBranch(this.sessionManager);
 		this._recordModelSelection(branch);
 		this._recordThinkingLevel(branch);
 	}
@@ -649,7 +365,7 @@ export class AgentSession {
 		const model = this.model;
 		if (!model) return;
 		const getModel = (provider: string, modelId: string) => this._modelRuntime.getModel(provider, modelId);
-		const recorded = getBranchSelection(branch, getModel);
+		const recorded = getBranchSelection(branch, getModel, this.sessionManager);
 		if (!recorded || (recorded.provider === model.provider && recorded.modelId === model.id)) return;
 		const recordedModel = getModel(recorded.provider, recorded.modelId);
 		if (!isVirtualModel(model) && !(recordedModel && isVirtualModel(recordedModel))) return;
@@ -740,6 +456,7 @@ export class AgentSession {
 			: undefined;
 
 		const content = hookResult?.content ?? result.content ?? [];
+		if (!hookResult && !content.some((block) => block.type === "image")) return undefined;
 		// Runs after the extension hook so images injected or replaced by extensions are normalized too.
 		const resizeOptions = this._limitsModel()?.inputLimits?.images?.resize;
 		const normalizedContent = await normalizeToolResultImages(content, {
@@ -802,13 +519,10 @@ export class AgentSession {
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
-	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
-		return exceedsCompactionThreshold(
-			model,
-			projection,
-			this.sessionManager.getBranch(),
-			this.settingsManager.getCompactionSettings(),
-		);
+	private _exceedsCompactionThreshold(model: Model<Api>, projection: SessionProjection): boolean {
+		const settings = this.settingsManager.getCompactionSettings();
+		if (!settings.enabled) return false;
+		return exceedsCompactionThreshold(model, projection, getResidentBranch(this.sessionManager), settings);
 	}
 
 	async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
@@ -869,7 +583,7 @@ export class AgentSession {
 			// start a turn; extension messages can follow them, e.g. from before_agent_start.
 			const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
 			const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
-			const state = getVirtualModelState(this.sessionManager.getBranch(), model.provider, model.id);
+			const state = getVirtualModelState(getResidentBranch(this.sessionManager), model.provider, model.id);
 			const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
 				reason: failed ? "retry" : userTurn ? "user" : "continuation",
 				thinkingLevel,
@@ -899,19 +613,8 @@ export class AgentSession {
 		};
 	}
 
-	async _dispatchTurnEndBoundary(
-		message: AssistantMessage,
-		toolResults: ToolResultMessage[],
-	): Promise<boolean> {
-		return session_dispatchTurnEndBoundary(this._boundaryAccess(), message, toolResults);
-	}
-
-	private _installAgentBoundaryHooks(): void {
-		return session_installAgentBoundaryHooks(this._boundaryAccess(), (message, toolResults) => this._dispatchTurnEndBoundary(message, toolResults));
-	}
-
-	private _installAgentNextTurnRefresh(): void {
-		return session_installAgentNextTurnRefresh(this._promptingAccess());
+	_dispatchTurnEndBoundary(message: AssistantMessage, toolResults: ToolResultMessage[]): Promise<boolean> {
+		return session_dispatchTurnEndBoundary(this, message, toolResults);
 	}
 
 	// =========================================================================
@@ -923,30 +626,30 @@ export class AgentSession {
 	}
 
 	_applyBoundaryDrafts(manager: SessionManager, drafts: SessionBoundaryDraft[]): SessionEntry[] {
-		return session_applyBoundaryDrafts(this._boundaryAccess(), manager, drafts);
+		return session_applyBoundaryDrafts(manager, drafts);
 	}
 
 	_createBoundaryPreviewManager(drafts: SessionBoundaryDraft[]): SessionManager {
-		return session_createBoundaryPreviewManager(this._boundaryAccess(), drafts);
+		return session_createBoundaryPreviewManager(this, drafts);
 	}
 
 	_getPendingBoundaryMessages(): AgentMessage[] {
-		return session_getPendingBoundaryMessages(this._boundaryAccess());
+		return session_getPendingBoundaryMessages(this);
 	}
 
 	_buildBoundaryContext(
 		drafts: SessionBoundaryDraft[],
 		boundary: "turn_end" | "agent_before_settle",
 	): BoundaryContextPreview {
-		return session_buildBoundaryContext(this._boundaryAccess(), drafts, boundary);
+		return session_buildBoundaryContext(this, drafts, boundary);
 	}
 
 	_commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
-		return session_commitBoundaryDrafts(this._boundaryAccess(), drafts);
+		session_commitBoundaryDrafts(this, drafts);
 	}
 
 	_reportInvalidBoundaryContinuation(event: "turn_end" | "agent_before_settle"): void {
-		return session_reportInvalidBoundaryContinuation(this._boundaryAccess(), event);
+		session_reportInvalidBoundaryContinuation(this, event);
 	}
 
 	/** Emit an event to all listeners */
@@ -957,7 +660,11 @@ export class AgentSession {
 	}
 
 	_emitQueueUpdate(): void {
-		session_emitQueueUpdate(this._queueAccess());
+		this._emit({
+			type: "queue_update",
+			steering: this._queue.steeringMessages.slice(),
+			followUp: this._queue.followUpMessages.slice(),
+		});
 	}
 
 	async _emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void> {
@@ -1061,11 +768,8 @@ export class AgentSession {
 
 		// Handle session persistence
 		if (event.type === "message_end") {
-			let entryId: string | undefined;
-			// Check if this is a custom message from extensions
 			if (event.message.role === "custom") {
-				// Persist as CustomMessageEntry
-				entryId = this.sessionManager.appendCustomMessageEntry(
+				this.sessionManager.appendCustomMessageEntry(
 					event.message.customType,
 					event.message.content,
 					event.message.display,
@@ -1077,13 +781,9 @@ export class AgentSession {
 				event.message.role === "assistant" ||
 				event.message.role === "toolResult"
 			) {
-				// Regular LLM message - persist as SessionMessageEntry
-				entryId = this.sessionManager.appendMessage(event.message);
+				this.sessionManager.appendMessage(event.message);
 			}
-			// Write path: appendMessage returns the entry id directly, and the message→entryId
-			// mapping is the memoized projection view (sessionManager.getEntryIdByMessage) — appending
-			// bumps the projection, so the view picks this message up with no side channel needed.
-			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
+			// Bash and summary messages are persisted elsewhere.
 
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
@@ -1199,42 +899,18 @@ export class AgentSession {
 
 	/** Emit extension events based on agent events */
 	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
-		if (event.type === "agent_start") {
-			this._run.turnIndex = 0;
-			await this._extensionRunner.emit({ type: "agent_start" });
-		} else if (event.type === "agent_end") {
-			await this._extensionRunner.emit({ type: "agent_end", messages: event.messages });
+		if (event.type === "message_update") {
+			const { type, message, assistantMessageEvent } = event;
+			await this._extensionRunner.emit({ type, message, assistantMessageEvent });
 		} else if (event.type === "turn_start") {
-			const extensionEvent: TurnStartEvent = {
-				type: "turn_start",
-				turnIndex: this._run.turnIndex,
-				timestamp: Date.now(),
-			};
-			await this._extensionRunner.emit(extensionEvent);
+			await this._extensionRunner.emit({ type: "turn_start", turnIndex: this._run.turnIndex, timestamp: Date.now() });
 		} else if (event.type === "turn_end") {
 			if (event.message.role === "assistant" && !this._run.boundaryDispatchedMessages.delete(event.message)) {
 				await this._dispatchTurnEndBoundary(event.message, event.toolResults);
 			}
 			this._run.turnIndex++;
-		} else if (event.type === "message_start") {
-			const extensionEvent: MessageStartEvent = {
-				type: "message_start",
-				message: event.message,
-			};
-			await this._extensionRunner.emit(extensionEvent);
-		} else if (event.type === "message_update") {
-			const extensionEvent: MessageUpdateEvent = {
-				type: "message_update",
-				message: event.message,
-				assistantMessageEvent: event.assistantMessageEvent,
-			};
-			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "message_end") {
-			const extensionEvent: MessageEndEvent = {
-				type: "message_end",
-				message: event.message,
-			};
-			const replacement = await this._extensionRunner.emitMessageEnd(extensionEvent);
+			const replacement = await this._extensionRunner.emitMessageEnd(event);
 			if (replacement) {
 				// Untyped extension handlers can return messages with null/missing content;
 				// normalize so it never enters agent state or session history.
@@ -1248,33 +924,10 @@ export class AgentSession {
 						: replacement;
 				this._replaceMessageInPlace(event.message, normalized);
 			}
-		} else if (event.type === "tool_execution_start") {
-			const extensionEvent: ToolExecutionStartEvent = {
-				type: "tool_execution_start",
-				toolCallId: event.toolCallId,
-				toolName: event.toolName,
-				args: event.args,
-			};
-			await this._extensionRunner.emit(extensionEvent);
-		} else if (event.type === "tool_execution_update") {
-			const extensionEvent: ToolExecutionUpdateEvent = {
-				type: "tool_execution_update",
-				toolCallId: event.toolCallId,
-				toolName: event.toolName,
-				args: event.args,
-				partialResult: event.partialResult,
-			};
-			await this._extensionRunner.emit(extensionEvent);
-		} else if (event.type === "tool_execution_end") {
-			const extensionEvent: ToolExecutionEndEvent = {
-				type: "tool_execution_end",
-				toolCallId: event.toolCallId,
-				toolName: event.toolName,
-				result: event.result,
-				isError: event.isError,
-				...(event.durationMs === undefined ? {} : { durationMs: event.durationMs }),
-			};
-			await this._extensionRunner.emit(extensionEvent);
+		} else {
+			if (event.type === "agent_start") this._run.turnIndex = 0;
+			// Keep the event envelope private to extensions, but share the message and tool payloads.
+			await this._extensionRunner.emit({ ...event });
 		}
 	}
 
@@ -1440,7 +1093,7 @@ export class AgentSession {
 	 * Set the agent's tools for the given active tool names and return them. The active tools are
 	 * the registered, non-hidden ones; they are declared to the model. Active tools with a
 	 * `prepareLoadout` hook can change the declared descriptions and hide declarations from
-	 * requests (see {@link _installHiddenDeclarationsProjection}).
+	 * requests (see {@link session_installPromptProjection}).
 	 */
 	_applyToolLoadout(toolNames: string[]): AgentTool[] {
 		return session_applyToolLoadout(this, toolNames);
@@ -1502,7 +1155,7 @@ export class AgentSession {
 
 
 	_rebuildSystemPrompt(toolNames: string[]): void {
-		return session_rebuildSystemPrompt(this._promptingAccess(), toolNames);
+		session_rebuildSystemPrompt(this, toolNames);
 	}
 
 	/** Hide tool declarations from requests, from `prepareLoadout` hooks. */
@@ -1514,15 +1167,7 @@ export class AgentSession {
 		options: NormalizedBuildSystemPromptOptions,
 		messages: AgentMessage[] = this.agent.state.messages,
 	): SystemMessage | undefined {
-		return session_preparePromptAndToolLoadout(this._promptingAccess(), options, messages);
-	}
-
-	private _installHiddenDeclarationsProjection(): void {
-		return session_installHiddenDeclarationsProjection(this._promptingAccess());
-	}
-
-	private _installAgentForcedPromptProjection(): void {
-		return session_installAgentForcedPromptProjection(this._promptingAccess());
+		return session_preparePromptAndToolLoadout(this, options, messages);
 	}
 
 	/**
@@ -1533,23 +1178,13 @@ export class AgentSession {
 	 */
 	private _restoreToolsFromTranscript(modifiers: readonly string[] = []): void {
 		this._pendingToolNames.clear();
-		// Restore the whole current branch, including pre-compaction history used by extensions and
-		// session stats. Hydration replaces stubs, so read the updated branch after the batch.
-		const manager = this.sessionManager;
-		const cold = manager.getColdEntryIds();
-		if (cold.size) hydrateSessionEntries(manager, manager.getBranch());
-		const systemMessages: SystemMessage[] = [];
+		const systemMessages = restoreBranchSystems(this.sessionManager);
+		if (!systemMessages?.length) return;
 		const mentioned = new Set<string>();
-		for (const entry of manager.getBranch()) {
-			if (entry.type !== "message" || entry.message.role !== "system") continue;
-			// A missing tool delta would clear the toolbox. Keep the defaults on read failure.
-			if (cold.has(entry.id)) return;
-			systemMessages.push(entry.message);
-			for (const tool of entry.message.toolsAdded ?? []) mentioned.add(tool.name);
-			for (const tool of entry.message.toolsRemoved ?? []) mentioned.add(tool.name);
+		for (const message of systemMessages) {
+			for (const tool of message.toolsAdded ?? []) mentioned.add(tool.name);
+			for (const tool of message.toolsRemoved ?? []) mentioned.add(tool.name);
 		}
-		// No recorded loadout: keep the current tools.
-		if (systemMessages.length === 0) return;
 		// Extension tools the branch never mentioned were registered after it recorded its loadout, so
 		// they are activated like newly registered tools. Built-in tools follow `defaultTools` instead.
 		const newTools = [...this._toolRegistry.keys()].filter(
@@ -1573,19 +1208,19 @@ export class AgentSession {
 	// =========================================================================
 
 	async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
-		return session_startRun(this._promptingAccess(), trigger, onStarted);
+		return session_startRun(this, trigger, onStarted);
 	}
 
 	async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
-		return session_prepareRun(this._promptingAccess(), trigger);
+		return session_prepareRun(this, trigger);
 	}
 
 	async _handlePostAgentRun(): Promise<boolean> {
-		return session_handlePostAgentRun(this._queueAccess());
+		return session_handlePostAgentRun(this);
 	}
 
-	async _runBeforeSettleBoundary(): Promise<boolean> {
-		return session_runBeforeSettleBoundary(this._boundaryAccess());
+	_runBeforeSettleBoundary(): Promise<boolean> {
+		return session_runBeforeSettleBoundary(this);
 	}
 
 	async _runInputHandlers(
@@ -1594,13 +1229,13 @@ export class AgentSession {
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
-		return session_runInputHandlers(this._promptingAccess(), text, images, source, streamingBehavior);
+		return session_runInputHandlers(this, text, images, source, streamingBehavior);
 	}
 
 	async _normalizePromptImages(
 		images: ImageContent[] | undefined,
 	): Promise<{ images: ImageContent[]; hints: string[] }> {
-		return session_normalizePromptImages(this._promptingAccess(), images);
+		return session_normalizePromptImages(this, images);
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -1628,15 +1263,15 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
-		return sessionPrompt(this._promptingAccess(), text, options);
+		return sessionPrompt(this, text, options);
 	}
 
 	async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
-		return session_tryExecuteExtensionCommand(this._promptingAccess(), text);
+		return session_tryExecuteExtensionCommand(this, text);
 	}
 
 	_expandSkillCommand(text: string): string {
-		return session_expandSkillCommand(this._promptingAccess(), text);
+		return session_expandSkillCommand(this, text);
 	}
 
 
@@ -1654,7 +1289,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
-		return sessionSteer(this._queueAccess(), text, images, options);
+		return session_queueUserInput(this, text, images, "steer", options?.source ?? "interactive");
 	}
 
 	/**
@@ -1670,21 +1305,21 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
-		return sessionFollowUp(this._queueAccess(), text, images, options);
+		return session_queueUserInput(this, text, images, "followUp", options?.source ?? "interactive");
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		return session_queueSteer(this._queueAccess(), text, images);
+		session_enqueueMessage(this, "steer", text, images);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
 	async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		return session_queueFollowUp(this._queueAccess(), text, images);
+		session_enqueueMessage(this, "followUp", text, images);
 	}
 
 
@@ -1811,22 +1446,28 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		return sessionClearQueue(this._queueAccess());
+		const steering = this._queue.steeringMessages.slice();
+		const followUp = this._queue.followUpMessages.slice();
+		this._queue.steeringMessages = [];
+		this._queue.followUpMessages = [];
+		this.agent.clearAllQueues();
+		this._emitQueueUpdate();
+		return { steering, followUp };
 	}
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return sessionPendingMessageCount(this._queueAccess());
+		return this._queue.steeringMessages.length + this._queue.followUpMessages.length;
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return sessionGetSteeringMessages(this._queueAccess());
+		return this._queue.steeringMessages;
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return sessionGetFollowUpMessages(this._queueAccess());
+		return this._queue.followUpMessages;
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -2112,44 +1753,39 @@ export class AgentSession {
 	// Compaction (impl in compaction.ts)
 	// =========================================================================
 
-	async compact(customInstructions?: string): Promise<CompactionResult> {
-		return sessionCompact(this._compactionAccess(), customInstructions);
+	compact(customInstructions?: string): Promise<CompactionResult> {
+		return sessionCompact(this, "manual", false, customInstructions);
 	}
 
 	abortCompaction(): void {
-		sessionAbortCompaction(this._recovery);
+		this._recovery.compactionAbortController?.abort();
+		this._recovery.autoCompactionAbortController?.abort();
 	}
 
 	abortBranchSummary(): void {
-		sessionAbortBranchSummary(this._recovery);
+		this._recovery.branchSummaryAbortController?.abort();
 	}
 
-	async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
-		return session_checkCompaction(this._compactionAccess(), assistantMessage, skipAbortedCheck);
+	_checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+		return session_checkCompaction(this, assistantMessage, skipAbortedCheck);
 	}
 
-	async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
-		return session_runAutoCompaction(this._compactionAccess(), reason, willRetry);
+	_runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+		return sessionCompact(this, reason, willRetry);
 	}
 
 	setAutoCompactionEnabled(enabled: boolean): void {
-		sessionSetAutoCompactionEnabled(this.settingsManager, enabled);
+		this.settingsManager.setCompactionEnabled(enabled);
 	}
 
 	get autoCompactionEnabled(): boolean {
-		return sessionAutoCompactionEnabled(this.settingsManager);
+		return this.settingsManager.getCompactionEnabled();
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
-		return sessionBindExtensions(this._extensionBindAccess(), bindings);
-	}
-
-	private async extendResourcesFromExtensions(reason: "startup" | "reload"): Promise<void> {
-		return sessionExtendResourcesFromExtensions(this._extensionBindAccess(), reason);
-	}
-
-	private _applyExtensionBindings(runner: ExtensionRunner): void {
-		return session_applyExtensionBindings(this._extensionBindAccess(), runner);
+		session_applyExtensionBindings(this, bindings);
+		this._extensionsBound = true;
+		await sessionStartExtensions(this, this._sessionStartEvent);
 	}
 
 	_refreshCurrentModelFromRegistry(): void {
@@ -2164,10 +1800,6 @@ export class AgentSession {
 		}
 
 		this.agent.state.model = refreshedModel;
-	}
-
-	private _bindExtensionCore(runner: ExtensionRunner): void {
-		return session_bindExtensionCore(this._extensionBindAccess(), runner);
 	}
 
 	_refreshToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
@@ -2196,19 +1828,8 @@ export class AgentSession {
 
 		this._baseToolDefinitions = new Map([
 			...Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition] as const),
-			// Session-scoped: it reads back the entries a compaction summary refers to, so
-			// it needs the entry array rather than the cwd the file tools take.
-			[
-				"recall",
-				createRecallToolDefinition({
-					getEntries: () => this.sessionManager.getEntries(),
-					hydrateEntry: (id) => this.sessionManager.getEntry(id),
-					hydrateAll: () => this.sessionManager.hydrateAll("recall"),
-					getCwd: () => this.sessionManager.getCwd(),
-					getLineageIds: () => this.sessionManager.getBranch().map((entry) => entry.id),
-					getCurrentTurnIndices: () => currentTurnPositions(this.sessionManager),
-				}) as ToolDefinition,
-			] as const,
+			// Compaction references point into this session's transcript, not the cwd.
+			["recall", createRecallToolDefinition(this.sessionManager) as ToolDefinition] as const,
 		]);
 
 		const extensionsResult = this._resourceLoader.getExtensions();
@@ -2228,16 +1849,13 @@ export class AgentSession {
 		if (this._extensionRunnerRef) {
 			this._extensionRunnerRef.current = this._extensionRunner;
 		}
-		this._bindExtensionCore(this._extensionRunner);
+		session_bindExtensionCore(this);
 		sessionBindToolLookup(this, extensionsResult.runtime);
-		this._applyExtensionBindings(this._extensionRunner);
+		session_applyExtensionBindings(this);
 
-		const defaultActiveToolNames = this._baseToolsOverride
-			? Object.keys(this._baseToolsOverride)
-			: [...DEFAULT_TOOL_NAMES];
-		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
 		this._refreshToolRegistry({
-			activeToolNames: baseActiveToolNames,
+			activeToolNames:
+				options.activeToolNames ?? (this._baseToolsOverride ? Object.keys(this._baseToolsOverride) : [...DEFAULT_TOOL_NAMES]),
 			includeAllExtensionTools: options.includeAllExtensionTools,
 		});
 	}
@@ -2269,23 +1887,17 @@ export class AgentSession {
 		// during the session stay disabled unless the setting newly adds them.
 		const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
 		// Tools the new extensions register later, such as MCP tools, are pending until then.
-		for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
+		const activeToolNames = this.getActiveToolNames();
+		for (const name of activeToolNames) this._pendingToolNames.add(name);
 		this._buildRuntime({
-			activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
+			activeToolNames: activeToolNames.concat(addedDefaultTools),
 			flagValues: previousFlagValues,
 			includeAllExtensionTools: true,
 		});
 
-		const hasBindings =
-			this._ext.extensionUIContext ||
-			this._ext.extensionCommandContextActions ||
-			this._ext.extensionShutdownHandler ||
-			this._ext.extensionErrorListener;
-		if (hasBindings) {
+		if (this._extensionsBound) {
 			await options?.beforeSessionStart?.();
-			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
-			this._extensionRunner.reportUnhandledMcpServers();
-			await this.extendResourcesFromExtensions("reload");
+			await sessionStartExtensions(this, { type: "session_start", reason: "reload" });
 		}
 	}
 
@@ -2418,46 +2030,60 @@ export class AgentSession {
 		session_flushPendingBashMessages(this._queue, this.sessionManager, () => this._refreshFinalizedContext());
 	}
 
-	// Session tree / stats / export (impl in agent-session-inspect.ts)
+	// Session tree, statistics and export
 
 	setSessionName(name: string): void {
-		sessionSetSessionName(this, name);
+		this.sessionManager.appendSessionInfo(name);
+		const event = { type: "session_info_changed", name: this.sessionName } as const;
+		this._emit(event);
+		void this._extensionRunner.emit(event);
 	}
 
 	async navigateTree(
 		targetId: string,
 		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
-		return sessionNavigateTree(this, targetId, options);
+		return sessionNavigateTree(this, targetId, options, () => this._restoreToolsFromTranscript());
 	}
 
 	getUserMessagesForForking(): Array<{ entryId: string; text: string }> {
-		return sessionGetUserMessagesForForking(this);
+		return sessionGetUserMessagesForForking(this.sessionManager);
 	}
 
 	getSessionStats(): SessionStats {
-		return sessionGetSessionStats(this);
+		return sessionGetSessionStats(this.sessionManager, this.getContextUsage());
 	}
 
 	getContextUsage(): ContextUsage | undefined {
-		return sessionGetContextUsage(this);
+		return sessionGetContextUsage(this.sessionManager, this._limitsModel()?.contextWindow ?? 0);
 	}
 
 	exportToJsonl(outputPath?: string): string {
-		return sessionExportToJsonl(this, outputPath);
+		return exportSessionToJsonl(this.sessionManager, outputPath);
 	}
 
 	getLastAssistantText(): string | undefined {
-		return sessionGetLastAssistantText(this);
+		const messages = this.messages;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
+			if (message.role !== "assistant" || (message.stopReason === "aborted" && !message.content.length)) continue;
+			return contentText(message.content, "").trim() || undefined;
+		}
+		return undefined;
 	}
 
 	createReplacedSessionContext(): ReplacedSessionContext {
-		const context = Object.defineProperties(
-			{},
-			Object.getOwnPropertyDescriptors(this._extensionRunner.createCommandContext()),
-		) as ReplacedSessionContext;
-		context.sendMessage = (message, options) => this.sendCustomMessage(message, options);
-		context.sendUserMessage = (content, options) => this.sendUserMessage(content, options);
+		// The runner always creates a fresh context with guarded, live getters.
+		const context = this._extensionRunner.createCommandContext() as ReplacedSessionContext;
+		const { runtime } = this._resourceLoader.getExtensions();
+		context.sendMessage = (message, options) => {
+			runtime.assertActive();
+			return this.sendCustomMessage(message, options);
+		};
+		context.sendUserMessage = (content, options) => {
+			runtime.assertActive();
+			return this.sendUserMessage(content, options);
+		};
 		return context;
 	}
 

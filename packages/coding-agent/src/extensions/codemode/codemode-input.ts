@@ -4,7 +4,7 @@
  * execute.ts, and any static edge back would keep them a full-graph module cycle.
  */
 
-import { type Static, Type } from "typebox";
+import * as Type from "typebox";
 
 export const codemodeSchema = Type.Object({
 	code: Type.String({
@@ -12,4 +12,4 @@ export const codemodeSchema = Type.Object({
 	}),
 });
 
-export type CodemodeToolInput = Static<typeof codemodeSchema>;
+export type CodemodeToolInput = Type.Static<typeof codemodeSchema>;

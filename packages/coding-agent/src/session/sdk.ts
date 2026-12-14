@@ -16,7 +16,7 @@ import { findInitialModel } from "../models/catalog/model-resolver.ts";
 import { ModelRuntime } from "../models/routing/model-runtime.ts";
 import type { ResourceLoader } from "../resources/resource-loader.ts";
 import { DefaultResourceLoader } from "../resources/resource-loader.ts";
-import { SessionManager } from "../persistence/session-manager.ts";
+import { getResidentBranch, SessionManager } from "../persistence/session-manager.ts";
 import { getDefaultSessionDir } from "../persistence/session-discovery.ts";
 import {
 	applyToolModifiers,
@@ -209,19 +209,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// Check if session has existing data to restore
 	const existingSession = sessionManager.buildSessionContext();
 	const hasExistingSession = existingSession.messages.length > 0;
-	const hasThinkingEntry = sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change");
+	const branch = getResidentBranch(sessionManager);
+	const hasThinkingEntry = branch.some((entry) => entry.type === "thinking_level_change");
 
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
 
-	// Assistant messages name the physical model that answered, so a virtual selection is only in
-	// model_change entries.
-	const sessionModel = getBranchSelection(sessionManager.getBranch(), (provider, modelId) =>
-		modelRuntime.getModel(provider, modelId),
-	);
-
-	// If session has data, try to restore model from it
-	if (!model && hasExistingSession && sessionModel) {
+	// Only restore when needed: a failed virtual route can require an older physical response.
+	const sessionModel = !model && hasExistingSession
+		? getBranchSelection(branch, (provider, id) => modelRuntime.getModel(provider, id), sessionManager)
+		: undefined;
+	if (sessionModel) {
 		const restoredModel = modelRuntime.getModel(sessionModel.provider, sessionModel.modelId);
 		if (restoredModel && modelRuntime.hasConfiguredAuth(restoredModel.provider)) {
 			model = restoredModel;
@@ -333,7 +331,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
 	const cacheWarmer = new CacheWarmer(
 		modelRuntime,
-		sessionManager,
+		{
+			getBranch: () => getResidentBranch(sessionManager),
+			appendUsage: (...args) => sessionManager.appendUsage(...args),
+		},
 		() => settingsManager.getCacheWarmingMode(),
 		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
 	);

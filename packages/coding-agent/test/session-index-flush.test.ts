@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { UserMessage } from "pi-ai";
 import { SessionManager } from "../src/persistence/session-manager.ts";
-import { sessionIndexPath } from "../src/persistence/session-store.ts";
+import { indexEntryFromFileEntry, loadIndexedEntriesFromFile, sessionIndexPath } from "../src/persistence/session-store.ts";
 
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 1 };
@@ -104,5 +104,182 @@ test("branching to a new file seals the outgoing sidecar", () => {
 		const sealed = readSeal(outgoing);
 		assert.equal(sealed.entries.length, 3);
 		assert.equal(sealed.jsonlSize, statSync(outgoing).size);
+	});
+});
+
+function assertIndexMatchesFile(file: string) {
+	const rows = loadIndexedEntriesFromFile(file);
+	const seal = readSeal(file);
+	assert.equal(seal.jsonlSize, statSync(file).size);
+	assert.deepEqual(seal.entries, rows.map(({ entry, offset, length }) => indexEntryFromFileEntry(entry, offset, length)));
+}
+
+test("interleaved writers cannot seal over a missing middle or trailing row", () => {
+	inTempDir((dir) => {
+		for (const flushFirst of [false, true]) {
+			const a = SessionManager.create(dir, dir);
+			a.appendMessage(user("root"));
+			const file = a.getSessionFile()!;
+			const b = SessionManager.open(file);
+			a.appendMessage(user("left"));
+			b.appendMessage(user("right"));
+			(flushFirst ? a : b).flushSessionIndex();
+			const reopened = SessionManager.open(file);
+			reopened.hydrateAll();
+			assert.deepEqual(reopened.getEntries(), loadIndexedEntriesFromFile(file).slice(1).map((row) => row.entry));
+			assertIndexMatchesFile(file);
+		}
+	});
+});
+
+test("a matching size and mtime cannot hide a hole in a previously sealed index", () => {
+	inTempDir((dir) => {
+		const manager = SessionManager.create(dir, dir);
+		manager.appendMessage(user("one"));
+		manager.appendMessage(user("two"));
+		manager.appendMessage(user("three"));
+		manager.flushSessionIndex();
+		const file = manager.getSessionFile()!;
+		for (const index of [2, 3]) {
+			const seal = readSeal(file);
+			seal.entries.splice(index, 1);
+			writeFileSync(sessionIndexPath(file), JSON.stringify(seal));
+			assert.deepEqual(SessionManager.open(file).getEntries(), manager.getEntries());
+			assertIndexMatchesFile(file);
+		}
+	});
+});
+
+test("failed file switches and appends leave the live branch and write target intact", () => {
+	inTempDir((dir) => {
+		const manager = SessionManager.create(dir, dir);
+		const file = manager.getSessionFile()!;
+		const invalid = join(dir, "invalid.jsonl");
+		writeFileSync(invalid, "not a session\n");
+		const first = manager.appendMessage(user("one"));
+		const branch = manager.getBranch();
+		const projection = manager.buildSessionProjection();
+		assert.throws(() => manager.setSessionFile(invalid), /not a valid/);
+		assert.equal(manager.getSessionFile(), file);
+		assert.throws(() => manager.appendCustomEntry("bad", 1n), TypeError);
+		assert.equal(manager.getLeafId(), first);
+		assert.equal(manager.getEntryCount(), 1);
+		assert.equal(manager.getBranch(), branch);
+		assert.equal(manager.buildSessionProjection(), projection);
+		manager.appendMessage(user("two"));
+		manager.flushSessionIndex();
+		assert.equal(readFileSync(invalid, "utf8"), "not a session\n");
+		assert.deepEqual(SessionManager.open(file).getEntries(), manager.getEntries());
+		assertIndexMatchesFile(file);
+	});
+});
+
+test("a failed sidecar publish retries the same rows and resets on session switch", () => {
+	inTempDir((dir) => {
+		const manager = SessionManager.create(dir, dir);
+		const file = manager.getSessionFile()!;
+		manager.appendSessionInfo("name");
+		assert.equal(existsSync(file), false);
+		manager.appendMessage(user("first"));
+		const idx = sessionIndexPath(file);
+		rmSync(idx);
+		mkdirSync(idx);
+		manager.appendMessage(user("第二行"));
+		manager.flushSessionIndex();
+		assert.ok(statSync(idx).isDirectory());
+		rmSync(idx, { recursive: true });
+		manager.appendMessage(user("third"));
+		manager.flushSessionIndex();
+		assertIndexMatchesFile(file);
+		manager.newSession();
+		manager.appendMessage(user("new"));
+		assertIndexMatchesFile(manager.getSessionFile()!);
+		manager.setSessionFile(file);
+		manager.appendSessionInfo("renamed");
+		manager.flushSessionIndex();
+		assertIndexMatchesFile(file);
+		assert.equal(SessionManager.open(file).getSessionName(), "renamed");
+	});
+});
+
+test("fork and branch preserve batched UTF-8 rows, labels and cold bodies", () => {
+	inTempDir((dir) => {
+		const source = SessionManager.create(dir, dir);
+		const root = source.appendMessage(user("中\n文".repeat(25_000)));
+		source.appendLabelChange(root, "keep");
+		const child = source.appendMessage(user("next"));
+		source.appendCompaction("summary", null, 100);
+		const file = source.getSessionFile()!;
+		const fork = SessionManager.forkFrom(file, dir, dir, { id: "another" });
+		assert.equal(fork.getSessionId(), "another");
+		assert.equal(fork.getHeader()?.parentSession, file);
+		assert.ok(fork.getColdEntryIds().has(root));
+		assertIndexMatchesFile(fork.getSessionFile()!);
+		const branch = fork.createBranchedSession(child)!;
+		const reopened = SessionManager.open(branch);
+		assert.equal(reopened.getLabel(root), "keep");
+		assert.equal(reopened.getEntry(child)?.parentId, root);
+		assert.deepEqual(reopened.getEntry(root), source.getEntry(root));
+		assertIndexMatchesFile(branch);
+	});
+});
+
+test("a later compaction can restore a previously cold prefix without a reopen", () => {
+	inTempDir((dir) => {
+		const manager = SessionManager.create(dir, dir);
+		const root = manager.appendMessage(user("root"));
+		manager.appendCompaction("cut", null, 10);
+		assert.ok(manager.getColdEntryIds().has(root));
+		manager.appendCompaction("keep", root, 20);
+		assert.ok(!manager.getColdEntryIds().has(root));
+		const context = manager.buildSessionContext();
+		assert.deepEqual(context.messages.at(-1), user("root"));
+		manager.flushSessionIndex();
+		assert.deepEqual(SessionManager.open(manager.getSessionFile()!).buildSessionContext(), context);
+	});
+});
+
+test("a branch fails before writing a cold stub when the source is gone", () => {
+	inTempDir((dir) => {
+		const manager = SessionManager.create(dir, dir);
+		const root = manager.appendMessage(user("root"));
+		manager.appendCompaction("cut", null, 10);
+		const file = manager.getSessionFile()!;
+		rmSync(file);
+		assert.throws(() => manager.createBranchedSession(root), /missing entry bodies/);
+		assert.equal(manager.getSessionFile(), file);
+		assert.ok(manager.getColdEntryIds().has(root));
+	});
+});
+
+test("the first prompt exclusively creates its file and a failed creation can be retried", () => {
+	inTempDir((dir) => {
+		const manager = SessionManager.create(dir, dir);
+		const file = manager.getSessionFile()!;
+		const setup = manager.appendModelChange("test", "model");
+		writeFileSync(file, "already taken\n");
+		assert.throws(() => manager.appendMessage(user("conflict")), { code: "EEXIST" });
+		assert.equal(readFileSync(file, "utf8"), "already taken\n");
+		assert.equal(manager.getLeafId(), setup);
+		rmSync(file);
+		manager.appendMessage(user("retry"));
+		assert.deepEqual(SessionManager.open(file).buildSessionContext().messages, [user("retry")]);
+		assertIndexMatchesFile(file);
+	});
+});
+
+test("the linear open path never exposes the cached branch as a mutable context array", () => {
+	inTempDir((dir) => {
+		const source = SessionManager.create(dir, dir);
+		source.appendMessage(user("one"));
+		const manager = SessionManager.open(source.getSessionFile()!);
+		const branch = manager.getBranch();
+		const context = manager.buildContextEntries();
+		assert.notEqual(context, branch);
+		context.pop();
+		assert.deepEqual(manager.buildSessionContext().messages, [user("one")]);
+		manager.appendMessage(user("two"));
+		assert.equal(branch.length, 1);
+		assert.deepEqual(manager.buildContextEntries(), manager.getEntries());
 	});
 });

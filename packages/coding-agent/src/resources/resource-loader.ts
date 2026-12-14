@@ -26,12 +26,16 @@ import type {
 	LoadExtensionsResult,
 } from "../core/extensions/contract/types.ts";
 import { findGitPaths } from "../shared/view/footer-data-provider.ts";
-import { DefaultPackageManager, type PathMetadata, type ResolvedResource } from "../packages/package-manager.ts";
+import {
+	DefaultPackageManager,
+	type PathMetadata,
+	type ResolvedResource,
+	resolveLoaderPaths,
+} from "../packages/package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
 import type { SettingsPort } from "../shared/settings/settings-port.ts";
-import type { Skill } from "./skills.ts";
-import { loadSkills } from "./skills.ts";
+import { loadSkillPaths, type Skill } from "./skills.ts";
 import {
 	BUILTIN_PATH_PREFIX,
 	createSourceInfo,
@@ -309,6 +313,23 @@ export interface DefaultResourceLoaderOptions {
 	appendSystemPromptOverride?: (base: string[]) => string[];
 }
 
+/** Match a file or ancestor in registration order, not by whichever ancestor is closest. */
+function indexSourcePaths(sources: ReadonlyMap<string, PathMetadata>) {
+	const index = new Map<string, { order: number; metadata: PathMetadata }>();
+	for (const [path, metadata] of sources) {
+		const normalized = resolve(path);
+		if (!index.has(normalized)) index.set(normalized, { order: index.size, metadata });
+	}
+	return (path: string) => {
+		let first = index.get(path);
+		for (let end = path.lastIndexOf(sep); end > 0 && first?.order !== 0; end = path.lastIndexOf(sep, end - 1)) {
+			const entry = index.get(path.slice(0, end));
+			if (entry && (!first || entry.order < first.order)) first = entry;
+		}
+		return first?.metadata;
+	};
+}
+
 export class DefaultResourceLoader implements ResourceLoader {
 	private cwd: string;
 	private agentDir: string;
@@ -473,11 +494,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 
 		if (skillPaths.length > 0) {
-			this.lastSkillPaths = this.mergePaths(
+			this.updateSkillsFromPaths(
 				this.lastSkillPaths,
 				skillPaths.map((entry) => entry.path),
+				this.resourceMetadataByPath,
 			);
-			this.updateSkillsFromPaths(this.lastSkillPaths, this.resourceMetadataByPath);
 		}
 
 		if (promptPaths.length > 0) {
@@ -502,7 +523,17 @@ export class DefaultResourceLoader implements ResourceLoader {
 		// extensions/packages out while still loading user/global and temporary CLI extensions.
 		this.settingsManager.setProjectTrusted(false);
 		await this.settingsManager.reload();
-		return this.loadCurrentExtensionSet({ includeInlineFactories: true });
+		const { extensionPaths, metadataByPath } = await this.resolveResources(true);
+		const packageWarnings = collectExtensionPackageWarnings(extensionPaths, metadataByPath);
+		const result = await loadExtensionsCached(extensionPaths, this.cwd, this.eventBus);
+		mergeExtensionWarnings(result, packageWarnings);
+		const inline = await this.loadExtensionFactories(result.runtime);
+		result.extensions.push(...inline.extensions);
+		result.errors.push(...inline.errors);
+		const warnings: Array<{ path: string; warning: string }> = [];
+		result.extensions = omitReplacedExtensions(result.extensions, warnings);
+		mergeExtensionWarnings(result, warnings);
+		return result;
 	}
 
 	async reload(options?: ResourceLoaderReloadOptions): Promise<void> {
@@ -518,62 +549,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 		} else {
 			await this.settingsManager.reload();
 		}
-		const resolvedPaths = await this.packageManager.resolve();
-		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
-			temporary: true,
-		});
-		// Kept on the instance so post-reload passes (extendResources) can still resolve package metadata.
-		this.resourceMetadataByPath = new Map();
-		const metadataByPath = this.resourceMetadataByPath;
-
-		this.extensionSkillSourceInfos = new Map();
-		this.extensionPromptSourceInfos = new Map();
-		this.extensionThemeSourceInfos = new Map();
-
-		// Helper to extract enabled paths and store metadata
-		const getEnabledResources = (resources: ResolvedResource[]): ResolvedResource[] => {
-			for (const r of resources) {
-				if (!metadataByPath.has(r.path)) {
-					metadataByPath.set(r.path, r.metadata);
-				}
-			}
-			return resources.filter((r) => r.enabled);
-		};
-
-		const getEnabledPaths = (resources: ResolvedResource[]): string[] =>
-			getEnabledResources(resources).map((r) => r.path);
-		const enabledExtensions = getEnabledPaths(resolvedPaths.extensions);
-		const enabledSkillResources = getEnabledResources(resolvedPaths.skills);
-		const enabledPrompts = getEnabledPaths(resolvedPaths.prompts);
-		const enabledThemes = getEnabledPaths(resolvedPaths.themes);
-
-		const enabledSkills = enabledSkillResources.map((resource) => this.mapSkillPath(resource, metadataByPath));
-
-		// Add CLI paths metadata
-		for (const r of cliExtensionPaths.extensions) {
-			if (!metadataByPath.has(r.path)) {
-				metadataByPath.set(r.path, { source: "cli", scope: "temporary", origin: "top-level" });
-			}
-		}
-		for (const r of cliExtensionPaths.skills) {
-			if (!metadataByPath.has(r.path)) {
-				metadataByPath.set(r.path, { source: "cli", scope: "temporary", origin: "top-level" });
-			}
-		}
-
-		const cliEnabledExtensions = getEnabledPaths(cliExtensionPaths.extensions);
-		const cliEnabledSkills = getEnabledPaths(cliExtensionPaths.skills);
-		const cliEnabledPrompts = getEnabledPaths(cliExtensionPaths.prompts);
-		const cliEnabledThemes = getEnabledPaths(cliExtensionPaths.themes);
-
-		const extensionPaths = (
-			this.noExtensions ? cliEnabledExtensions : this.mergePaths(cliEnabledExtensions, enabledExtensions)
-		).filter(
-			(path) =>
-				!path.startsWith(BUILTIN_PATH_PREFIX) ||
-				!this.disabledBuiltinExtensions.has(path.slice(BUILTIN_PATH_PREFIX.length)),
-		);
-
+		const { extensionPaths, metadataByPath, skills, prompts, themes } = await this.resolveResources(false);
+		this.resourceMetadataByPath = metadataByPath;
+		this.extensionSkillSourceInfos.clear();
+		this.extensionPromptSourceInfos.clear();
+		this.extensionThemeSourceInfos.clear();
 		const packageWarnings = collectExtensionPackageWarnings(extensionPaths, metadataByPath);
 		const extensionsResult = await this.loadFinalExtensionSet(extensionPaths, preTrustExtensions);
 		mergeExtensionWarnings(extensionsResult, packageWarnings);
@@ -588,52 +568,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.extensionsResult = this.extensionsOverride ? this.extensionsOverride(extensionsResult) : extensionsResult;
 		this.applyExtensionSourceInfo(this.extensionsResult.extensions, metadataByPath);
 
-		const skillPaths = this.noSkills
-			? this.mergePaths(cliEnabledSkills, this.additionalSkillPaths)
-			: this.mergePaths([...cliEnabledSkills, ...enabledSkills], this.additionalSkillPaths);
+		this.updateSkillsFromPaths(skills, this.additionalSkillPaths, metadataByPath);
+		this.reportMissingPaths(this.additionalSkillPaths, this.skillDiagnostics, "Skill");
 
-		this.lastSkillPaths = skillPaths;
-		this.updateSkillsFromPaths(skillPaths, metadataByPath);
-		for (const p of this.additionalSkillPaths) {
-			if (isLocalPath(p)) {
-				const resolved = this.resolveResourcePath(p);
-				if (!existsSync(resolved) && !this.skillDiagnostics.some((d) => d.path === resolved)) {
-					this.skillDiagnostics.push({ type: "error", message: "Skill path does not exist", path: resolved });
-				}
-			}
-		}
+		this.lastPromptPaths = this.mergePaths(prompts, this.additionalPromptTemplatePaths);
+		this.updatePromptsFromPaths(this.lastPromptPaths, metadataByPath);
+		this.reportMissingPaths(this.additionalPromptTemplatePaths, this.promptDiagnostics, "Prompt template");
 
-		const promptPaths = this.noPromptTemplates
-			? this.mergePaths(cliEnabledPrompts, this.additionalPromptTemplatePaths)
-			: this.mergePaths([...cliEnabledPrompts, ...enabledPrompts], this.additionalPromptTemplatePaths);
-
-		this.lastPromptPaths = promptPaths;
-		this.updatePromptsFromPaths(promptPaths, metadataByPath);
-		for (const p of this.additionalPromptTemplatePaths) {
-			if (isLocalPath(p)) {
-				const resolved = this.resolveResourcePath(p);
-				if (!existsSync(resolved) && !this.promptDiagnostics.some((d) => d.path === resolved)) {
-					this.promptDiagnostics.push({
-						type: "error",
-						message: "Prompt template path does not exist",
-						path: resolved,
-					});
-				}
-			}
-		}
-
-		const themePaths = this.noThemes
-			? this.mergePaths(cliEnabledThemes, this.additionalThemePaths)
-			: this.mergePaths([...cliEnabledThemes, ...enabledThemes], this.additionalThemePaths);
-
-		this.lastThemePaths = themePaths;
-		this.updateThemesFromPaths(themePaths, metadataByPath);
-		for (const p of this.additionalThemePaths) {
-			const resolved = this.resolveResourcePath(p);
-			if (!existsSync(resolved) && !this.themeDiagnostics.some((d) => d.path === resolved)) {
-				this.themeDiagnostics.push({ type: "error", message: "Theme path does not exist", path: resolved });
-			}
-		}
+		this.lastThemePaths = this.mergePaths(themes, this.additionalThemePaths);
+		this.updateThemesFromPaths(this.lastThemePaths, metadataByPath);
+		this.reportMissingPaths(this.additionalThemePaths, this.themeDiagnostics, "Theme");
 
 		const agentsFiles = {
 			agentsFiles: this.noContextFiles
@@ -646,7 +590,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const resolvedAgentsFiles = this.agentsFilesOverride ? this.agentsFilesOverride(agentsFiles) : agentsFiles;
 		this.agentsFiles = resolvedAgentsFiles.agentsFiles;
 
-		const systemPromptSource = this.systemPromptSource ?? this.discoverSystemPromptFile();
+		const systemPromptSource = this.systemPromptSource ?? this.discoverSystemPromptFile("SYSTEM.md");
 		const baseSystemPrompt = resolvePromptInput(systemPromptSource, "system prompt");
 		this.systemPrompt = this.systemPromptOverride ? this.systemPromptOverride(baseSystemPrompt) : baseSystemPrompt;
 		this.systemPromptSourcePath =
@@ -654,7 +598,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 		let appendSources = this.appendSystemPromptSource;
 		if (!appendSources) {
-			const discoveredAppendSystemPromptFile = this.discoverAppendSystemPromptFile();
+			const discoveredAppendSystemPromptFile = this.discoverSystemPromptFile("APPEND_SYSTEM.md");
 			appendSources = discoveredAppendSystemPromptFile ? [discoveredAppendSystemPromptFile] : [];
 		}
 		const baseAppend = appendSources
@@ -668,38 +612,52 @@ export class DefaultResourceLoader implements ResourceLoader {
 			.map((source) => resolvePath(source));
 	}
 
-	private async loadCurrentExtensionSet(options: { includeInlineFactories: boolean }): Promise<LoadExtensionsResult> {
-		const resolvedPaths = await this.packageManager.resolve();
-		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
-			temporary: true,
-		});
-		const enabledExtensions = resolvedPaths.extensions.filter((r) => r.enabled).map((r) => r.path);
-		const cliEnabledExtensions = cliExtensionPaths.extensions.filter((r) => r.enabled).map((r) => r.path);
-		// Built-in extensions wait for the final pass: project settings can disable them, and a loaded
-		// extension cannot be unloaded.
-		const extensionPaths = (
-			this.noExtensions ? cliEnabledExtensions : this.mergePaths(cliEnabledExtensions, enabledExtensions)
-		).filter((path) => !path.startsWith(BUILTIN_PATH_PREFIX));
-		const metadataByPath = new Map(
-			[...resolvedPaths.extensions, ...cliExtensionPaths.extensions].map((resource) => [
-				resource.path,
-				resource.metadata,
-			]),
+	private async resolveResources(bootstrap: boolean) {
+		const { configured, cli } = await resolveLoaderPaths(this.packageManager, this.additionalExtensionPaths, bootstrap);
+		const metadataByPath = new Map<string, PathMetadata>();
+		const enabled = (resources: ResolvedResource[] = [], cliSource = false): string[] => {
+			const paths: string[] = [];
+			for (const { path, metadata, enabled } of resources) {
+				// Bootstrap warnings use the actual CLI package. Final provenance prefers configured paths.
+				if (bootstrap || !metadataByPath.has(path)) {
+					metadataByPath.set(
+						path,
+						cliSource && !bootstrap ? { source: "cli", scope: "temporary", origin: "top-level" } : metadata,
+					);
+				}
+				if (enabled) paths.push(path);
+			}
+			return paths;
+		};
+		const extensions = enabled(configured.extensions);
+		// Package discovery already expands skill directories to individual files.
+		const skills = enabled(configured.skills);
+		const prompts = enabled(configured.prompts);
+		const themes = enabled(configured.themes);
+		const cliExtensions = enabled(cli?.extensions, true);
+		const paths = this.noExtensions ? cliExtensions : this.mergePaths(cliExtensions, extensions);
+		// Built-ins must wait for project settings: a loaded extension cannot be unloaded.
+		const extensionPaths = paths.filter((path) =>
+			!path.startsWith(BUILTIN_PATH_PREFIX) ||
+			(!bootstrap && !this.disabledBuiltinExtensions.has(path.slice(BUILTIN_PATH_PREFIX.length))),
 		);
-		const packageWarnings = collectExtensionPackageWarnings(extensionPaths, metadataByPath);
-		const extensionsResult = await loadExtensionsCached(extensionPaths, this.cwd, this.eventBus);
-		mergeExtensionWarnings(extensionsResult, packageWarnings);
-		if (!options.includeInlineFactories) {
-			return extensionsResult;
-		}
+		return {
+			extensionPaths,
+			metadataByPath,
+			skills: enabled(cli?.skills, true).concat(this.noSkills ? [] : skills),
+			prompts: enabled(cli?.prompts).concat(this.noPromptTemplates ? [] : prompts),
+			themes: enabled(cli?.themes).concat(this.noThemes ? [] : themes),
+		};
+	}
 
-		const inlineExtensions = await this.loadExtensionFactories(extensionsResult.runtime);
-		extensionsResult.extensions.push(...inlineExtensions.extensions);
-		extensionsResult.errors.push(...inlineExtensions.errors);
-		const replacementWarnings: Array<{ path: string; warning: string }> = [];
-		extensionsResult.extensions = omitReplacedExtensions(extensionsResult.extensions, replacementWarnings);
-		mergeExtensionWarnings(extensionsResult, replacementWarnings);
-		return extensionsResult;
+	private reportMissingPaths(paths: string[], diagnostics: ResourceDiagnostic[], kind: string): void {
+		for (const path of paths) {
+			if (kind !== "Theme" && !isLocalPath(path)) continue;
+			const resolved = this.resolveResourcePath(path);
+			if (!existsSync(resolved) && !diagnostics.some((d) => d.path === resolved)) {
+				diagnostics.push({ type: "error", message: `${kind} path does not exist`, path: resolved });
+			}
+		}
 	}
 
 	private resolveExtensionLoadPath(path: string): string {
@@ -792,28 +750,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 	}
 
-	private mapSkillPath(resource: ResolvedResource, metadataByPath: Map<string, PathMetadata>): string {
-		if (resource.metadata.source !== "auto" && resource.metadata.origin !== "package") {
-			return resource.path;
-		}
-		try {
-			const stats = statSync(resource.path);
-			if (!stats.isDirectory()) {
-				return resource.path;
-			}
-		} catch {
-			return resource.path;
-		}
-		const skillFile = join(resource.path, "SKILL.md");
-		if (existsSync(skillFile)) {
-			if (!metadataByPath.has(skillFile)) {
-				metadataByPath.set(skillFile, resource.metadata);
-			}
-			return skillFile;
-		}
-		return resource.path;
-	}
-
 	private normalizeExtensionPaths(
 		entries: Array<{ path: string; metadata: PathMetadata }>,
 	): Array<{ path: string; metadata: PathMetadata }> {
@@ -828,32 +764,30 @@ export class DefaultResourceLoader implements ResourceLoader {
 		});
 	}
 
-	private updateSkillsFromPaths(skillPaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
-		let skillsResult: { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
-		if (this.noSkills && skillPaths.length === 0) {
-			skillsResult = { skills: [], diagnostics: [] };
-		} else {
-			skillsResult = loadSkills({
-				cwd: this.cwd,
-				agentDir: this.agentDir,
-				skillPaths,
-				includeDefaults: false,
-			});
-		}
+	private updateSkillsFromPaths(
+		primary: string[],
+		additional: string[],
+		metadataByPath: Map<string, PathMetadata>,
+	): void {
+		// Only reuse real paths between this merge and the synchronous load, never across callbacks or reloads.
+		const realPaths = primary.length + additional.length > 1 ? new Map<string, string>() : undefined;
+		const skillPaths = this.mergePaths(primary, additional, realPaths);
+		this.lastSkillPaths = skillPaths;
+		const skillsResult = skillPaths.length
+			? loadSkillPaths({ cwd: this.cwd, agentDir: this.agentDir, skillPaths, includeDefaults: false }, realPaths)
+			: { skills: [], diagnostics: [] };
 		const resolvedSkills = this.skillsOverride ? this.skillsOverride(skillsResult) : skillsResult;
+		const lookup = this.createSourceLookup(metadataByPath, this.extensionSkillSourceInfos);
 		this.skills = resolvedSkills.skills.map((skill) => ({
 			...skill,
-			sourceInfo:
-				this.findSourceInfoForPath(skill.filePath, this.extensionSkillSourceInfos, metadataByPath) ??
-				skill.sourceInfo ??
-				this.getDefaultSourceInfoForPath(skill.filePath),
+			sourceInfo: lookup(skill.filePath) ?? skill.sourceInfo ?? this.getDefaultSourceInfoForPath(skill.filePath),
 		}));
 		this.skillDiagnostics = resolvedSkills.diagnostics;
 	}
 
-	private updatePromptsFromPaths(promptPaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
+	private updatePromptsFromPaths(promptPaths: string[], metadataByPath: Map<string, PathMetadata>): void {
 		let promptsResult: { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
-		if (this.noPromptTemplates && promptPaths.length === 0) {
+		if (!promptPaths.length) {
 			promptsResult = { prompts: [], diagnostics: [] };
 		} else {
 			const loaded = loadPromptTemplates({
@@ -869,17 +803,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 			};
 		}
 		const resolvedPrompts = this.promptsOverride ? this.promptsOverride(promptsResult) : promptsResult;
+		const lookup = this.createSourceLookup(metadataByPath, this.extensionPromptSourceInfos);
 		this.prompts = resolvedPrompts.prompts.map((prompt) => ({
 			...prompt,
-			sourceInfo:
-				this.findSourceInfoForPath(prompt.filePath, this.extensionPromptSourceInfos, metadataByPath) ??
-				prompt.sourceInfo ??
-				this.getDefaultSourceInfoForPath(prompt.filePath),
+			sourceInfo: lookup(prompt.filePath) ?? prompt.sourceInfo ?? this.getDefaultSourceInfoForPath(prompt.filePath),
 		}));
 		this.promptDiagnostics = resolvedPrompts.diagnostics;
 	}
 
-	private updateThemesFromPaths(themePaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
+	private updateThemesFromPaths(themePaths: string[], metadataByPath: Map<string, PathMetadata>): void {
 		let themesResult: { themes: Theme[]; diagnostics: ResourceDiagnostic[] };
 		if (this.noThemes && themePaths.length === 0) {
 			themesResult = { themes: [], diagnostics: [] };
@@ -889,17 +821,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 				...detectCapabilities(() => false),
 				...this.settingsManager.getTerminalCapabilityOverrides(),
 			});
-			const loaded = this.loadThemes(themePaths, false, colorMode);
+			const loaded = this.loadThemes(themePaths, colorMode);
 			const deduped = this.dedupeThemes(loaded.themes);
 			themesResult = { themes: deduped.themes, diagnostics: [...loaded.diagnostics, ...deduped.diagnostics] };
 		}
 		const resolvedThemes = this.themesOverride ? this.themesOverride(themesResult) : themesResult;
+		const lookup = this.createSourceLookup(metadataByPath, this.extensionThemeSourceInfos);
 		this.themes = resolvedThemes.themes.map((theme) => {
 			const sourcePath = theme.sourcePath;
 			theme.sourceInfo = sourcePath
-				? (this.findSourceInfoForPath(sourcePath, this.extensionThemeSourceInfos, metadataByPath) ??
-					theme.sourceInfo ??
-					this.getDefaultSourceInfoForPath(sourcePath))
+				? (lookup(sourcePath) ?? theme.sourceInfo ?? this.getDefaultSourceInfoForPath(sourcePath))
 				: theme.sourceInfo;
 			return theme;
 		});
@@ -907,10 +838,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	private applyExtensionSourceInfo(extensions: Extension[], metadataByPath: Map<string, PathMetadata>): void {
+		const lookup = this.createSourceLookup(metadataByPath);
 		for (const extension of extensions) {
-			extension.sourceInfo =
-				this.findSourceInfoForPath(extension.path, undefined, metadataByPath) ??
-				this.getDefaultSourceInfoForPath(extension.path);
+			extension.sourceInfo = lookup(extension.path) ?? this.getDefaultSourceInfoForPath(extension.path);
 			for (const command of extension.commands.values()) {
 				command.sourceInfo = extension.sourceInfo;
 			}
@@ -920,50 +850,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 	}
 
-	private findSourceInfoForPath(
-		resourcePath: string,
-		extraSourceInfos?: Map<string, SourceInfo>,
-		metadataByPath?: Map<string, PathMetadata>,
-	): SourceInfo | undefined {
-		if (!resourcePath) {
-			return undefined;
-		}
-
-		if (isSyntheticPath(resourcePath)) {
-			return this.getDefaultSourceInfoForPath(resourcePath);
-		}
-
-		const normalizedResourcePath = resolve(resourcePath);
-		if (extraSourceInfos) {
-			for (const [sourcePath, sourceInfo] of extraSourceInfos.entries()) {
-				const normalizedSourcePath = resolve(sourcePath);
-				if (
-					normalizedResourcePath === normalizedSourcePath ||
-					normalizedResourcePath.startsWith(`${normalizedSourcePath}${sep}`)
-				) {
-					return { ...sourceInfo, path: resourcePath };
-				}
+	private createSourceLookup(metadataByPath: Map<string, PathMetadata>, extraSourceInfos?: Map<string, SourceInfo>) {
+		const extra = extraSourceInfos?.size ? indexSourcePaths(extraSourceInfos) : undefined;
+		let fallback: ReturnType<typeof indexSourcePaths> | undefined;
+		return (path: string): SourceInfo | undefined => {
+			if (!path) return undefined;
+			if (isSyntheticPath(path)) return this.getDefaultSourceInfoForPath(path);
+			const normalized = resolve(path);
+			// Extension paths win. Package paths are normally exact; only index them on the first miss.
+			let metadata = extra?.(normalized) ?? metadataByPath.get(normalized) ?? metadataByPath.get(path);
+			if (!metadata && metadataByPath.size) {
+				fallback ??= indexSourcePaths(metadataByPath);
+				metadata = fallback(normalized);
 			}
-		}
-
-		if (metadataByPath) {
-			const exact = metadataByPath.get(normalizedResourcePath) ?? metadataByPath.get(resourcePath);
-			if (exact) {
-				return createSourceInfo(resourcePath, exact);
-			}
-
-			for (const [sourcePath, metadata] of metadataByPath.entries()) {
-				const normalizedSourcePath = resolve(sourcePath);
-				if (
-					normalizedResourcePath === normalizedSourcePath ||
-					normalizedResourcePath.startsWith(`${normalizedSourcePath}${sep}`)
-				) {
-					return createSourceInfo(resourcePath, metadata);
-				}
-			}
-		}
-
-		return undefined;
+			return metadata && createSourceInfo(path, metadata);
+		};
 	}
 
 	private getDefaultSourceInfoForPath(filePath: string): SourceInfo {
@@ -1012,15 +913,19 @@ export class DefaultResourceLoader implements ResourceLoader {
 		};
 	}
 
-	private mergePaths(primary: string[], additional: string[]): string[] {
+	private mergePaths(primary: string[], additional: string[], realPaths?: Map<string, string>): string[] {
+		const paths = additional.length ? primary.concat(additional) : primary;
+		if (paths.length < 2) return paths.map((path) => this.resolveResourcePath(path));
 		const merged: string[] = [];
 		const seen = new Set<string>();
 
-		for (const p of [...primary, ...additional]) {
+		for (const p of paths) {
 			const resolved = this.resolveResourcePath(p);
+			if (realPaths?.has(resolved)) continue;
 			const canonicalPath = canonicalizePath(resolved);
 			if (seen.has(canonicalPath)) continue;
 			seen.add(canonicalPath);
+			realPaths?.set(resolved, canonicalPath);
 			merged.push(resolved);
 		}
 
@@ -1033,7 +938,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 	private loadThemes(
 		paths: string[],
-		includeDefaults: boolean,
 		colorMode: TerminalColorMode,
 	): {
 		themes: Theme[];
@@ -1041,13 +945,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 	} {
 		const themes: Theme[] = [];
 		const diagnostics: ResourceDiagnostic[] = [];
-		if (includeDefaults) {
-			const defaultDirs = [join(this.agentDir, "themes"), join(this.cwd, CONFIG_DIR_NAME, "themes")];
-
-			for (const dir of defaultDirs) {
-				this.loadThemesFromDir(dir, themes, diagnostics, colorMode);
-			}
-		}
 
 		for (const p of paths) {
 			const resolved = this.resolveResourcePath(p);
@@ -1187,32 +1084,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return { themes: Array.from(seen.values()), diagnostics };
 	}
 
-	private discoverSystemPromptFile(): string | undefined {
-		const projectPath = join(this.cwd, CONFIG_DIR_NAME, "SYSTEM.md");
-		if (this.settingsManager.isProjectTrusted() && existsSync(projectPath)) {
-			return projectPath;
-		}
-
-		const globalPath = join(this.agentDir, "SYSTEM.md");
-		if (existsSync(globalPath)) {
-			return globalPath;
-		}
-
-		return undefined;
-	}
-
-	private discoverAppendSystemPromptFile(): string | undefined {
-		const projectPath = join(this.cwd, CONFIG_DIR_NAME, "APPEND_SYSTEM.md");
-		if (this.settingsManager.isProjectTrusted() && existsSync(projectPath)) {
-			return projectPath;
-		}
-
-		const globalPath = join(this.agentDir, "APPEND_SYSTEM.md");
-		if (existsSync(globalPath)) {
-			return globalPath;
-		}
-
-		return undefined;
+	private discoverSystemPromptFile(name: string): string | undefined {
+		const projectPath = join(this.cwd, CONFIG_DIR_NAME, name);
+		if (this.settingsManager.isProjectTrusted() && existsSync(projectPath)) return projectPath;
+		const globalPath = join(this.agentDir, name);
+		return existsSync(globalPath) ? globalPath : undefined;
 	}
 
 	private detectExtensionConflicts(extensions: Extension[]): Array<{ path: string; message: string }> {

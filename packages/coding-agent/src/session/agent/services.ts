@@ -1,7 +1,8 @@
 import { join } from "node:path";
+import type { LoadExtensionsResult } from "../../core/extensions/contract/types.ts";
 import { flushPendingRegistrations } from "../../core/extensions/host/registrations.ts";
 import { getAgentDir } from "../../utils/storage/config.ts";
-import { resolvePath } from "../../utils/storage/paths.ts";
+import { getFileRevision, resolvePath } from "../../utils/storage/paths.ts";
 import { ModelRuntime } from "../../models/routing/model-runtime.ts";
 import {
 	DefaultResourceLoader,
@@ -47,41 +48,26 @@ export interface AgentSessionServices {
 }
 
 function applyExtensionFlagValues(
-	resourceLoader: ResourceLoader,
+	extensionsResult: LoadExtensionsResult,
 	extensionFlagValues: Map<string, boolean | string> | undefined,
-): AgentSessionRuntimeDiagnostic[] {
-	if (!extensionFlagValues) {
-		return [];
-	}
-
-	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
-	const extensionsResult = resourceLoader.getExtensions();
-	const registeredFlags = new Map<string, { type: "boolean" | "string" }>();
+	diagnostics: AgentSessionRuntimeDiagnostic[],
+): void {
+	if (!extensionFlagValues?.size) return;
+	const registeredFlags = new Map<string, "boolean" | "string">();
 	for (const extension of extensionsResult.extensions) {
-		for (const [name, flag] of extension.flags) {
-			registeredFlags.set(name, { type: flag.type });
-		}
+		for (const [name, flag] of extension.flags) registeredFlags.set(name, flag.type);
 	}
 
 	const unknownFlags: string[] = [];
 	for (const [name, value] of extensionFlagValues) {
-		const flag = registeredFlags.get(name);
-		if (!flag) {
+		const type = registeredFlags.get(name);
+		if (!type) {
 			unknownFlags.push(name);
-			continue;
+		} else if (type === "boolean" || typeof value === "string") {
+			extensionsResult.runtime.flagValues.set(name, type === "boolean" ? true : value);
+		} else {
+			diagnostics.push({ type: "error", message: `Extension flag "--${name}" requires a value` });
 		}
-		if (flag.type === "boolean") {
-			extensionsResult.runtime.flagValues.set(name, true);
-			continue;
-		}
-		if (typeof value === "string") {
-			extensionsResult.runtime.flagValues.set(name, value);
-			continue;
-		}
-		diagnostics.push({
-			type: "error",
-			message: `Extension flag "--${name}" requires a value`,
-		});
 	}
 
 	if (unknownFlags.length > 0) {
@@ -90,8 +76,6 @@ function applyExtensionFlagValues(
 			message: `Unknown option${unknownFlags.length === 1 ? "" : "s"}: ${unknownFlags.map((name) => `--${name}`).join(", ")}`,
 		});
 	}
-
-	return diagnostics;
 }
 
 /**
@@ -104,35 +88,39 @@ export async function createAgentSessionServices(
 ): Promise<AgentSessionServices> {
 	const cwd = resolvePath(options.cwd);
 	const agentDir = options.agentDir ? resolvePath(options.agentDir) : getAgentDir();
+	// Registrations validate against the pre-factory catalog. Another process can change
+	// either file during discovery, even with extensions disabled.
+	const authPath = join(agentDir, "auth.json");
+	const modelsPath = join(agentDir, "models.json");
+	const authRevision = options.modelRuntime ? undefined : getFileRevision(authPath);
+	const modelsRevision = options.modelRuntime ? undefined : getFileRevision(modelsPath);
 	const modelRuntime =
-		options.modelRuntime ??
-		(await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
-			signal: options.modelRuntimeSignal,
-		}));
+		options.modelRuntime ?? (await ModelRuntime.create({ authPath, modelsPath, signal: options.modelRuntimeSignal }));
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
-	const resourceLoader = new DefaultResourceLoader({
-		...(options.resourceLoaderOptions ?? {}),
-		cwd,
-		agentDir,
-		settingsManager,
-	});
+	const loaderOptions = { ...options.resourceLoaderOptions, cwd, agentDir, settingsManager };
+	const resourceLoader = new DefaultResourceLoader(loaderOptions);
 	await resourceLoader.reload(options.resourceLoaderReloadOptions);
 
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
-	flushPendingRegistrations(resourceLoader.getExtensions().runtime, modelRuntime, ({ extensionPath, error }) => {
-		diagnostics.push({ type: "error", message: `Extension "${extensionPath}" error: ${error}` });
-	});
-	await modelRuntime.refresh({ allowNetwork: false });
-	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
+	const loaded = resourceLoader.getExtensions();
+	// Even failed factories and resource overrides can change environment-based credentials.
+	if (
+		loaded.extensions.length ||
+		loaded.errors.length ||
+		options.modelRuntime ||
+		options.modelRuntimeSignal?.aborted ||
+		options.resourceLoaderReloadOptions?.resolveProjectTrust ||
+		Object.values(loaderOptions).some((value) => typeof value === "function") ||
+		modelRuntime.getError() ||
+		authRevision !== getFileRevision(authPath) ||
+		modelsRevision !== getFileRevision(modelsPath)
+	) {
+		flushPendingRegistrations(loaded.runtime, modelRuntime, ({ extensionPath, error }) => {
+			diagnostics.push({ type: "error", message: `Extension "${extensionPath}" error: ${error}` });
+		});
+		await modelRuntime.refresh({ allowNetwork: false });
+	}
+	applyExtensionFlagValues(loaded, options.extensionFlagValues, diagnostics);
 
-	return {
-		cwd,
-		agentDir,
-		modelRuntime,
-		settingsManager,
-		resourceLoader,
-		diagnostics,
-	};
+	return { cwd, agentDir, modelRuntime, settingsManager, resourceLoader, diagnostics };
 }

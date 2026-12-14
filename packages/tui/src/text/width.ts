@@ -1,6 +1,6 @@
 /** Grapheme segmentation, display width, and character classification. */
 import { eastAsianWidth } from "get-east-asian-width";
-import { AnsiCodeTracker, ansiCodeLength, asciiVisibleWidth, extractAnsiCode, updateTrackerFromText } from "./ansi.ts";
+import { AnsiCodeTracker, asciiVisibleWidth, scanAnsi, stripTerminalSequences, updateTrackerFromText } from "./ansi.ts";
 
 // The first segmenter initializes ICU. Keep it off the CLI and printable ASCII paths.
 let graphemeSegmenter: Intl.Segmenter | undefined;
@@ -49,13 +49,13 @@ const terminalSpacingMarkRegex =
 let basicEmojiRegex: RegExp | undefined;
 let rgiEmojiRegex: RegExp | undefined;
 
-// Unicode whitespace, matching what `String.prototype.trim` removes.
-const unicodeSpaceRegex = /^\s+$/;
-
-// Cache for non-ASCII strings
-const WIDTH_CACHE_SIZE = 8192;
-
-const widthCache = new Map<string, number>();
+// Two generations avoid scanning past deleted Map entries on every miss. Limit
+// key length as well as count so streaming prefixes can't fill the cache with long lines.
+const WIDTH_CACHE_SIZE = 4096;
+const WIDTH_CACHE_CHARS = 256 * 1024;
+let widthCache = new Map<string, number>();
+let previousWidths = new Map<string, number>();
+let cachedChars = 0;
 
 export const cjkBreakRegex =
 	/[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\p{Script_Extensions=Bopomofo}]/u;
@@ -71,13 +71,19 @@ export const autocompleteSeparatorRegex = new RegExp(`(?:\\s|${cjkPunctuationReg
 export const autocompleteBoundaryRegex = new RegExp(`(?:^|${autocompleteSeparatorRegex.source})`, "u");
 
 export function isPrintableAscii(str: string): boolean {
-	for (let i = 0; i < str.length; i++) {
-		const code = str.charCodeAt(i);
-		if (code < 0x20 || code > 0x7e) {
-			return false;
-		}
-	}
-	return true;
+	return !/[^\x20-\x7e]/.test(str);
+}
+
+// In these ranges each code unit is an independent grapheme, even when mixed with
+// the others. Check the whole run: a single mark, joiner or selector requires ICU.
+const needsSegmentation = /[^\t\x20-\x7e\u00c0-\u02ff\u2500-\u259f\u3000-\u3029\u3041-\u3096\u30a0-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uff60]/;
+
+export function graphemeSegments(text: string): Iterable<string> {
+	return needsSegmentation.test(text) ? segmentClusters(text) : text;
+}
+
+function* segmentClusters(text: string): Generator<string> {
+	for (const { segment } of getGraphemeSegmenter().segment(text)) yield segment;
 }
 
 /**
@@ -102,6 +108,7 @@ export function graphemeWidth(segment: string): number {
 		const code = segment.charCodeAt(0);
 		if (code >= 0x20 && code <= 0x7e) return 1;
 		if (code === 0x09) return 3;
+		if (!needsSegmentation.test(segment)) return eastAsianWidth(code);
 	}
 
 	// Some marks occupy cells even without a base character.
@@ -144,8 +151,7 @@ export function graphemeWidth(segment: string): number {
 	// cells for: Indic consonants after marks, halfwidth/fullwidth forms, and
 	// Thai/Lao AM vowels.
 	let followsMark = false;
-	const chars = [...base];
-	for (const char of chars.slice(1)) {
+	for (const char of base.slice(cp > 0xffff ? 2 : 1)) {
 		if (terminalSpacingMarkRegex.test(char)) {
 			width += 1;
 			followsMark = false;
@@ -170,64 +176,34 @@ export function graphemeWidth(segment: string): number {
  * Calculate the visible width of a string in terminal columns.
  */
 export function visibleWidth(str: string): number {
-	if (str.length === 0) {
-		return 0;
-	}
+	return measureVisibleWidth(str, Infinity);
+}
 
-	// Fast path: printable ASCII, tabs, and ANSI escape sequences. Styled lines take this path, so
-	// re-rendering after a theme change does not run grapheme segmentation on every line.
+/** A fit check may stop at the first overflow. Never cache that partial width. */
+export function measureVisibleWidth(str: string, limit: number): number {
+	if (str.length > limit && isPrintableAscii(str.slice(0, limit + 1))) return limit + 1;
 	const asciiWidth = asciiVisibleWidth(str);
-	if (asciiWidth !== -1) {
-		return asciiWidth;
-	}
+	if (asciiWidth !== -1) return asciiWidth;
+	const cached = widthCache.get(str) ?? previousWidths.get(str);
+	if (cached !== undefined) return cached;
 
-	// Check cache
-	const cached = widthCache.get(str);
-	if (cached !== undefined) {
-		return cached;
-	}
-
-	// Normalize: tabs to 3 spaces, strip ANSI escape codes
-	let clean = str;
-	if (str.includes("\t")) {
-		clean = clean.replace(/\t/g, "   ");
-	}
-	let escapeIndex = clean.indexOf("\x1b");
-	if (escapeIndex !== -1) {
-		// Strip supported ANSI/OSC/APC escape sequences in one pass.
-		// This covers CSI styling/cursor codes, OSC hyperlinks and prompt markers,
-		// and APC sequences like CURSOR_MARKER.
-		let stripped = "";
-		let copyFrom = 0;
-		while (escapeIndex !== -1) {
-			const length = ansiCodeLength(clean, escapeIndex);
-			if (length > 0) {
-				stripped += clean.slice(copyFrom, escapeIndex);
-				escapeIndex += length;
-				copyFrom = escapeIndex;
-			} else {
-				escapeIndex++;
-			}
-			escapeIndex = clean.indexOf("\x1b", escapeIndex);
-		}
-		clean = stripped + clean.slice(copyFrom);
-	}
-
-	// Calculate width
+	// Strip before segmentation: styling may occur inside a grapheme. Tabs expand
+	// here (but not during slicing) so the last space can combine with a mark.
+	const clean = stripTerminalSequences(str).replace(/\t/g, "   ");
 	let width = 0;
-	for (const { segment } of getGraphemeSegmenter().segment(clean)) {
+	for (const segment of graphemeSegments(clean)) {
 		width += graphemeWidth(segment);
+		if (width > limit) return width;
 	}
 
-	// Cache result
-	if (widthCache.size >= WIDTH_CACHE_SIZE) {
-		const firstKey = widthCache.keys().next().value;
-		if (firstKey !== undefined) {
-			widthCache.delete(firstKey);
-		}
+	if (str.length > WIDTH_CACHE_CHARS) return width;
+	if (widthCache.size >= WIDTH_CACHE_SIZE || cachedChars + str.length > WIDTH_CACHE_CHARS) {
+		previousWidths = widthCache;
+		widthCache = new Map();
+		cachedChars = 0;
 	}
 	widthCache.set(str, width);
-
+	cachedChars += str.length;
 	return width;
 }
 
@@ -243,53 +219,56 @@ interface GraphemeCellRange {
 	end: number;
 }
 
+/** Visit visible graphemes by source offsets and terminal columns, stopping when
+ * visit returns true. Escapes are indivisible, zero-column spans, not graphemes.
+ * Returns the column after the last visited grapheme, including an overflow cell.
+ */
+export function scanCells(
+	line: string,
+	visit: (start: number, end: number, col: number, nextCol: number) => boolean,
+	onAnsi?: (start: number, end: number, col: number) => void,
+): number {
+	let col = 0;
+	scanAnsi(
+		line,
+		(start, end) => onAnsi?.(start, end, col),
+		(start, end) => {
+			for (const segment of graphemeSegments(line.slice(start, end))) {
+				const next = col + graphemeWidth(segment);
+				const stop = visit(start, start + segment.length, col, next);
+				col = next;
+				if (stop) return true;
+				start += segment.length;
+			}
+			return false;
+		},
+	);
+	return col;
+}
+
 /** Return the terminal-cell range occupied by the grapheme at a visible column. */
 export function getGraphemeCellRange(line: string, column: number): GraphemeCellRange | undefined {
-	let currentCol = 0;
-	let i = 0;
-	while (i < line.length) {
-		const ansi = extractAnsiCode(line, i);
-		if (ansi) {
-			i += ansi.length;
-			continue;
-		}
-		let textEnd = i;
-		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of getGraphemeSegmenter().segment(line.slice(i, textEnd))) {
-			const width = graphemeWidth(segment);
-			if (width > 0 && column >= currentCol && column < currentCol + width) {
-				return { start: currentCol, end: currentCol + width };
-			}
-			currentCol += width;
-		}
-		i = textEnd;
-	}
-	return undefined;
+	let range: GraphemeCellRange | undefined;
+	scanCells(line, (_start, _end, col, next) => {
+		if (column >= col && column < next) range = { start: col, end: next };
+		return next > column;
+	});
+	return range;
 }
 
 /** Return the OSC 8 hyperlink covering a visible terminal column. */
 export function getOsc8LinkAtColumn(line: string, column: number): string | undefined {
+	if (column < 0 || !line.includes("\x1b]8;")) return undefined;
 	let activeUrl: string | undefined;
-	let currentCol = 0;
-	let i = 0;
-	while (i < line.length) {
-		const ansi = extractAnsiCode(line, i);
-		if (ansi) {
-			const hyperlink = /^\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)$/.exec(ansi.code);
+	const width = scanCells(
+		line,
+		(_start, _end, _col, next) => next > column,
+		(start, end) => {
+			const hyperlink = /^\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)$/.exec(line.slice(start, end));
 			if (hyperlink) activeUrl = hyperlink[1] || undefined;
-			i += ansi.length;
-			continue;
-		}
-		let textEnd = i;
-		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of getGraphemeSegmenter().segment(line.slice(i, textEnd))) {
-			const width = segment === "\t" ? 3 : graphemeWidth(segment);
-			if (column >= currentCol && column < currentCol + width) return activeUrl;
-			currentCol += width;
-		}
-		i = textEnd;
-	}
-	return undefined;
+		},
+	);
+	return width > column ? activeUrl : undefined;
 }
 
 /**
@@ -314,17 +293,15 @@ export function normalizeTerminalOutput(str: string): string {
 	if (!normalized.includes("\t")) return normalized;
 
 	let result = "";
-	let i = 0;
-	while (i < normalized.length) {
-		const ansi = extractAnsiCode(normalized, i);
-		if (ansi) {
-			result += ansi.code;
-			i += ansi.length;
-			continue;
-		}
-		result += normalized[i] === "\t" ? "   " : normalized[i];
-		i++;
-	}
+	scanAnsi(
+		normalized,
+		(start, end) => {
+			result += normalized.slice(start, end);
+		},
+		(start, end) => {
+			result += normalized.slice(start, end).replace(/\t/g, "   ");
+		},
+	);
 	return result;
 }
 
@@ -333,20 +310,6 @@ export function getActiveBackgroundAnsi(text: string): string {
 	const tracker = new AnsiCodeTracker();
 	updateTrackerFromText(text, tracker);
 	return tracker.getActiveBackgroundCode();
-}
-
-export function* graphemeSegments(text: string): Generator<string> {
-	for (const { segment } of getGraphemeSegmenter().segment(text)) yield segment;
-}
-
-/** True for a single grapheme that JS `trim()` removes (ASCII space/tab and Unicode spaces such as U+3000). */
-export function isSpaceGrapheme(segment: string): boolean {
-	if (segment.length === 1) {
-		const code = segment.charCodeAt(0);
-		if (code === 0x20 || code === 0x09) return true;
-		if (code < 0x7f) return false;
-	}
-	return unicodeSpaceRegex.test(segment);
 }
 
 export const PUNCTUATION_REGEX = /[(){}[\]<>.,;:'"!?+\-=*/\\|&%^$#@~`]/;

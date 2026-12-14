@@ -17,7 +17,6 @@ import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AfterToolCallContext,
 	AfterToolCallResult,
-	AgentContext,
 	AgentEvent,
 	AgentLoopConfig,
 	AgentLoopTurnUpdate,
@@ -83,8 +82,10 @@ export type AgentInitialState = Partial<
 function createMutableAgentState(initialState?: AgentInitialState): MutableAgentState {
 	let tools = initialState?.tools?.slice() ?? [];
 	let messages = initialState?.messages?.slice() ?? [];
-	const initialMessage = createInitialSystemMessage(initialState?.systemPrompt, tools.map(toToolDeclaration));
-	if (messages[0]?.role !== "system" && initialMessage) messages.unshift(initialMessage);
+	if (messages[0]?.role !== "system") {
+		const initialMessage = createInitialSystemMessage(initialState?.systemPrompt, tools.map(toToolDeclaration));
+		if (initialMessage) messages.unshift(initialMessage);
+	}
 
 	return {
 		get systemPrompt() {
@@ -169,8 +170,9 @@ class PendingMessageQueue {
 	}
 
 	drain(): AgentMessage[] {
-		const drained = this.peek();
-		this.messages = this.messages.slice(drained.length);
+		if (this.mode === "one-at-a-time" && this.messages.length > 1) return this.messages.splice(0, 1);
+		const drained = this.messages;
+		this.messages = [];
 		return drained;
 	}
 
@@ -445,7 +447,8 @@ export class Agent {
 		await this.runWithLifecycle(async (signal) => {
 			await runAgentLoop(
 				messages,
-				this.createContextSnapshot(),
+				// runAgentLoop copies the transcript when it adds the prompt, before its first await.
+				{ messages: this._state.messages, tools: this._state.tools.slice() },
 				this.createLoopConfig(options),
 				(event) => this.processEvents(event),
 				signal,
@@ -457,20 +460,13 @@ export class Agent {
 	private async runContinuation(): Promise<void> {
 		await this.runWithLifecycle(async (signal) => {
 			await runAgentLoopContinue(
-				this.createContextSnapshot(),
+				{ messages: this._state.messages.slice(), tools: this._state.tools.slice() },
 				this.createLoopConfig(),
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
 			);
 		});
-	}
-
-	private createContextSnapshot(): AgentContext {
-		return {
-			messages: this._state.messages.slice(),
-			tools: this._state.tools.slice(),
-		};
 	}
 
 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
@@ -575,9 +571,6 @@ export class Agent {
 	private async processEvents(event: AgentEvent): Promise<void> {
 		switch (event.type) {
 			case "message_start":
-				this._state.streamingMessage = event.message;
-				break;
-
 			case "message_update":
 				this._state.streamingMessage = event.message;
 				break;

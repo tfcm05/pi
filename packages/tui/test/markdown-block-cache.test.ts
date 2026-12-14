@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Marked, type Token } from "marked";
 import { Markdown, type MarkdownTheme } from "../src/components/text/markdown.ts";
-import { BlockTokenCache, isSelfContainedParagraph } from "../src/components/text/markdown-block-cache.ts";
+import { BlockTokenCache } from "../src/components/text/markdown-block-cache.ts";
+import { createMarkdownParser, lexMarkdownBlocks } from "../src/markdown-parser.ts";
+import { ensureLatexLoaded } from "../src/render/latex.lazy.ts";
+import { RenderContext, setRenderingContext } from "../src/render/render-context.ts";
 
 /** Identity theme: assertions are about layout and structure, never color. */
 const identity = (text: string): string => text;
@@ -46,21 +50,50 @@ const CROSS_BLOCK_DOCS: Record<string, string> = {
 	"thematic break": "a\n\n---\n\nb",
 	"multi-blank-line separator": "a\n\n\n\nb",
 	"blank line with spaces": "a\n \n\nb",
+	"loose task list": "- [ ] pending\n\n- [x] done",
+	"fenced code": "```ts\nfirst\n\n**literal**\n\nlast\n```\n\nnext",
+	"HTML comment": "<!-- hidden\n\nstill hidden\n\n-->\n\nvisible",
+	"inline anchor": 'start <a href="/test">\n\nhttps://example.org\n\nend</a>',
+	"inline raw HTML": "start <code>\n\nraw text\n\nend</code>",
+	"display math": "$$\nx=1\n\ny=2\n$$\n\nafter",
+	"partial surrogate pair": "a long first paragraph\n\nstreamed tail \ud83e",
 };
 
-test("block cache: cross-block documents render identically to a fresh render", () => {
+test("the first rendered document uses CJK emphasis and only double tildes for strikethrough", () => {
+	const doc = new Markdown("", 0, 0, theme, undefined, options);
+	assert.deepEqual(doc.render(80), []);
+	doc.setText("**重点。**接着 ~单~ 和 ~~双~~");
+	assert.equal(doc.render(80)[0].trim(), "重点。接着 ~单~ 和 双");
+	assert.ok(createMarkdownParser([]) instanceof Marked);
+});
+
+test("block-only lexing preserves Marked's raw blocks and fence metadata without parsing inline styles", () => {
+	const full = new Marked();
+	const describe = (tokens: Token[]) => tokens.map((t) => t.type === "code" ? [t.raw, t.lang, t.text] : [t.type, t.raw]);
+	for (const source of [
+		...Object.values(CROSS_BLOCK_DOCS),
+		"**bold**\r\n\r\n~~~Mermaid test\rgraph LR\rA-->B\r~~~",
+		"> ```mermaid\n> a\n> ```\n\n```mermaid\nunfinished",
+		"[a]: /one\n[a]: /two\n\n[a]",
+	]) {
+		assert.deepEqual(describe(lexMarkdownBlocks(source)), describe(full.lexer(source)), source);
+	}
+	const [paragraph] = lexMarkdownBlocks("**bold**");
+	assert.ok(paragraph.type === "paragraph" && paragraph.tokens?.length === 0);
+});
+
+test("block cache: growth, edits and resizes match full lexing and fresh rendering", () => {
+	const parser = createMarkdownParser([]);
+	const cache = new BlockTokenCache();
+	const doc = new Markdown("", 1, 0, theme, undefined, options);
 	for (const [name, source] of Object.entries(CROSS_BLOCK_DOCS)) {
-		for (const width of [40, 80, 120]) {
-			// A fresh instance renders through the whole-document path.
-			const fresh = render(source, width);
-			// Re-rendering the same source on one instance serves the second pass from cache, so any
-			// cache-induced divergence shows up as a differing second render.
-			const reused = new Markdown(source, 1, 0, theme, undefined, options);
-			const first = reused.render(width);
-			reused.setText(source);
-			const second = reused.render(width);
-			assert.deepEqual(first, fresh, `${name} @${width}: first render diverged`);
-			assert.deepEqual(second, fresh, `${name} @${width}: cached render diverged`);
+		for (const suffix of ["", "a", "ab", "\r\n\r\nnew", ""]) {
+			const text = source + suffix;
+			assert.deepEqual(cache.lex(text, parser), parser.lexer(text), name);
+			doc.setText(text);
+			for (const width of [8, 40, 80]) {
+				assert.deepEqual(doc.render(width), render(text, width), `${name} @${width}`);
+			}
 		}
 	}
 });
@@ -93,7 +126,6 @@ test("block cache: streaming growth matches a single-shot render at every step",
 });
 
 test("block cache: an unterminated fence still renders its content while streaming", () => {
-	// The final block is re-lexed every frame, which is exactly where a half-streamed fence lives.
 	const lines = render("说明\n\n```ts\nconst a = 1;\n");
 	assert.ok(
 		lines.some((line) => line.includes("const a = 1")),
@@ -105,90 +137,104 @@ test("block cache: an unterminated fence still renders its content while streami
 	);
 });
 
-test("isSelfContainedParagraph: rejects every construct that can span a blank line", () => {
-	const rejected = [
-		"- list item",
-		"1. ordered",
-		"* star",
-		"> quote",
-		"```\nfence",
-		"~~~\nfence",
-		"[ref]: http://x",
-		"<div>",
-		"| table |",
-		"===",
-		"---",
-		"  indented code",
-		"",
-		"   ",
-	];
-	for (const block of rejected) {
-		assert.equal(isSelfContainedParagraph(block), false, `should reject: ${JSON.stringify(block)}`);
+test("blank lines inside code and comments never restart Markdown parsing", () => {
+	const code = "```ts\nfirst\n\n**literal**\n\nlast\n";
+	const doc = new Markdown(code, 1, 0, theme, undefined, options);
+	const expected = ["```ts", "first", "", "**literal**", "", "last", "```"];
+	for (const ending of ["`", "``", "``", "```"]) {
+		doc.setText(code + ending);
+		assert.deepEqual(doc.render(40).map((line) => line.trim()), expected);
 	}
-
-	const accepted = ["plain paragraph", "中文段落内容。", "line one\nline two", "含 `inline` 和 **粗体**"];
-	for (const block of accepted) {
-		assert.equal(isSelfContainedParagraph(block), true, `should accept: ${JSON.stringify(block)}`);
+	for (const ending of ["", "\n\n-->"]) {
+		doc.setText(`<!-- comment\n\nhidden\n\nstill hidden${ending}`);
+		assert.ok(doc.render(40).every((line) => !line.trim()));
 	}
 });
 
-test("BlockTokenCache: settled blocks are reused and only the streaming tail is re-lexed", () => {
-	let lexed = 0;
+test("display math can enter and leave a stream that already contains inline math", async () => {
+	await ensureLatexLoaded();
+	const prefix = "inline $x^2$\n\nnext paragraph\n\n";
+	const doc = new Markdown(prefix, 0, 0, theme);
+	for (const suffix of ["text", "$$\nx^2", "$$\nx^2\n$$", "\\[x^2\\]", "text"]) {
+		doc.setText(prefix + suffix);
+		const lines = doc.render(40);
+		assert.deepEqual(lines, new Markdown(prefix + suffix, 0, 0, theme).render(40));
+		assert.equal(lines[0].trim(), "inline x²");
+		if (suffix.endsWith("$$") || suffix.endsWith("\\]")) assert.equal(lines.at(-1)?.trim(), "x²");
+	}
+});
+
+test("only the changed inline tail is lexed, unless a link definition changes", () => {
+	const parsed: string[] = [];
+	const parser = createMarkdownParser([
+		{
+			name: "probe",
+			level: "inline",
+			tokenizer(source) {
+				parsed.push(source);
+				return undefined;
+			},
+		},
+	]);
 	const cache = new BlockTokenCache();
-	const lex = (block: string) => {
-		lexed++;
-		return [{ type: "paragraph", raw: block, text: block }] as never;
+	const prefix = "first\n\nsecond\n\n";
+	cache.lex(prefix, parser);
+	cache.lex(`${prefix}new`, parser);
+	parsed.length = 0;
+	const tokens = cache.lex(`${prefix}newer`, parser);
+	assert.equal(cache.lex(`${prefix}newer`, parser), tokens);
+	assert.deepEqual(parsed, ["newer"]);
+
+	for (const suffix of ["", "[a]: /one", "[a]: /two", "[a]: /two\n\nafter", "", "- [ ] x\n\n- [x] y"]) {
+		const text = `[a]\n\n${prefix}${suffix}`;
+		assert.deepEqual(cache.lex(text, parser), parser.lexer(text));
+	}
+});
+
+test("wraps follow the transformed text, live styles, background and content width", () => {
+	let color = 31;
+	let heading = "title";
+	const style = {
+		color: (s: string) => `\x1b[${color}m${s}\x1b[39m`,
+		bgColor: (s: string) => `\x1b[${color + 10}m${s}\x1b[49m`,
 	};
-
-	const settled = ["第一段内容。", "第二段内容。", "第三段内容。"];
-	const base = settled.join("\n\n");
-
-	cache.lex(base, lex);
-	assert.equal(lexed, settled.length, "the first pass must lex every block");
-	assert.equal(cache.size, settled.length - 1, "the trailing block is not cached while it is the tail");
-
-	// The first frame after the base is the warm-up: the previously-tail block settles into cache.
-	lexed = 0;
-	const warmUp = { hits: 0, misses: 0 };
-	cache.lex(`${base}\n\n追加。`, lex, undefined, warmUp);
-	assert.equal(warmUp.misses, 2, "warm-up re-lexes the newly settled block plus the new tail");
-
-	// Every later frame must be served entirely from cache apart from the single growing tail.
-	lexed = 0;
-	const steady = { hits: 0, misses: 0 };
-	for (let frame = 0; frame < 5; frame++) {
-		cache.lex(`${base}\n\n追加第 ${frame} 帧。`, lex, undefined, steady);
+	const transform = (s: string, width: number) => `## ${heading} ${width}\n\n${s}`;
+	const source = "**中英文** and text\n\n- wrapped list item\n\n| A | B |\n|---|---|\n| 1 | long text |";
+	const make = () => new Markdown(source, 1, 1, theme, style, { ...options, transform });
+	const doc = make();
+	for (const width of [20, 20, 9, 9, 40, 20]) {
+		assert.deepEqual(doc.render(width), make().render(width));
+		color++;
+		heading += "x";
 	}
-	assert.equal(steady.hits, settled.length * 5, "all settled blocks must hit the cache every frame");
-	assert.equal(steady.misses, 5, "exactly one block (the growing tail) is re-lexed per frame");
-	assert.equal(lexed, 5, "the lexer must be invoked once per frame, not per block");
-	assert.equal(cache.size, settled.length, "cache must not accumulate the discarded tails");
 });
 
-test("BlockTokenCache: blocks dropped from the document leave the cache", () => {
-	const cache = new BlockTokenCache();
-	const lex = (block: string) => [{ type: "paragraph", raw: block, text: block }] as never;
-
-	cache.lex("甲。\n\n乙。\n\n丙。", lex);
-	const before = cache.size;
-	assert.ok(before > 0, "some blocks should be cached");
-
-	cache.lex("只剩一段。", lex);
-	assert.equal(cache.size, 0, "every previously cached block is gone, and the new tail is not cached");
-});
-
-test("BlockTokenCache: trimTail is applied to the final block only", () => {
-	const cache = new BlockTokenCache();
-	const trimmed: string[] = [];
-	const lex = (block: string) => [{ type: "paragraph", raw: block, text: block }] as never;
-	const trimTail = (tokens: Array<{ raw?: string }>) => {
-		trimmed.push(tokens.map((token) => token.raw).join(""));
+test("highlighting is shared within a generation and drops blocks no longer in the message", () => {
+	const ctx = new RenderContext();
+	const calls: string[] = [];
+	const highlightCode = (code: string, lang?: string) => {
+		calls.push(`${lang}:${code}`);
+		return code.split("\n");
 	};
-
-	cache.lex("甲。\n\n乙。\n\n```\n未闭合", lex, trimTail);
-	assert.equal(trimmed.length, 1, "trimTail must run once");
-	assert.ok(trimmed[0]?.includes("未闭合"), "trimTail must receive the trailing block");
-	assert.ok(!trimmed[0]?.includes("甲。"), "trimTail must not receive settled blocks");
+	const block = "```js\nconst x = 1;\n```";
+	const doc = new Markdown(`${block}\n\n${block}`, 0, 0, { ...theme, highlightCode }, undefined, options);
+	setRenderingContext(ctx);
+	try {
+		doc.render(80);
+		doc.setText(`${block}\n\nmore`);
+		doc.render(40);
+		assert.deepEqual(calls, ["js:const x = 1;"]);
+		ctx.bumpGeneration();
+		doc.render(40);
+		assert.equal(calls.length, 2);
+		doc.setText("plain");
+		doc.render(40);
+		doc.setText(block);
+		doc.render(40);
+		assert.equal(calls.length, 3);
+	} finally {
+		setRenderingContext(undefined);
+	}
 });
 
 test("block cache: a link reference definition resolves across blocks", () => {

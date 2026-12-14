@@ -183,11 +183,8 @@ export class ModelConfig {
 			return new ModelConfig(new Map(), `Invalid models.json schema:\n${errors}\n\nFile: ${path}`);
 		}
 
-		const providers = new Map<string, ModelsJsonProvider>();
-		for (const [providerId, provider] of Object.entries(parsed.providers)) {
-			providers.set(providerId, deepFreeze(structuredClone(provider)));
-		}
-		return new ModelConfig(providers);
+		// JSON.parse gave us a private tree. Freeze it in place before publishing the snapshot.
+		return new ModelConfig(new Map(Object.entries(deepFreeze(parsed.providers))));
 	}
 
 	getProvider(providerId: string): ModelsJsonProvider | undefined {

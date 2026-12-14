@@ -8,7 +8,7 @@
  */
 
 import type { AgentMessage } from "pi-agent-core";
-import { getCurrentSystemMessage, type AssistantMessage, type Message, type Usage } from "pi-ai";
+import { getCurrentSystemMessage, type Message, type Usage } from "pi-ai";
 import {
 	calculateContextTokens,
 	estimateMessageTokens,
@@ -77,18 +77,8 @@ export type { ContextUsageEstimate };
  * Skips aborted, error, and all-zero usage messages as they don't have valid usage data.
  */
 function getAssistantUsage(msg: AgentMessage): Usage | undefined {
-	if (msg.role === "assistant" && "usage" in msg) {
-		const assistantMsg = msg as AssistantMessage;
-		if (
-			assistantMsg.stopReason !== "aborted" &&
-			assistantMsg.stopReason !== "error" &&
-			assistantMsg.usage &&
-			calculateContextTokens(assistantMsg.usage) > 0
-		) {
-			return assistantMsg.usage;
-		}
-	}
-	return undefined;
+	if (msg.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error") return undefined;
+	return msg.usage && calculateContextTokens(msg.usage) > 0 ? msg.usage : undefined;
 }
 
 /**
@@ -122,7 +112,24 @@ export function estimateTokens(message: AgentMessage): number {
  * Adapts Agent-only roles 1:1 so lastUsageIndex stays aligned with the input array.
  */
 export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
+	// Ordinary transcripts need neither a conversion array nor per-message cache lookups.
+	if (messages.every((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult" || m.role === "system")) {
+		return estimateContextTokensAi(messages);
+	}
 	return estimateContextTokensAi(messages.map(toEstimateMessage));
+}
+
+/** After a cut the footer stays unknown until a visible reply reports nonzero usage. */
+export function estimateDisplayedContextTokens(projection: SessionProjection, branch: SessionEntry[]): number | null {
+	if (projection.entries[0]?.sourceEntry.type === "compaction") {
+		// The post-cut suffix is one-to-one with the branch, including metadata and omitted messages.
+		let index = projection.entries.length;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			if (branch[i].type === "compaction") return null;
+			if (projection.entries[--index].messages.some(getAssistantUsage)) break;
+		}
+	}
+	return estimateProjectedContextTokens(projection, branch).tokens;
 }
 
 /** Estimate projected context without trusting usage captured before a later edit or compaction. */

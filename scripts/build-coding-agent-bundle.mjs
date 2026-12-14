@@ -2,7 +2,7 @@
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
@@ -12,10 +12,17 @@ const codingAgentDir = join(repoRoot, "packages", "coding-agent");
 const aiDistDir = join(repoRoot, "packages", "ai", "dist");
 const codingAgentDistDir = join(codingAgentDir, "dist");
 const bundleDir = join(codingAgentDistDir, "bundle");
+const hostEntry = join(codingAgentDistDir, "api", "extension-entry.js");
 const banner = {
 	js: 'import { createRequire as __piCreateRequire } from "node:module"; const require = __piCreateRequire(import.meta.url);',
 };
 const allowedExternalPackages = new Set(["@silvia-odwyer/photon-node", "jiti"]);
+
+// Leave the host's deferred lookup of its own namespace to Node. esbuild otherwise
+// emits a call to a missing require_extension_entry when no CLI registered the host.
+function isHostSelfImport(importer, kind, path) {
+	return kind === "dynamic-import" && path === "./extension-entry.js" && resolve(repoRoot, importer) === hostEntry;
+}
 
 // A literal require(ESM) makes esbuild wrap the whole transitive graph in __esm
 // initializers, even for shared imports like TypeBox. Give synchronous lazy loads
@@ -25,23 +32,77 @@ const syncEntries = {
 	"syntax-highlight": join(codingAgentDistDir, "utils/render/syntax-highlight.js"),
 	theme: join(codingAgentDistDir, "ui-kit/theme/theme.js"),
 	"theme-schema": join(codingAgentDistDir, "ui-kit/theme/theme-schema.js"),
+	"typebox-api": join(codingAgentDistDir, "core/extensions/host/typebox-api.js"),
 	"typebox-tools": join(codingAgentDistDir, "core/extensions/host/typebox-tools.js"),
 	"tui-entry": join(repoRoot, "packages/tui/dist/index.js"),
 };
-const cjsPackages = ["diff", "hosted-git-info", "semver", "undici", "yaml"];
+const agentRequire = createRequire(join(codingAgentDir, "package.json"));
+const cjsEntries = {
+	diff: agentRequire.resolve("diff"),
+	"hosted-git-info": agentRequire.resolve("hosted-git-info"),
+	ignore: agentRequire.resolve("ignore"),
+	minimatch: agentRequire.resolve("minimatch"),
+	semver: agentRequire.resolve("semver"),
+	undici: join(codingAgentDir, "scripts/undici-fetch.cjs"),
+	yaml: agentRequire.resolve("yaml"),
+};
 const syncPaths = new Map([
 	...Object.entries(syncEntries).map(([name, file]) => [name === "tui-entry" ? "pi-tui" : file, `../${name}.js`]),
-	...cjsPackages.map((name) => [name, `../${name}.cjs`]),
+	...Object.keys(cjsEntries).map((name) => [name, `../${name}.cjs`]),
 ]);
 const syncImports = new Set(syncPaths.values());
 const syncEntryPlugin = {
 	name: "sync-entries",
 	setup(build) {
-		build.onResolve({ filter: /^(?:\.\/.*\.js|[\w-]+)$/ }, ({ kind, path, resolveDir }) => {
+		const tui = syncEntries["tui-entry"];
+		build.onResolve({ filter: /^(?:\.\/.*\.js|[\w-]+)$/ }, ({ kind, path, resolveDir, importer }) => {
+			if (isHostSelfImport(importer, kind, path)) return { path, external: true };
+			// Only split the barrel so internal imports can drop the public Marked re-export.
+			// Components and the parser itself still share their bindings with extensions.
+			if (path === "pi-tui" && kind === "import-statement") return { path: tui, suffix: "?internal" };
+			if (path === "marked" && resolveDir === dirname(tui)) {
+				return { path: createRequire(tui).resolve(path), sideEffects: false };
+			}
 			if (kind !== "require-call" || !resolveDir.startsWith(codingAgentDistDir)) return;
 			const entry = syncPaths.get(path.startsWith(".") ? resolve(resolveDir, path) : path);
 			if (entry) return { path: entry, external: true };
 		});
+	},
+};
+
+// esbuild splits whole modules. Sharing the public Type namespace with built-in schemas
+// otherwise pulls the entire script parser and type engine into the CLI and SDK.
+const typeboxPlugin = {
+	name: "typebox-schemas",
+	setup(build) {
+		const root = agentRequire.resolve("typebox");
+		const types = dirname(agentRequire.resolve("typebox/type")) + sep;
+		const api = syncEntries["typebox-api"];
+		// Only isolate stateless constructors. Share settings, memory and guards with the public API.
+		// The lazy theme schema needs Type.Record, which already requires the full engine.
+		build.onResolve({ filter: /^typebox$/, namespace: "file" }, ({ importer, kind }) => {
+			if (kind !== "import-statement" || importer === api || importer === syncEntries["theme-schema"]) return;
+			if (!importer.startsWith(codingAgentDistDir + sep) && !importer.startsWith(aiDistDir + sep)) return;
+			return { path: root, namespace: "schema", sideEffects: false };
+		});
+		build.onLoad({ filter: /.*/, namespace: "schema" }, ({ path }) => ({
+			contents: readFileSync(path, "utf8"),
+			resolveDir: dirname(path),
+		}));
+		build.onResolve({ filter: /^\./, namespace: "schema" }, ({ path, resolveDir }) => {
+			const file = resolve(resolveDir, path);
+			if (dirname(file) === dirname(root) || file.startsWith(types)) {
+				return { path: file, namespace: "schema", sideEffects: false };
+			}
+		});
+		// Extensions must see the same Type object via pi-ai, pi-ai/compat and typebox.
+		build.onResolve({ filter: /^pi-ai\/compat$/ }, ({ importer, path }) => {
+			if (importer === api) return { path, namespace: "extension-ai" };
+		});
+		build.onLoad({ filter: /.*/, namespace: "extension-ai" }, () => ({
+			contents: 'export * from "pi-ai/compat"; export { Type } from "typebox";',
+			resolveDir: codingAgentDistDir,
+		}));
 	},
 };
 
@@ -73,12 +134,13 @@ function commonBuildOptions() {
 function validateExternalImports(metafiles) {
 	const unexpected = new Set();
 	for (const metafile of metafiles) {
-		for (const input of Object.values(metafile.inputs)) {
+		for (const [file, input] of Object.entries(metafile.inputs)) {
 			for (const imported of input.imports) {
 				if (!imported.external || isBuiltin(imported.path) || allowedExternalPackages.has(imported.path)) {
 					continue;
 				}
 				if (imported.kind === "require-call" && syncImports.has(imported.path)) continue;
+				if (isHostSelfImport(file, imported.kind, imported.path)) continue;
 				unexpected.add(imported.path);
 			}
 		}
@@ -123,12 +185,11 @@ mkdirSync(bundleDir, { recursive: true });
 
 // A bundled require defers execution, not loading the containing chunk. Keep each optional
 // package in its own file and use its require entry even on Node without require(ESM).
-const agentRequire = createRequire(join(codingAgentDir, "package.json"));
 const cjsResult = await build({
 	...commonBuildOptions(),
 	banner: undefined,
 	format: "cjs",
-	entryPoints: Object.fromEntries(cjsPackages.map((name) => [name, agentRequire.resolve(name)])),
+	entryPoints: cjsEntries,
 	outExtension: { ".js": ".cjs" },
 	outdir: bundleDir,
 });
@@ -142,9 +203,9 @@ const mainResult = await build({
 		"rpc-entry": join(codingAgentDistDir, "rpc-entry.js"),
 		// Give the synchronous extension resolver a stable filename. Build it in this
 		// split graph, not as a standalone sidecar: classes must be shared with main.
-		"extension-entry": join(codingAgentDistDir, "api", "extension-entry.js"),
+		"extension-entry": hostEntry,
 	},
-	plugins: [syncEntryPlugin],
+	plugins: [syncEntryPlugin, typeboxPlugin],
 	outdir: bundleDir,
 	chunkNames: "chunks/[name]-[hash]",
 	splitting: true,
@@ -154,6 +215,10 @@ const mainResult = await build({
 // a moved caller or a missed split before shipping a broken lazy path.
 const missingSyncImports = new Set(syncImports);
 for (const [file, output] of Object.entries(mainResult.metafile.outputs)) {
+	// A single named Type import would bundle a second copy of the entire namespace.
+	if (Object.keys(output.inputs).some((id) => id.startsWith("schema:") && id.endsWith("typebox.mjs"))) {
+		throw new Error('Built-in schemas must import individual constructors or use import * as Type from "typebox"');
+	}
 	for (const imported of output.imports) {
 		if (!imported.external || !syncImports.has(imported.path)) continue;
 		const target = resolve(repoRoot, dirname(file), imported.path);

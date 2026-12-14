@@ -1,6 +1,6 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../../render/layout-node.ts";
 import { renderLayoutDocument } from "../../render/layout.ts";
-import { markComponentDirty } from "../../render/render-context.ts";
+import { markViewportDirty } from "../../render/render-context.ts";
 import { type Component, Container } from "../../tui.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -178,11 +178,15 @@ export class ScrollView extends Container {
 		this.requestRenderCallback?.();
 	}
 
-
-	private emitScroll(): void {
+	private emitScroll(notify: boolean): void {
+		if (notify) this.markScrollbarActivity();
+		markViewportDirty(this);
+		this.requestRenderCallback?.();
+		if (!notify) return;
 		const top = this.currentScrollTop;
 		for (const listener of this.scrollListeners) listener(top);
 	}
+
 	scrollTo(scrollTop: number, options: ScrollViewScrollToOptions = {}): void {
 		const requested = Number.isFinite(scrollTop) ? Math.trunc(scrollTop) : this.currentScrollTop;
 		const maxScrollTop = Math.max(0, this.contentHeightField - this.currentViewportHeight);
@@ -200,11 +204,7 @@ export class ScrollView extends Container {
 		this.currentScrollTop = next;
 		this.followingEnd = nextFollowingEnd;
 		this.followSuppressedAtEnd = nextFollowSuppressedAtEnd;
-		if (moved) this.markScrollbarActivity();
-		// scrollTop changes the painted window: drop this entry (and ancestors); descendants stay.
-		markComponentDirty(this);
-		this.requestRenderCallback?.();
-		if (moved) this.emitScroll();
+		this.emitScroll(moved);
 	}
 
 	scrollBy(lines: number): number {
@@ -218,12 +218,7 @@ export class ScrollView extends Container {
 		this.currentScrollTop = next;
 		this.followingEnd = this.followEnd && next === maxScrollTop;
 		this.followSuppressedAtEnd = false;
-		if (moved !== 0) this.markScrollbarActivity();
-		if (moved !== 0 || this.followingEnd !== wasFollowingEnd) {
-			markComponentDirty(this); // see scrollTo
-			this.requestRenderCallback?.();
-		}
-		if (moved !== 0) this.emitScroll();
+		if (moved !== 0 || this.followingEnd !== wasFollowingEnd) this.emitScroll(moved !== 0);
 		return requested - moved;
 	}
 
@@ -234,12 +229,7 @@ export class ScrollView extends Container {
 		this.currentScrollTop = 0;
 		this.followingEnd = this.followEnd && this.contentHeightField <= this.currentViewportHeight;
 		this.followSuppressedAtEnd = false;
-		if (changed) {
-			this.markScrollbarActivity();
-			markComponentDirty(this); // see scrollTo
-			this.requestRenderCallback?.();
-			this.emitScroll();
-		}
+		if (changed) this.emitScroll(true);
 	}
 
 	scrollToEnd(): void {
@@ -248,13 +238,9 @@ export class ScrollView extends Container {
 		this.currentScrollTop = next;
 		this.followingEnd = this.followEnd;
 		this.followSuppressedAtEnd = false;
-		if (changed) {
-			this.markScrollbarActivity();
-			markComponentDirty(this); // see scrollTo
-			this.requestRenderCallback?.();
-			this.emitScroll();
-		}
+		if (changed) this.emitScroll(true);
 	}
+
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {
 		this.contentHeightField = Math.max(0, Math.floor(contentHeight));
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));

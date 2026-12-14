@@ -23,8 +23,9 @@ class RequiresJiti extends Error {}
 interface Graph {
 	entry: string;
 	revision: number;
+	namespace?: object;
+	evaluation?: "started" | "ready";
 	failure?: "retry" | RequiresJiti;
-	started?: boolean;
 	commonJS?: Set<string>;
 	tag: string;
 	root: string;
@@ -77,7 +78,7 @@ function unchanged(graph: Graph): boolean {
 	}
 }
 
-/** Returns undefined for extensions that need the jiti compatibility loader. */
+/** Load a canonical entry path, or return undefined for the jiti compatibility loader. */
 export async function importExtensionModuleWithCache(
 	entryPath: string,
 	options: ExtensionModuleCacheOptions = {},
@@ -85,9 +86,8 @@ export async function importExtensionModuleWithCache(
 	if (process.env.PI_EXTENSION_CACHE === "0" || !MODULE.test(entryPath)) return undefined;
 	let graph: Graph | undefined;
 	try {
-		const file = fs.realpathSync.native(entryPath);
 		const objects = path.resolve(options.cacheRoot ?? path.join(getCacheDir(), "extensions"), "objects");
-		const previous = current.get(file);
+		const previous = current.get(entryPath);
 		if (
 			previous &&
 			previous.failure !== "retry" &&
@@ -98,6 +98,7 @@ export async function importExtensionModuleWithCache(
 		) {
 			// Reuse the loader decision, not jiti's exports. Another failed ESM job would retire the worker.
 			if (previous.failure) throw previous.failure;
+			if (previous.evaluation === "ready" && previous.namespace) return previous.namespace;
 			graph = previous;
 		} else {
 			// Node cannot unload an old ESM graph. The daemon should retire after
@@ -109,7 +110,7 @@ export async function importExtensionModuleWithCache(
 				for (const name of previous.commonJS ?? []) delete requireCache[name];
 			}
 			const files = new Map<string, string>();
-			let root = path.dirname(file);
+			let root = path.dirname(entryPath);
 			for (;;) {
 				const manifest = path.join(root, "package.json");
 				if (fs.existsSync(manifest)) {
@@ -118,7 +119,7 @@ export async function importExtensionModuleWithCache(
 				}
 				const parent = path.dirname(root);
 				if (parent === root) {
-					root = path.dirname(file);
+					root = path.dirname(entryPath);
 					break;
 				}
 				root = parent;
@@ -126,9 +127,9 @@ export async function importExtensionModuleWithCache(
 			// Stable on a fresh process so Node's compile cache is reusable. A new
 			// revision must also bypass failed module jobs retained by Node.
 			const revision = (previous?.revision ?? 0) + 1;
-			const tag = `#pi-${LOADER_ID}-${hash("sha256", file).slice(0, 16)}-${revision}`;
+			const tag = `#pi-${LOADER_ID}-${hash("sha256", entryPath).slice(0, 16)}-${revision}`;
 			graph = {
-				entry: pathToFileURL(file).href + tag,
+				entry: pathToFileURL(entryPath).href + tag,
 				revision,
 				tag,
 				root,
@@ -143,18 +144,21 @@ export async function importExtensionModuleWithCache(
 			};
 			if (!installed) installHooks();
 			owners.set(graph.entry, graph);
-			current.set(file, graph);
+			current.set(entryPath, graph);
 		}
-		return await import(graph.entry);
+		const result: unknown = await import(graph.entry);
+		// Concurrent callers must wait for evaluation, including top-level await.
+		graph.evaluation = "ready";
+		return result;
 	} catch (error) {
 		if (graph) {
-			graph.failure = !graph.started && error instanceof RequiresJiti ? error : "retry";
+			graph.failure = !graph.evaluation && error instanceof RequiresJiti ? error : "retry";
 			graph.deferred.clear();
 			for (const [url, owner] of owners) if (owner === graph) owners.delete(url);
 			for (const [url, owner] of requireParents) if (owner === graph) requireParents.delete(url);
 			// Once evaluation has begun, retrying even a link error (e.g. from
 			// top-level await import(...)) could replay user side effects.
-			if (graph.started) throw error;
+			if (graph.evaluation) throw error;
 		}
 		const reason = error instanceof Error ? error.message : String(error);
 		options.onDiagnostic?.(`extension module cache skipped for ${entryPath}: ${reason}`);
@@ -178,9 +182,14 @@ function trackCommonJS(graph: Graph, file: string): void {
 // the original URL, so observe its local dependency chain without changing it.
 function installHooks(): void {
 	Object.defineProperty(globalThis, Symbol.for(HOST_KEY), {
-		value(id: string, original?: NodeJS.Require) {
+		value(id: string, original?: NodeJS.Require, namespace?: object) {
 			const graph = owners.get(id);
-			if (graph) graph.started = true;
+			if (graph && !graph.evaluation) {
+				graph.evaluation = "started";
+				// Reuse only the entry's live bindings. An exported then() can make
+				// import() resolve to a different module on each call.
+				if (namespace && !("then" in namespace)) graph.namespace = namespace;
+			}
 			if (original && graph) {
 				// Keep Node's revision-aware ESM adapter for local imports. Bare
 				// names must reach our alias hook before Node resolves them.
@@ -254,6 +263,12 @@ function installHooks(): void {
 			if (host) return { format: "module", source: shimSource(url, host), shortCircuit: true };
 			const graph = owners.get(url);
 			if (!graph) return next(url, context);
+			if (url.startsWith("pi-start:")) {
+				owners.delete(url);
+				const entry = JSON.stringify(graph.entry);
+				const source = `import * as ns from ${entry}; ${HOST_ACCESS}(${entry}, undefined, ns);`;
+				return { format: "module", source, shortCircuit: true };
+			}
 			const file = fileURLToPath(url);
 			const raw = graph.deferred.get(file) ?? fs.readFileSync(file, "utf8");
 			graph.deferred.delete(file);
@@ -272,7 +287,7 @@ function installHooks(): void {
 			const needsModule = /(?<![\w$./"'`])module\s*[.\[]/.test(raw) &&
 				!/\b(?:const|let|var|import)\s+(?:\*\s+as\s+)?module\b/.test(raw);
 			if (JITI_ONLY.test(file) || commonExports || needsModule) {
-				if (!graph.started || !graph.loadDeferred) throw new RequiresJiti(`unsupported extension dependency ${file}`);
+				if (!graph.evaluation || !graph.loadDeferred) throw new RequiresJiti(`unsupported extension dependency ${file}`);
 				const value = graph.loadDeferred(file, raw, (dependency, source) => {
 					graph.files.set(dependency, sourceDigest(source));
 				});
@@ -287,8 +302,9 @@ function installHooks(): void {
 			if (url === graph.entry) {
 				// The first static dependency runs after the entire graph links, but
 				// before any user module. Never infer that boundary from a stack trace.
-				const start = `${HOST_ACCESS}(${JSON.stringify(url)})`;
-				prefix = `import "data:text/javascript,${encodeURIComponent(start)}";\n`;
+				const start = `pi-start:${graph.tag}`;
+				owners.set(start, graph);
+				prefix = `import "${start}";\n`;
 			}
 			prefix += commonJSBindings(source);
 			if (source.includes("meta")) {
@@ -405,13 +421,11 @@ function pinDeferredImports(graph: Graph, file: string, source: string): void {
 function transform(raw: string, objects: string, digest: string): string {
 	const target = path.join(objects, digest);
 	try {
-		if (fs.existsSync(target)) {
-			const data = fs.readFileSync(target, "utf8");
-			const code = data.slice(64);
-			if (data.slice(0, 64) === hash("sha256", digest + code)) return code;
-		}
+		const data = fs.readFileSync(target, "utf8");
+		const code = data.slice(64);
+		if (data.slice(0, 64) === hash("sha256", digest + code)) return code;
 	} catch {
-		// A concurrent cleanup just removed the object.
+		// Missing, unreadable or removed by a concurrent cleanup.
 	}
 	const code = stripTypeScriptTypes(raw, { mode: "transform" });
 	const temp = `${target}.tmp-${randomUUID()}`;

@@ -1,526 +1,260 @@
-/**
- * Compaction helpers for AgentSession (single authority; no second session).
- */
-
+import type { Agent } from "pi-agent-core";
+import { isContextOverflow, isRecoverableLength, type Api, type AssistantMessage, type Model } from "pi-ai";
+import type { ExtensionRunner, SessionCompactFailedEvent } from "../../core/extensions/index.ts";
 import {
-	isContextOverflow,
-	isRecoverableLength,
-	type AssistantMessage,
-	type Model,
-	type Usage,
-} from "pi-ai";
+	getResidentBranch,
+	getResidentEntries,
+	hasProjectedContextEdits,
+	type SessionManager,
+} from "../../persistence/session-manager.ts";
+import type { SettingsManager } from "../../settings/settings-manager.ts";
 import {
-	type CompactionPreparation,
-	type CompactionResult,
+	buildEntryIndexById,
 	calculateContextTokens,
 	compact,
+	type CompactionResult,
 	estimateContextTokens,
 	estimateProjectedContextTokens,
-	pickCompactionFields,
 	prepareCompaction,
 	shouldCompact,
 } from "../compaction/index.ts";
-import { buildEntryIndexById } from "../compaction/global-indices.ts";
-import type { Agent } from "pi-agent-core";
-import type {
-	ExtensionRunner,
-	SessionBeforeCompactResult,
-	SessionCompactFailedEvent,
-} from "../../core/extensions/index.ts";
-import type { SessionManager } from "../../persistence/session-manager.ts";
-import type { SettingsManager } from "../../settings/settings-manager.ts";
-import type { AgentSessionEvent } from "./types.ts";
 import type { AgentSessionRecoveryState, AgentSessionRunState } from "./state.ts";
-import type { CompactionEntry, ContextEditEntry } from "../../shared/schema/session-entry.ts";
-import { getLatestCompactionEntry } from "../../persistence/session-projection.ts";
-import { estimateMessagesTokens } from "./types.ts";
-import { sessionTurnGovernor, type PostTurnCompactVerdict } from "./turn-governor.ts";
+import { sessionTurnGovernor } from "./turn-governor.ts";
+import { type AgentSessionEvent, estimateMessagesTokens } from "./types.ts";
 
-export type SessionCompactionAccess = {
+interface SessionCompactionAccess {
 	_recovery: AgentSessionRecoveryState;
 	_run: AgentSessionRunState;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
-	getModel: () => Model<any> | undefined;
+	readonly model: Model<Api> | undefined;
 	_extensionRunner: ExtensionRunner;
-	emit: (event: AgentSessionEvent) => void;
-	refreshFinalizedContext: () => void;
-	resolveIdleWaitIfIdle: () => void;
-	emitSessionCompactFailed: (event: Omit<SessionCompactFailedEvent, "type">) => Promise<void>;
-	omitRecoveryAttempt: (message: AssistantMessage) => void;
-	modelForMessage: (message: AssistantMessage) => Model<any> | undefined;
-	abort: () => Promise<unknown>;
-};
-
-/**
- * Build the default compaction entry: deterministic, model-free, offline.
- * Every summarized message keeps the position of its entry in the session's entry
- * array, so the references in the brief point at what the recall tool reads back.
- */
-export function session_runDefaultCompaction(
-	access: SessionCompactionAccess,
-	preparation: CompactionPreparation,
-): CompactionResult {
-	return compact(preparation, buildEntryIndexById(access.sessionManager.getEntries()));
+	_emit(event: AgentSessionEvent): void;
+	_refreshFinalizedContext(): void;
+	_resolveIdleWaitIfIdle(): void;
+	_emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void>;
+	_omitRecoveryAttempt(message: AssistantMessage): void;
+	_modelForMessage(message: AssistantMessage): Model<Api> | undefined;
+	abort(): Promise<void>;
 }
 
-export function session_clearManualCompactionState(
-	access: Pick<SessionCompactionAccess, "_recovery" | "resolveIdleWaitIfIdle">,
-): void {
-	access._recovery.compactionAbortController = undefined;
-	access.resolveIdleWaitIfIdle();
+type Reason = SessionCompactFailedEvent["reason"];
+
+async function reportFailure(
+	session: SessionCompactionAccess,
+	reason: Reason,
+	errorMessage: string | undefined,
+	aborted: boolean,
+	fromExtension: boolean,
+): Promise<void> {
+	session._emit({ type: "compaction_end", reason, result: undefined, aborted, willRetry: false, errorMessage });
+	await session._emitSessionCompactFailed({ reason, errorMessage, aborted, willRetry: false, fromExtension });
 }
 
-export async function sessionCompact(access: SessionCompactionAccess, customInstructions?: string): Promise<CompactionResult> {
-	await access.abort();
-	access._recovery.compactionAbortController = new AbortController();
-	access.emit({ type: "compaction_start", reason: "manual" });
+function finishManual(session: SessionCompactionAccess, controller: AbortController): void {
+	// End listeners can submit a prompt or start another compaction. Release only our own handle first.
+	if (session._recovery.compactionAbortController !== controller) return;
+	session._recovery.compactionAbortController = undefined;
+	session._resolveIdleWaitIfIdle();
+}
+
+/** Manual compaction returns its result or rejects. Automatic compaction decides whether to continue. */
+export function sessionCompact(
+	session: SessionCompactionAccess,
+	reason: "manual",
+	willRetry: false,
+	customInstructions?: string,
+): Promise<CompactionResult>;
+export function sessionCompact(
+	session: SessionCompactionAccess,
+	reason: "overflow" | "threshold",
+	willRetry: boolean,
+): Promise<boolean>;
+export async function sessionCompact(
+	session: SessionCompactionAccess,
+	reason: Reason,
+	willRetry: boolean,
+	customInstructions?: string,
+): Promise<CompactionResult | boolean> {
+	const manual = reason === "manual";
+	if (manual) await session.abort();
+	const { sessionManager: manager, _extensionRunner: runner, _recovery: recovery } = session;
+	let controller: AbortController | undefined;
 	let fromExtension = false;
-	let cancelledByExtension = false;
-
+	let cancelled = false;
+	let result: CompactionResult;
 	try {
-		// Manual compaction needs no model: the brief is compiled, not generated.
-		const settings = access.settingsManager.getCompactionSettings();
-		const pathEntries = access.sessionManager.getBranch();
-		// Current leaf path, tree unchanged since the read: reuse the memoized projection.
-		const preparation = prepareCompaction(pathEntries, settings, access.sessionManager.buildSessionProjection());
+		// Manual requests report even an empty session. Automatic checks with no work stay silent.
+		if (manual) {
+			controller = new AbortController();
+			recovery.compactionAbortController = controller;
+			session._emit({ type: "compaction_start", reason });
+		} else if (!session.model) {
+			return false;
+		}
+
+		const settings = session.settingsManager.getCompactionSettings();
+		const branchEntries = getResidentBranch(manager);
+		const preparation = prepareCompaction(branchEntries, settings, manager.buildSessionProjection());
 		if (!preparation) {
-			// Check why we can't compact
-			const lastEntry = pathEntries[pathEntries.length - 1];
-			if (lastEntry?.type === "compaction") {
-				throw new Error("Already compacted");
-			}
+			if (!manual) return false;
+			if (branchEntries.at(-1)?.type === "compaction") throw new Error("Already compacted");
 			throw new Error("Nothing to compact (session too small)");
 		}
+		if (!controller) {
+			controller = new AbortController();
+			recovery.autoCompactionAbortController = controller;
+			session._emit({ type: "compaction_start", reason });
+			controller.signal.throwIfAborted();
+		}
 
-		let extensionCompaction: CompactionResult | undefined;
-
-		if (access._extensionRunner.hasHandlers("session_before_compact")) {
-			const result = (await access._extensionRunner.emit({
+		const { signal } = controller;
+		let supplied: CompactionResult | undefined;
+		if (runner.hasHandlers("session_before_compact")) {
+			const response = await runner.emit({
 				type: "session_before_compact",
 				preparation,
-				branchEntries: pathEntries,
+				branchEntries: manager.getBranch(),
 				customInstructions,
-				reason: "manual",
-				willRetry: false,
-				signal: access._recovery.compactionAbortController.signal,
-			})) as SessionBeforeCompactResult | undefined;
-
-			if (result?.cancel) {
-				cancelledByExtension = true;
-				throw new Error("Compaction cancelled");
-			}
-
-			if (result?.compaction) {
-				extensionCompaction = result.compaction;
-				fromExtension = true;
-			}
-		}
-
-		let summary: string;
-		let firstKeptEntryId: string;
-		let tokensBefore: number;
-		let usage: Usage | undefined;
-		let details: unknown;
-
-		if (extensionCompaction) {
-			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(extensionCompaction));
-		} else {
-			// Shared default compiler, also used by automatic compaction.
-			const result = session_runDefaultCompaction(access, preparation);
-			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(result));
-		}
-
-		if (access._recovery.compactionAbortController.signal.aborted) {
-			throw new Error("Compaction cancelled");
-		}
-
-		access.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
-		const newEntries = access.sessionManager.getEntries();
-		access.refreshFinalizedContext();
-		const estimatedTokensAfter = estimateMessagesTokens(access.sessionManager.buildSessionProjection().messages);
-
-		// Get the saved compaction entry for the extension event
-		const savedCompactionEntry = newEntries.find((e: any) => e.type === "compaction" && e.summary === summary) as
-			| CompactionEntry
-			| undefined;
-
-		if (access._extensionRunner && savedCompactionEntry) {
-			await access._extensionRunner.emit({
-				type: "session_compact",
-				compactionEntry: savedCompactionEntry,
-				fromExtension,
-				reason: "manual",
-				willRetry: false,
+				reason,
+				willRetry,
+				signal,
 			});
+			cancelled = !!response?.cancel;
+			if (cancelled) throw new Error("Compaction cancelled");
+			supplied = response?.compaction || undefined;
+			fromExtension = !!supplied;
 		}
+		if (signal.aborted) throw new Error("Compaction cancelled");
 
-		const compactionResult: CompactionResult = {
-			summary,
-			firstKeptEntryId,
-			tokensBefore,
-			estimatedTokensAfter,
-			usage,
-			details,
-		};
-		// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
-		session_clearManualCompactionState(access);
-		access.emit({
-			type: "compaction_end",
-			reason: "manual",
-			result: compactionResult,
-			aborted: false,
-			willRetry: false,
-		});
-		return compactionResult;
+		// Only the offline compiler needs global (file-order) positions for recall references.
+		const { summary, firstKeptEntryId, tokensBefore, usage, details } =
+			supplied ?? compact(preparation, buildEntryIndexById(getResidentEntries(manager)));
+		if (signal.aborted) throw new Error("Compaction cancelled");
+		const id = manager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+		session._refreshFinalizedContext();
+		const estimatedTokensAfter = estimateMessagesTokens(session.agent.state.messages);
+		if (runner.hasHandlers("session_compact")) {
+			// Summaries can repeat, even on different branches. The append id identifies this exact entry.
+			const compactionEntry = manager.getEntry(id);
+			if (compactionEntry?.type === "compaction") {
+				await runner.emit({ type: "session_compact", compactionEntry, fromExtension, reason, willRetry });
+			}
+		}
+		result = { summary, firstKeptEntryId, tokensBefore, estimatedTokensAfter, usage, details };
+		if (!manual) {
+			session._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+			// Steering or follow-up messages may have arrived during compaction.
+			return willRetry || session.agent.hasQueuedMessages();
+		}
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		const aborted = access._recovery.compactionAbortController.signal.aborted || cancelledByExtension;
-		const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
-		session_clearManualCompactionState(access);
-		access.emit({
-			type: "compaction_end",
-			reason: "manual",
-			result: undefined,
-			aborted,
-			willRetry: false,
-			errorMessage,
-		});
-		await access.emitSessionCompactFailed({
-			reason: "manual",
-			errorMessage,
-			aborted,
-			willRetry: false,
-			fromExtension,
-		});
-		throw error;
+		if (!controller) return false;
+		const aborted = cancelled || controller.signal.aborted;
+		const message = error instanceof Error ? error.message : manual ? String(error) : "compaction failed";
+		const prefix = reason === "overflow" ? "Context overflow recovery" : manual ? "Compaction" : "Auto-compaction";
+		if (manual) finishManual(session, controller);
+		await reportFailure(session, reason, aborted ? undefined : `${prefix} failed: ${message}`, aborted, fromExtension);
+		if (manual) throw error;
+		return false;
 	} finally {
-		session_clearManualCompactionState(access);
+		if (!manual) {
+			if (recovery.autoCompactionAbortController === controller) recovery.autoCompactionAbortController = undefined;
+			session._resolveIdleWaitIfIdle();
+		}
 	}
+	finishManual(session, controller);
+	session._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+	return result;
 }
 
-export function sessionAbortCompaction(recovery: AgentSessionRecoveryState): void {
-	recovery.compactionAbortController?.abort();
-	recovery.autoCompactionAbortController?.abort();
-}
-
-export function sessionAbortBranchSummary(recovery: AgentSessionRecoveryState): void {
-	recovery.branchSummaryAbortController?.abort();
-}
-
-export async function session_checkCompaction(access: SessionCompactionAccess, assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
-
-	const settings = access.settingsManager.getCompactionSettings();
-	const skipAborted = skipAbortedCheck && assistantMessage.stopReason === "aborted";
-
-	// Skip overflow check if the message came from a different model.
-	// This handles the case where user switched from a smaller-context model (e.g. opus)
-	// to a larger-context model (e.g. codex) - the overflow error from the old model
-	// shouldn't trigger compaction for the new model. Under a virtual selection, the
-	// physical model that produced the message supplies the limits.
-	const messageModel = access.modelForMessage(assistantMessage);
-	const sameModel = messageModel !== undefined;
-	const contextWindow = (messageModel ?? access.getModel())?.contextWindow ?? 0;
-
-	// Skip compaction checks if this assistant message is older than the latest
-	// compaction boundary. This prevents a stale pre-compaction usage/error
-	// from retriggering compaction on the first prompt after compaction.
-	const compactionEntry = getLatestCompactionEntry(access.sessionManager.getBranch());
-	const beforeLatestCompaction =
-		compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
-	if (!settings.enabled || skipAborted || beforeLatestCompaction) {
-		return session_applyPostTurnCompactVerdict(
-			access,
-			assistantMessage,
-			sessionTurnGovernor.decidePostTurnCompact({
-				enabled: settings.enabled,
-				skipAborted,
-				beforeLatestCompaction,
-				overflow: false,
-				willRetryOverflow: false,
-				overflowRecoveryAttempted: false,
-				staleUsageEstimate: false,
-				exceedsThreshold: false,
-			}),
-			false,
-		);
+/** Only a potential overflow needs the source id and the edits after that response. */
+function matchesOverflowContext(manager: SessionManager, message: AssistantMessage): boolean {
+	const id = manager.getEntryIdByMessage(message);
+	if (id === undefined) return true;
+	const branch = getResidentBranch(manager);
+	let edited = false;
+	let compacted = false;
+	let omitted: boolean | undefined;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry.id === id) break;
+		if (entry.type === "compaction") compacted = true;
+		if (entry.type === "context_edit") {
+			edited = true;
+			if (entry.targetId === id) omitted ??= entry.replacement === null;
+		}
 	}
+	// An explicit provider error survives unrelated edits; a usage-based inference does not.
+	return !edited || (message.stopReason === "error" && !compacted && !omitted);
+}
 
-	// Automatic cases 1 and 2: context overflow.
-	// A length stop is recoverable when output ended below the model's original desired limit,
-	// independent of the configured context size or any context-clamped provider request limit.
-	const currentProjection = access.sessionManager.buildSessionProjection();
-	const assistantEntryId = access.sessionManager.getEntryIdByMessage(assistantMessage);
-	const assistantIsProjected =
-		assistantEntryId === undefined ||
-		currentProjection.entries.some(
-			(entry: any) =>
-				entry.sourceEntry.id === assistantEntryId &&
-				entry.messages.some((message: any) => message.role === "assistant"),
-		);
-	const branch = access.sessionManager.getBranch();
-	const assistantIndex = assistantEntryId ? branch.findIndex((entry: any) => entry.id === assistantEntryId) : -1;
-	const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
-	const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry: any) => entry.type === "context_edit");
-	const latestAssistantEdit = entriesAfterAssistant
-		.filter(
-			(entry: any): entry is ContextEditEntry => entry.type === "context_edit" && entry.targetId === assistantEntryId,
-		)
-		.at(-1);
-	const assistantRetainedForExplicitRecovery =
-		assistantEntryId === undefined ||
-		(!entriesAfterAssistant.some((entry: any) => entry.type === "compaction") &&
-			latestAssistantEdit?.replacement !== null);
-	const assistantUsageMatchesProjection = assistantIsProjected && !hasPostAssistantContextEdit;
-	const explicitOverflow = assistantMessage.stopReason === "error" && isContextOverflow(assistantMessage);
+export async function session_checkCompaction(
+	session: SessionCompactionAccess,
+	message: AssistantMessage,
+	skipAbortedCheck = true,
+): Promise<boolean> {
+	const settings = session.settingsManager.getCompactionSettings();
+	const skipAborted = skipAbortedCheck && message.stopReason === "aborted";
+	if (!settings.enabled || skipAborted) return false;
+
+	const manager = session.sessionManager;
+	const projection = manager.buildSessionProjection();
+	// The latest checkpoint, if present, is always the first projected entry.
+	const first = projection.entries[0]?.sourceEntry;
+	const lastCut = first?.type === "compaction" ? Date.parse(first.timestamp) : undefined;
+	const beforeLatestCompaction = lastCut !== undefined && message.timestamp <= lastCut;
+	if (beforeLatestCompaction) return false;
+
+	// For virtual selections use the physical route. A different model's overflow is not ours.
+	const messageModel = session._modelForMessage(message);
+	const contextWindow = (messageModel ?? session.model)?.contextWindow ?? 0;
 	const contextOverflow =
-		sameModel &&
-		((explicitOverflow && assistantRetainedForExplicitRecovery) ||
-			(assistantUsageMatchesProjection && isContextOverflow(assistantMessage, contextWindow)));
-	const recoverableLength =
-		sameModel && assistantIsProjected && isRecoverableLength(assistantMessage, messageModel.maxTokens);
-	const overflow = contextOverflow || recoverableLength;
-
-	// Case 3: threshold compaction without retry.
-	// For error messages or all-zero usage messages, estimate from the last valid response.
-	// This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
-	// responses can still compact and do not reset context accounting.
+		!!messageModel && isContextOverflow(message, contextWindow) && matchesOverflowContext(manager, message);
+	const overflow = contextOverflow || (!!messageModel && isRecoverableLength(message, messageModel.maxTokens));
 	let staleUsageEstimate = false;
 	let exceedsThreshold = false;
 	if (!overflow) {
-		let contextTokens: number;
-		const projection = currentProjection;
-		const hasContextEdits = projection.entries.some((entry: any) => entry.sourceEntry.type === "context_edit");
-		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
-		if (hasContextEdits) {
-			contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
-		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
-			const messages = access.agent.state.messages;
+		let tokens = message.usage ? calculateContextTokens(message.usage) : 0;
+		if (hasProjectedContextEdits(manager, projection)) {
+			tokens = estimateProjectedContextTokens(projection, getResidentBranch(manager)).tokens;
+		} else if (message.stopReason === "error" || tokens === 0) {
+			// Keep counting context on errors and zero usage, but not from a response kept across a cut.
+			const messages = session.agent.state.messages;
 			const estimate = estimateContextTokens(messages);
-			// Without provider usage, estimate.tokens is the pure message-size estimate.
-			// Only usage-backed estimates need the stale pre-compaction check.
-			if (estimate.lastUsageIndex !== null) {
-				// Verify the usage source is post-compaction. Kept pre-compaction messages
-				// have stale usage reflecting the old (larger) context and would falsely
-				// trigger compaction right after one just finished.
-				const usageMsg = messages[estimate.lastUsageIndex];
-				if (
-					compactionEntry &&
-					usageMsg.role === "assistant" &&
-					(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
-				) {
-					staleUsageEstimate = true;
-				}
+			tokens = estimate.tokens;
+			if (lastCut !== undefined && estimate.lastUsageIndex !== null) {
+				const source = messages[estimate.lastUsageIndex];
+				staleUsageEstimate = source.role === "assistant" && source.timestamp <= lastCut;
 			}
-			contextTokens = estimate.tokens;
-		} else {
-			contextTokens = directContextTokens;
 		}
-		exceedsThreshold = !staleUsageEstimate && shouldCompact(contextTokens, contextWindow, settings);
+		exceedsThreshold = shouldCompact(tokens, contextWindow, settings);
 	}
 
-	return session_applyPostTurnCompactVerdict(
-		access,
-		assistantMessage,
-		sessionTurnGovernor.decidePostTurnCompact({
-			enabled: settings.enabled,
-			skipAborted,
-			beforeLatestCompaction,
-			overflow,
-			willRetryOverflow: assistantMessage.stopReason !== "stop",
-			overflowRecoveryAttempted: access._run.overflowRecoveryAttempted,
-			staleUsageEstimate,
-			exceedsThreshold,
-		}),
-		contextOverflow,
-	);
-}
-
-async function session_applyPostTurnCompactVerdict(
-	access: SessionCompactionAccess,
-	assistantMessage: AssistantMessage,
-	verdict: PostTurnCompactVerdict,
-	contextOverflow: boolean,
-): Promise<boolean> {
+	const verdict = sessionTurnGovernor.decidePostTurnCompact({
+		enabled: settings.enabled,
+		skipAborted,
+		beforeLatestCompaction,
+		overflow,
+		willRetryOverflow: message.stopReason !== "stop",
+		overflowRecoveryAttempted: session._run.overflowRecoveryAttempted,
+		staleUsageEstimate,
+		exceedsThreshold,
+	});
 	if (verdict.action === "skip") return false;
-
 	if (verdict.action === "overflow_recovery_failed") {
 		const errorMessage = contextOverflow
 			? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
 			: "Truncated response recovery failed after one compact-and-retry attempt.";
-		access.emit({
-			type: "compaction_end",
-			reason: "overflow",
-			result: undefined,
-			aborted: false,
-			willRetry: false,
-			errorMessage,
-		});
-		await access.emitSessionCompactFailed({
-			reason: "overflow",
-			errorMessage,
-			aborted: false,
-			willRetry: false,
-			fromExtension: false,
-		});
+		await reportFailure(session, "overflow", errorMessage, false, false);
 		return false;
 	}
-
 	if (verdict.reason === "overflow" && verdict.omitRecoveryAttempt) {
-		// Persistently omit the selected final attempt before post-run recovery compaction.
-		access._run.overflowRecoveryAttempted = true;
-		access.omitRecoveryAttempt(assistantMessage);
+		session._run.overflowRecoveryAttempted = true;
+		session._omitRecoveryAttempt(message);
 	}
-	const willRetry = verdict.reason === "overflow" ? verdict.willRetry : false;
-	const retry = await session_runAutoCompaction(access, verdict.reason, willRetry);
-	if (verdict.reason === "overflow" && willRetry && retry) {
-		access._run.failedResponse = assistantMessage;
-	}
+	const willRetry = verdict.reason === "overflow" && verdict.willRetry;
+	const retry = await sessionCompact(session, verdict.reason, willRetry);
+	if (willRetry && retry) session._run.failedResponse = message;
 	return retry;
 }
-
-export async function session_runAutoCompaction(access: SessionCompactionAccess, reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
-
-	const model = access.getModel();
-	const settings = access.settingsManager.getCompactionSettings();
-	let abortController: AbortController | undefined;
-	let started = false;
-	let fromExtension = false;
-	let cancelledByExtension = false;
-
-	try {
-		if (!model) {
-			return false;
-		}
-
-		const pathEntries = access.sessionManager.getBranch();
-		// Current leaf path, tree unchanged since the read: reuse the memoized projection.
-		const preparation = prepareCompaction(pathEntries, settings, access.sessionManager.buildSessionProjection());
-		if (!preparation) {
-			return false;
-		}
-
-		abortController = new AbortController();
-		access._recovery.autoCompactionAbortController = abortController;
-		started = true;
-		access.emit({ type: "compaction_start", reason });
-		abortController.signal.throwIfAborted();
-
-		let extensionCompaction: CompactionResult | undefined;
-
-		if (access._extensionRunner.hasHandlers("session_before_compact")) {
-			const extensionResult = (await access._extensionRunner.emit({
-				type: "session_before_compact",
-				preparation,
-				branchEntries: pathEntries,
-				customInstructions: undefined,
-				reason,
-				willRetry,
-				signal: abortController.signal,
-			})) as SessionBeforeCompactResult | undefined;
-
-			if (extensionResult?.cancel) {
-				cancelledByExtension = true;
-				throw new Error("Compaction cancelled");
-			}
-
-			if (extensionResult?.compaction) {
-				extensionCompaction = extensionResult.compaction;
-				fromExtension = true;
-			}
-		}
-		abortController.signal.throwIfAborted();
-
-		let summary: string;
-		let firstKeptEntryId: string;
-		let tokensBefore: number;
-		let usage: Usage | undefined;
-		let details: unknown;
-
-		if (extensionCompaction) {
-			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(extensionCompaction));
-		} else {
-			// Shared default compiler, also used by manual compaction.
-			const compactResult = session_runDefaultCompaction(access, preparation);
-			({ summary, firstKeptEntryId, tokensBefore, usage, details } = pickCompactionFields(compactResult));
-		}
-		abortController.signal.throwIfAborted();
-
-		access.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
-		const newEntries = access.sessionManager.getEntries();
-		access.refreshFinalizedContext();
-		const estimatedTokensAfter = estimateMessagesTokens(access.sessionManager.buildSessionProjection().messages);
-
-		// Get the saved compaction entry for the extension event
-		const savedCompactionEntry = newEntries.find((e: any) => e.type === "compaction" && e.summary === summary) as
-			| CompactionEntry
-			| undefined;
-
-		if (access._extensionRunner && savedCompactionEntry) {
-			await access._extensionRunner.emit({
-				type: "session_compact",
-				compactionEntry: savedCompactionEntry,
-				fromExtension,
-				reason,
-				willRetry,
-			});
-		}
-
-		const result: CompactionResult = {
-			summary,
-			firstKeptEntryId,
-			tokensBefore,
-			estimatedTokensAfter,
-			usage,
-			details,
-		};
-		access.emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
-
-		if (willRetry) return true;
-
-		// Auto-compaction can complete while follow-up/steering/custom messages are waiting.
-		// Continue once so queued messages are delivered.
-		return access.agent.hasQueuedMessages();
-	} catch (error) {
-		const message = error instanceof Error ? error.message : "compaction failed";
-		const aborted = abortController?.signal.aborted === true || cancelledByExtension;
-		if (started) {
-			const errorMessage = aborted
-				? undefined
-				: reason === "overflow"
-					? `Context overflow recovery failed: ${message}`
-					: `Auto-compaction failed: ${message}`;
-			access.emit({
-				type: "compaction_end",
-				reason,
-				result: undefined,
-				aborted,
-				willRetry: false,
-				errorMessage,
-			});
-			await access.emitSessionCompactFailed({
-				reason,
-				errorMessage,
-				aborted,
-				willRetry: false,
-				fromExtension,
-			});
-		}
-		return false;
-	} finally {
-		if (access._recovery.autoCompactionAbortController === abortController) {
-			access._recovery.autoCompactionAbortController = undefined;
-		}
-		access.resolveIdleWaitIfIdle();
-	}
-}
-
-export function sessionSetAutoCompactionEnabled(settingsManager: SettingsManager, enabled: boolean): void {
-	settingsManager.setCompactionEnabled(enabled);
-}
-
-export function sessionAutoCompactionEnabled(settingsManager: SettingsManager): boolean {
-	return settingsManager.getCompactionEnabled();
-}
-

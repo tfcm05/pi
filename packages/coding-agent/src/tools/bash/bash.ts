@@ -3,7 +3,7 @@ import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import type { AgentTool } from "pi-agent-core";
 import { spawn } from "child_process";
-import { type Static, Type } from "typebox";
+import * as Type from "typebox";
 import { waitForChildProcess } from "../../utils/process/child-process.ts";
 import {
 	getShellConfig,
@@ -49,7 +49,7 @@ export const bashToolSystemPromptContribution = {
 	guidelines: ["You can inspect PI_* environment variables for current model and session details."],
 } as const;
 
-export type BashToolInput = Static<typeof bashSchema>;
+export type BashToolInput = Type.Static<typeof bashSchema>;
 
 /**
  * Result for programmatic callers such as codemode scripts. A non-zero exit code is an error result for the model, but scripts still resolve to this value.
@@ -66,7 +66,7 @@ const bashOutputSchema = Type.Object({
 	wall_time_seconds: Type.Number(),
 });
 
-export type BashToolOutput = Static<typeof bashOutputSchema>;
+export type BashToolOutput = Type.Static<typeof bashOutputSchema>;
 
 /**
  * Pluggable operations for the bash tool.

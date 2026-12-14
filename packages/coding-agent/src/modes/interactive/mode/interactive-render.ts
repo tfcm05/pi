@@ -12,6 +12,7 @@ import type { MarkdownTransformer } from "../../../core/extensions/index.ts";
 import { CACHE_TTL_MS } from "../../../models/observability/cache-stats.ts";
 import type { CacheMiss } from "../../../models/observability/cache-stats.ts";
 import { formatCacheWarmingUsage } from "../../../models/observability/cache-warmer.ts";
+import { getResidentBranch, getSessionCompactionCount } from "../../../persistence/session-manager.ts";
 import { sessionEntryToContextMessages } from "../../../persistence/session-projection.ts";
 import type { SessionEntry, UsageEntry } from "../../../shared/schema/session-entry.ts";
 import { parseSkillBlock } from "../../../session/agent/agent-session.ts";
@@ -121,9 +122,6 @@ export function renderCurrentSessionState(host: InteractiveRenderHost): void {
 }
 
 /**
- * Get a registered tool definition by name (for custom rendering).
- */
-/**
  * Extension-registered definition, falling back to the built-in one. The renderer components take
  * whatever host returns, so they never reach into the tool registry themselves.
  */
@@ -131,6 +129,25 @@ export function getRegisteredToolDefinition(host: InteractiveRenderHost, toolNam
 	return host.session.extensionRunner.resolveToolRenderers(toolName, () =>
 		withBuiltInRenderers(toolName, host.session.getToolDefinition(toolName)),
 	);
+}
+
+export function addToolToChat(host: InteractiveRenderHost, name: string, id: string, args: unknown): ToolExecutionComponent {
+	const component = new ToolExecutionComponent(
+		name,
+		id,
+		args,
+		{
+			showImages: host.settingsManager.getShowImages(),
+			imageWidthCells: host.settingsManager.getImageWidthCells(),
+			outputPad: host.outputPad,
+		},
+		getRegisteredToolDefinition(host, name),
+		host.ui,
+		host.sessionManager.getCwd(),
+	);
+	if (host.toolOutputExpanded) component.setExpanded(true);
+	host.chatContainer.addChild(component);
+	return component;
 }
 
 export function getMarkdownTransformers(host: InteractiveRenderHost): MarkdownTransformer[] {
@@ -316,13 +333,17 @@ export function addMessageToChat(host: InteractiveRenderHost, message: AgentMess
 	}
 }
 
-export function renderSessionItems(host: InteractiveRenderHost, 
+export function renderSessionItems(
+	host: InteractiveRenderHost,
 	items: readonly RenderSessionItem[],
-	options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+	options: { updateFooter?: boolean; populateHistory?: boolean; prepend?: boolean } = {},
 ): void {
-	freezePendingToolTimers(host);
-	host.pendingTools.clear();
-	const renderedPendingTools = new Map<string, ToolExecutionComponent>();
+	// A history page must not stop live timers or route new results to old rows.
+	const renderedPendingTools = options.prepend ? new Map<string, ToolExecutionComponent>() : host.pendingTools;
+	if (!options.prepend) {
+		freezePendingToolTimers(host);
+		renderedPendingTools.clear();
+	}
 	// Cache misses are not persisted, unlike successful cache-warming usage.
 	// Re-derive them and inject them after the assistant messages that paid for them.
 	const cacheMisses = host.settingsManager.getNotices().cacheMisses
@@ -355,21 +376,7 @@ export function renderSessionItems(host: InteractiveRenderHost,
 			// Render tool call components
 			for (const content of message.content) {
 				if (content.type === "toolCall") {
-					const component = new ToolExecutionComponent(
-						content.name,
-						content.id,
-						content.arguments,
-						{
-							showImages: host.settingsManager.getShowImages(),
-							imageWidthCells: host.settingsManager.getImageWidthCells(),
-							outputPad: host.outputPad,
-						},
-						getRegisteredToolDefinition(host, content.name),
-						host.ui,
-						host.sessionManager.getCwd(),
-					);
-					component.setExpanded(host.toolOutputExpanded);
-					host.chatContainer.addChild(component);
+					const component = addToolToChat(host, content.name, content.id, content.arguments);
 
 					if (message.stopReason === "aborted" || message.stopReason === "error") {
 						let errorMessage: string;
@@ -405,9 +412,6 @@ export function renderSessionItems(host: InteractiveRenderHost,
 		}
 	}
 
-	for (const [toolCallId, component] of renderedPendingTools) {
-		host.pendingTools.set(toolCallId, component);
-	}
 	host.ui.requestRender();
 }
 
@@ -430,7 +434,8 @@ export function entriesToRenderItems(host: InteractiveRenderHost, entries: reado
 	});
 }
 
-export function renderSessionEntries(host: InteractiveRenderHost, 
+export function renderSessionEntries(
+	host: InteractiveRenderHost,
 	entries: SessionEntry[],
 	options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 ): void {
@@ -440,12 +445,28 @@ export function renderSessionEntries(host: InteractiveRenderHost,
 	renderSessionItems(host, entriesToRenderItems(host, entries), options);
 }
 
+/** Results have no standalone row. Extend a page back to the call, across sibling results and metadata. */
+function contextPageStart(entries: readonly SessionEntry[], end: number, size: number): number {
+	const start = Math.max(0, end - size);
+	if (start === 0) return 0;
+	let first = start;
+	while (first < end && entries[first].type !== "message") first++;
+	const head = entries[first];
+	if (first === end || head.type !== "message" || head.message.role !== "toolResult") return start;
+	const { toolCallId } = head.message;
+	for (let i = start - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type !== "message" || entry.message.role === "toolResult") continue;
+		if (entry.message.role !== "assistant") break;
+		return entry.message.content?.some((c) => c.type === "toolCall" && c.id === toolCallId) ? i : start;
+	}
+	return start;
+}
+
 /** Keep scroll-up window state aligned after a full or partial chat remount. */
 export function syncContextUiState(host: InteractiveRenderHost, entries: SessionEntry[], mountedFromStart: boolean): void {
 	host.contextUiEntries = entries;
-	host.contextUiStart = mountedFromStart
-		? 0
-		: Math.max(0, entries.length - 48);
+	host.contextUiStart = mountedFromStart ? 0 : contextPageStart(entries, entries.length, 48);
 	syncTranscriptVirtualAbove(host);
 }
 
@@ -453,14 +474,13 @@ export function syncContextUiState(host: InteractiveRenderHost, entries: Session
 export function mountContextUiWindow(host: InteractiveRenderHost, options: { updateFooter?: boolean; populateHistory?: boolean } = {}): void {
 	const slice = host.contextUiEntries.slice(host.contextUiStart);
 	renderSessionEntries(host, slice, options);
-	if (host.contextUiStart > 0 && host.chatContainer.children.length > 0) {
+	if (host.contextUiStart > 0) {
 		host.chatContainer.insertChild(
 			0,
 			new ThemedText(() => theme.fg("dim", "↑ scroll for earlier messages"), 1, 0),
 		);
 		host.chatContainer.insertChild(1, new Spacer(1));
 	}
-	syncTranscriptVirtualAbove(host);
 }
 
 function syncTranscriptVirtualAbove(host: InteractiveRenderHost): void {
@@ -519,45 +539,26 @@ export function loadOlderContextUi(host: InteractiveRenderHost): void {
 		const sv = host.transcriptScrollView;
 		const prevScrollTop = sv?.scrollTop ?? 0;
 		const prevStart = host.contextUiStart;
-		const hadHint = prevStart > 0;
-		host.contextUiStart = Math.max(0, host.contextUiStart - 24);
+		host.contextUiStart = contextPageStart(host.contextUiEntries, prevStart, 24);
 		const prefixEntries = host.contextUiEntries.slice(host.contextUiStart, prevStart);
 		if (prefixEntries.length === 0) return;
 
-		let existing = [...host.chatContainer.children];
-		if (hadHint && existing.length >= 2) {
-			existing = existing.slice(2); // drop prior "scroll for earlier" hint + spacer
-		}
-		host.chatContainer.clear();
-
-		const prefixItems = entriesToRenderItems(host, prefixEntries);
-		renderSessionItems(host, prefixItems, {});
-		const prefixCount = host.chatContainer.children.length;
-		for (const child of existing) {
-			host.chatContainer.addChild(child);
-		}
-
-		let hintCount = 0;
-		if (host.contextUiStart > 0) {
-			host.chatContainer.insertChild(
-				0,
-				new ThemedText(() => theme.fg("dim", "↑ scroll for earlier messages"), 1, 0),
-			);
-			host.chatContainer.insertChild(1, new Spacer(1));
-			hintCount = 2;
-		}
+		// Every partial window starts with the hint and its spacer, even if all
+		// mounted entries are invisible metadata. Keep them until the final page.
+		const { chatContainer } = host;
+		const hint = chatContainer.children.slice(0, 2);
+		const existing = chatContainer.children.slice(2);
+		chatContainer.clear();
+		renderSessionItems(host, entriesToRenderItems(host, prefixEntries), { prepend: true });
+		const prefixCount = chatContainer.children.length;
+		const hintCount = host.contextUiStart > 0 ? hint.length : 0;
+		for (let i = 0; i < hintCount; i++) chatContainer.insertChild(i, hint[i]);
+		for (const child of existing) chatContainer.addChild(child);
 
 		const terminalWidth = Math.max(1, host.ui.terminal.columns);
 		const contentWidth = sv?.getContentWidth(terminalWidth) ?? terminalWidth;
-		let prefixHeight = 0;
 		let entryRows = 0;
-		for (let i = 0; i < prefixCount + hintCount; i++) {
-			const child = host.chatContainer.children[i];
-			if (!child) break;
-			const height = child.render(contentWidth).length;
-			prefixHeight += height;
-			if (i >= hintCount) entryRows += height;
-		}
+		for (let i = 0; i < prefixCount; i++) entryRows += chatContainer.children[hintCount + i].render(contentWidth).length;
 		if (entryRows > 0) {
 			host.contextUiRowMeans = calibrateRowMeans(host.contextUiRowMeans, prefixEntries, entryRows);
 		}
@@ -567,11 +568,10 @@ export function loadOlderContextUi(host: InteractiveRenderHost): void {
 		// contentHeightField only updates in updateLayout; bump it before scrollTo
 		// so the anchor is not clamped to the pre-prepend maxScrollTop.
 		if (sv) {
-			sv.updateLayout(
-				sv.contentHeight + prefixHeight,
-				sv.viewportHeight,
-				() => host.ui.requestRender(),
-			);
+			// Adjust by the net change: the old hint was already part of contentHeight.
+			const removedRows = hintCount ? 0 : hint.reduce((n, child) => n + child.render(contentWidth).length, 0);
+			const prefixHeight = entryRows - removedRows;
+			sv.updateLayout(sv.contentHeight + prefixHeight, sv.viewportHeight, () => host.ui.requestRender());
 			sv.scrollTo(prevScrollTop + prefixHeight, { disableFollow: true });
 		}
 		host.ui.requestRender();
@@ -645,18 +645,17 @@ export function maybeShowThinkingDropNotice(host: InteractiveRenderHost, message
 	const droppedCount = countDroppedThinkingBlocks(message);
 	if (droppedCount === 0) return;
 
-	let previousDroppedCount = 0;
-	// message_end reaches the UI before the current message is persisted,
-	// so the branch's last assistant message is the previous response.
-	const branch = host.sessionManager.getBranch();
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (entry.type === "message" && entry.message.role === "assistant") {
-			previousDroppedCount = countDroppedThinkingBlocks(entry.message);
-			break;
-		}
+	// message_end runs before persistence. Only the previous response needs its diagnostics.
+	const entry = getResidentBranch(host.sessionManager).findLast(
+		(e) => e.type === "message" && e.message.role === "assistant",
+	);
+	if (entry?.type === "message") {
+		const previous = "api" in entry.message ? entry : host.sessionManager.getEntry(entry.id);
+		if (
+			previous?.type === "message" && previous.message.role === "assistant" &&
+			droppedCount <= countDroppedThinkingBlocks(previous.message)
+		) return;
 	}
-	if (droppedCount <= previousDroppedCount) return;
 
 	const noun = droppedCount === 1 ? "thinking block" : "thinking blocks";
 	host.chatContainer.addChild(new Spacer(1));
@@ -716,11 +715,7 @@ function clearWelcomeBlock(host: InteractiveRenderHost): void {
 	host.chatContainer.children = host.chatContainer.children.filter((child) => !dropped.has(child));
 }
 export function renderInitialMessages(host: InteractiveRenderHost): void {
-	host.contextUiEntries = host.sessionManager.buildContextEntries();
-	host.contextUiStart = Math.max(
-		0,
-		host.contextUiEntries.length - 48,
-	);
+	syncContextUiState(host, host.sessionManager.buildContextEntries(), false);
 	mountContextUiWindow(host, {
 		updateFooter: true,
 		populateHistory: true,
@@ -730,11 +725,7 @@ export function renderInitialMessages(host: InteractiveRenderHost): void {
 	}
 	renderProjectTrustWarningIfNeeded(host);
 
-	// Show compaction info if session was compacted (type check works on cold stubs).
-	let compactionCount = 0;
-	for (const entry of host.sessionManager.getEntries()) {
-		if (entry.type === "compaction") compactionCount++;
-	}
+	const compactionCount = getSessionCompactionCount(host.sessionManager);
 	if (compactionCount > 0) {
 		const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
 		uiHelpers.showStatus(host, `Session compacted ${times}`);
@@ -786,10 +777,6 @@ export function releaseUserInput(host: Pick<InteractiveRenderHost, "onInputCallb
 
 export function rebuildChatFromMessages(host: InteractiveRenderHost): void {
 	host.chatContainer.clear();
-	host.contextUiEntries = host.sessionManager.buildContextEntries();
-	host.contextUiStart = Math.max(
-		0,
-		host.contextUiEntries.length - 48,
-	);
+	syncContextUiState(host, host.sessionManager.buildContextEntries(), false);
 	mountContextUiWindow(host);
 }

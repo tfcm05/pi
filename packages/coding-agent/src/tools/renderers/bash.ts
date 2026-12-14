@@ -12,18 +12,21 @@ import { VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
 import { theme } from "../../ui-kit/theme/theme-access.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
 import type { BashToolDetails } from "./tool-details.ts";
-import { getTextOutput, invalidArgText, startToolTimer, str, toolTimerText } from "./render-utils.ts";
+import { getTextOutput, invalidArgText, renderToolText, startToolTimer, str, toolTimerText } from "./render-utils.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 
 const BASH_PREVIEW_LINES = 5;
 export const BASH_UPDATE_THROTTLE_MS = 100;
-function formatShellCall(args: { command?: string; timeout?: number } | undefined, prompt: string): string {
+
+function formatShellCall(value: unknown, prompt: string): string {
+	const args = value as { command?: string; timeout?: number } | undefined;
 	const command = str(args?.command);
-	const timeout = args?.timeout as number | undefined;
+	const timeout = args?.timeout;
 	const timeoutSuffix = timeout ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
 	const commandDisplay = command === null ? invalidArgText(theme) : command ? command : theme.fg("toolOutput", "...");
 	return theme.fg("toolTitle", theme.bold(`${prompt} ${commandDisplay}`)) + timeoutSuffix;
 }
+
 function rebuildBashResultRenderComponent(
 	component: Container,
 	result: {
@@ -36,7 +39,7 @@ function rebuildBashResultRenderComponent(
 ): void {
 	component.clear();
 
-	let output = getTextOutput(result as any, showImages).trim();
+	let output = getTextOutput(result, showImages).trim();
 	const truncation = result.details?.truncation;
 	const fullOutputPath = result.details?.fullOutputPath;
 	const fullOutputError = result.details?.fullOutputError;
@@ -50,18 +53,15 @@ function rebuildBashResultRenderComponent(
 	}
 
 	if (output) {
-		const styledOutput = output
-			.split("\n")
-			.map((line) => theme.fg("toolOutput", line))
-			.join("\n");
-
+		const styleLine = (line: string) => theme.fg("toolOutput", line);
 		if (options.expanded) {
-			component.addChild(new Text(`\n${styledOutput}`, 0, 0));
+			component.addChild(new Text(`\n${output.split("\n").map(styleLine).join("\n")}`, 0, 0));
 		} else {
 			component.addChild(new Spacer(1));
 			component.addChild(
 				new VisualLinePreview({
-					text: styledOutput,
+					text: output,
+					styleLine,
 					maxVisualLines: BASH_PREVIEW_LINES,
 					keep: "end",
 					formatHint: (hidden) =>
@@ -99,15 +99,12 @@ export function createShellRenderers(prompt: string): Pick<ToolDefinition<any, a
 	return {
 		renderCall(args, _theme, context) {
 			startToolTimer(context);
-			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(formatShellCall(args as { command?: string; timeout?: number } | undefined, prompt));
-			return text;
+			return renderToolText(context, formatShellCall(args, prompt));
 		},
 		renderResult(result, options, _theme, context) {
 			const timerText = toolTimerText(context, options.isPartial);
 			const component = (context.lastComponent as Container | undefined) ?? new Container();
-			rebuildBashResultRenderComponent(component, result as any, options, context.showImages, timerText);
-			component.invalidate();
+			rebuildBashResultRenderComponent(component, result, options, context.showImages, timerText);
 			return component;
 		},
 	};

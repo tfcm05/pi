@@ -44,15 +44,35 @@ export interface TruncationOptions {
 	maxBytes?: number;
 }
 
-function splitLinesForCounting(content: string): string[] {
-	if (content.length === 0) {
-		return [];
-	}
-	const lines = content.split("\n");
-	if (content.endsWith("\n")) {
-		lines.pop();
-	}
-	return lines;
+/** Count LF-delimited lines without allocating a string for every line. A final LF is a terminator. */
+function measure(content: string, options: TruncationOptions): TruncationResult {
+	const maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
+	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+	const totalBytes = Buffer.byteLength(content);
+	let totalLines = content && !content.endsWith("\n") ? 1 : 0;
+	for (let i = content.indexOf("\n"); i !== -1; i = content.indexOf("\n", i + 1)) totalLines++;
+	const truncated = !(totalLines <= maxLines && totalBytes <= maxBytes);
+	return {
+		content,
+		truncated,
+		truncatedBy: truncated ? "lines" : null,
+		totalLines,
+		totalBytes,
+		outputLines: truncated ? 0 : totalLines,
+		outputBytes: truncated ? 0 : totalBytes,
+		lastLinePartial: false,
+		firstLineExceedsLimit: false,
+		maxLines,
+		maxBytes,
+	};
+}
+
+/** Avoid pinning a large input through a small V8 sliced string. Preserve even unpaired UTF-16 units. */
+export function retainedSlice(content: string, start: number, end: number): string {
+	const slice = content.slice(start, end);
+	return content.length > DEFAULT_MAX_BYTES && slice.length * 2 < content.length
+		? Buffer.from(slice, "utf16le").toString("utf16le")
+		: slice;
 }
 
 /**
@@ -76,87 +96,28 @@ export function formatSize(bytes: number): string {
  * returns empty content with firstLineExceedsLimit=true.
  */
 export function truncateHead(content: string, options: TruncationOptions = {}): TruncationResult {
-	const maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
-	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
-
-	const totalBytes = Buffer.byteLength(content, "utf-8");
-	const lines = splitLinesForCounting(content);
-	const totalLines = lines.length;
-
-	// Check if no truncation needed
-	if (totalLines <= maxLines && totalBytes <= maxBytes) {
-		return {
-			content,
-			truncated: false,
-			truncatedBy: null,
-			totalLines,
-			totalBytes,
-			outputLines: totalLines,
-			outputBytes: totalBytes,
-			lastLinePartial: false,
-			firstLineExceedsLimit: false,
-			maxLines,
-			maxBytes,
-		};
-	}
-
-	// Check if first line alone exceeds byte limit
-	const firstLineBytes = Buffer.byteLength(lines[0], "utf-8");
-	if (firstLineBytes > maxBytes) {
-		return {
-			content: "",
-			truncated: true,
-			truncatedBy: "bytes",
-			totalLines,
-			totalBytes,
-			outputLines: 0,
-			outputBytes: 0,
-			lastLinePartial: false,
-			firstLineExceedsLimit: true,
-			maxLines,
-			maxBytes,
-		};
-	}
-
-	// Collect complete lines that fit
-	const outputLinesArr: string[] = [];
-	let outputBytesCount = 0;
-	let truncatedBy: "lines" | "bytes" = "lines";
-
-	for (let i = 0; i < lines.length && i < maxLines; i++) {
-		const line = lines[i];
-		const lineBytes = Buffer.byteLength(line, "utf-8") + (i > 0 ? 1 : 0); // +1 for newline
-
-		if (outputBytesCount + lineBytes > maxBytes) {
-			truncatedBy = "bytes";
+	const result = measure(content, options);
+	if (!result.truncated) return result;
+	const { totalLines, maxLines, maxBytes } = result;
+	let end = 0;
+	// The first-line warning takes precedence even when maxLines is zero.
+	for (let i = 0; i === 0 || (i < totalLines && i < maxLines); i++) {
+		const start = i === 0 ? 0 : end + 1;
+		const lf = content.indexOf("\n", start);
+		const next = lf === -1 ? content.length : lf;
+		const bytes = result.totalBytes === content.length ? next - end : Buffer.byteLength(content.slice(end, next));
+		if (result.outputBytes + bytes > maxBytes) {
+			result.truncatedBy = "bytes";
+			result.firstLineExceedsLimit = i === 0;
 			break;
 		}
-
-		outputLinesArr.push(line);
-		outputBytesCount += lineBytes;
+		if (!(i < maxLines)) break;
+		end = next;
+		result.outputLines++;
+		result.outputBytes += bytes;
 	}
-
-	// If we exited due to line limit
-	if (outputLinesArr.length >= maxLines && outputBytesCount <= maxBytes) {
-		truncatedBy = "lines";
-	}
-
-	const outputContent = outputLinesArr.join("\n");
-	const finalOutputBytes = Buffer.byteLength(outputContent, "utf-8");
-
-	return {
-		content: outputContent,
-		truncated: true,
-		truncatedBy,
-		totalLines,
-		totalBytes,
-		outputLines: outputLinesArr.length,
-		outputBytes: finalOutputBytes,
-		lastLinePartial: false,
-		firstLineExceedsLimit: false,
-		maxLines,
-		maxBytes,
-	};
+	result.content = retainedSlice(content, 0, end);
+	return result;
 }
 
 /**
@@ -166,70 +127,37 @@ export function truncateHead(content: string, options: TruncationOptions = {}): 
  * May return partial first line if the last line of original content exceeds byte limit.
  */
 export function truncateTail(content: string, options: TruncationOptions = {}): TruncationResult {
-	const maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
-	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
-
-	const totalBytes = Buffer.byteLength(content, "utf-8");
-	const lines = splitLinesForCounting(content);
-	const totalLines = lines.length;
-
-	// Check if no truncation needed
-	if (totalLines <= maxLines && totalBytes <= maxBytes) {
-		return {
-			content,
-			truncated: false,
-			truncatedBy: null,
-			totalLines,
-			totalBytes,
-			outputLines: totalLines,
-			outputBytes: totalBytes,
-			lastLinePartial: false,
-			firstLineExceedsLimit: false,
-			maxLines,
-			maxBytes,
-		};
-	}
-
-	// Work backwards from the end
-	const outputLinesArr: string[] = [];
-	let outputBytesCount = 0;
-	let truncatedBy: "lines" | "bytes" = "lines";
-	let lastLinePartial = false;
-
-	for (let i = lines.length - 1; i >= 0 && outputLinesArr.length < maxLines; i--) {
-		const line = lines[i];
-		const separator = outputLinesArr.length ? 1 : 0;
-		const remaining = maxBytes - outputBytesCount - separator;
-		const bytes = Buffer.byteLength(line);
+	const result = measure(content, options);
+	if (!result.truncated) return result;
+	const { totalLines, maxLines, maxBytes } = result;
+	const end = content.endsWith("\n") ? content.length - 1 : content.length;
+	let start = end;
+	while (result.outputLines < totalLines && result.outputLines < maxLines) {
+		const separator = result.outputLines ? 1 : 0;
+		const lineEnd = start - separator;
+		const lineStart = result.outputLines + 1 === totalLines ? 0 : content.lastIndexOf("\n", lineEnd - 1) + 1;
+		const remaining = maxBytes - result.outputBytes - separator;
+		const line = content.slice(lineStart, lineEnd);
+		const bytes = result.totalBytes === content.length ? line.length : Buffer.byteLength(line);
 		if (bytes > remaining) {
-			truncatedBy = "bytes";
+			result.truncatedBy = "bytes";
 			// Don't let a few trailing blank lines hide the last meaningful output.
-			if (!outputLinesArr.length || (remaining > 0 && line.trim() && outputLinesArr.every((s) => !s.trim()))) {
-				outputLinesArr.push(truncateStringToBytesFromEnd(line, remaining));
-				lastLinePartial = true;
+			if (!separator || (remaining > 0 && line.trim() && !content.slice(start, end).trim())) {
+				const partial = truncateStringToBytesFromEnd(line, remaining);
+				result.content = partial + (separator ? retainedSlice(content, lineEnd, end) : "");
+				result.outputBytes += separator + Buffer.byteLength(partial);
+				result.outputLines++;
+				result.lastLinePartial = true;
+				return result;
 			}
 			break;
 		}
-		outputLinesArr.push(line);
-		outputBytesCount += separator + bytes;
+		start = lineStart;
+		result.outputBytes += separator + bytes;
+		result.outputLines++;
 	}
-
-	const outputContent = outputLinesArr.reverse().join("\n");
-	const finalOutputBytes = Buffer.byteLength(outputContent, "utf-8");
-
-	return {
-		content: outputContent,
-		truncated: true,
-		truncatedBy,
-		totalLines,
-		totalBytes,
-		outputLines: outputLinesArr.length,
-		outputBytes: finalOutputBytes,
-		lastLinePartial,
-		firstLineExceedsLimit: false,
-		maxLines,
-		maxBytes,
-	};
+	result.content = retainedSlice(content, start, end);
+	return result;
 }
 
 /**
@@ -237,20 +165,11 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
  * Handles multi-byte UTF-8 characters correctly.
  */
 function truncateStringToBytesFromEnd(str: string, maxBytes: number): string {
-	const buf = Buffer.from(str, "utf-8");
-	if (buf.length <= maxBytes) {
-		return str;
-	}
-
-	// Start from the end, skip maxBytes back
+	// Only the final maxBytes code units can contribute, even for a multi-megabyte line.
+	const buf = Buffer.from(str.slice(-Math.ceil(maxBytes) - 1));
 	let start = buf.length - maxBytes;
-
-	// Find a valid UTF-8 boundary (start of a character)
-	while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
-		start++;
-	}
-
-	return buf.slice(start).toString("utf-8");
+	while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+	return buf.subarray(start).toString("utf-8");
 }
 
 /**
@@ -279,10 +198,9 @@ export function sliceHead(text: string, maxUnits: number): string {
 /** Returns at most the last `maxUnits` UTF-16 code units of `text`, without splitting a surrogate pair. */
 export function sliceTail(text: string, maxUnits: number): string {
 	if (maxUnits <= 0) return "";
-	const start = Math.max(0, text.length - maxUnits);
-	return isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))
-		? text.slice(start + 1)
-		: text.slice(start);
+	let start = Math.max(0, text.length - maxUnits);
+	if (isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))) start++;
+	return retainedSlice(text, start, text.length);
 }
 
 function isHighSurrogate(code: number): boolean {

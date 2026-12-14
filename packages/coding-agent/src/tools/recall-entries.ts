@@ -8,9 +8,11 @@
  */
 
 import type { AgentMessage } from "pi-agent-core";
+import type { ToolCall } from "pi-ai";
 import type { SessionEntry } from "../shared/schema/session-entry.ts";
-import { clip, extractToolCallArgsText, isContentBearing, textOf } from "../shared/text-content.ts";
+import { clip, extractToolCallArgsText, textOf } from "../shared/text-content.ts";
 import { extractPath, extractPaths, summarizeToolArgs } from "../shared/tool-args.ts";
+import { retainedSlice } from "./truncate.ts";
 
 /** Name of this tool. Its own calls and results are kept out of the search text
  *  so a repeated query cannot match the answer the previous one printed. */
@@ -25,19 +27,6 @@ const TOOL_ARGS_CHARS = 2000;
  *  this the entry would weigh on every document-length average, and the text
  *  itself stays readable through expand or a file read. */
 const SEARCH_TEXT_CHARS = 8000;
-
-/** One entry as recall shows and searches it. */
-export interface RecallEntry {
-	/** Position in the entry array: the number a summary prints and recall returns. */
-	index: number;
-	role: string;
-	summary: string;
-	/** Text search reads: the entry plus its tool call arguments, clipped. */
-	text: string;
-	files?: string[];
-}
-
-const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 
 /** Tool calls of an assistant message; empty for every other role. */
 const assistantCalls = (message: AgentMessage) => {
@@ -55,20 +44,20 @@ const callText = (message: AgentMessage): string => {
 const messageHeadline = (message: AgentMessage): string => {
 	switch (message.role) {
 		case "user":
-			return oneLine(textOf(message.content));
+			return textOf(message.content);
 		case "assistant": {
 			const calls = callText(message);
-			return [oneLine(textOf(message.content)), calls].filter(Boolean).join(" | ");
+			return [textOf(message.content).trim(), calls].filter(Boolean).join(" | ");
 		}
 		case "toolResult":
-			return `${message.toolName}: ${oneLine(textOf(message.content))}`;
+			return `${message.toolName}: ${textOf(message.content)}`;
 		case "bashExecution":
 			return `$ ${message.command} (exit ${message.exitCode ?? "?"})`;
 		case "custom":
-			return `[${message.customType}] ${oneLine(textOf(message.content))}`;
+			return `[${message.customType}] ${textOf(message.content)}`;
 		case "branchSummary":
 		case "compactionSummary":
-			return oneLine(message.summary ?? "");
+			return message.summary ?? "";
 		default:
 			return message.role;
 	}
@@ -91,18 +80,17 @@ const messageBody = (message: AgentMessage): string => {
 };
 
 /** The entry's role, as shown next to its number. */
-const entryRole = (entry: SessionEntry): string => (entry.type === "message" ? entry.message.role : entry.type);
+export const entryRole = (entry: SessionEntry): string => (entry.type === "message" ? entry.message.role : entry.type);
 
-/** One line naming an entry. */
-export const entryHeadline = (entry: SessionEntry): string => {
+const entryHeadline = (entry: SessionEntry): string => {
 	switch (entry.type) {
 		case "message":
 			return messageHeadline(entry.message);
 		case "custom_message":
-			return `${entry.customType}: ${oneLine(textOf(entry.content))}`;
+			return `${entry.customType}: ${textOf(entry.content)}`;
 		case "branch_summary":
 		case "compaction":
-			return oneLine(entry.summary);
+			return entry.summary;
 		case "context_edit":
 			return entry.replacement === null ? `omitted ${entry.targetId}` : `replaced from ${entry.id}`;
 		case "model_change":
@@ -118,6 +106,18 @@ export const entryHeadline = (entry: SessionEntry): string => {
 		case "custom":
 			return `custom: ${entry.customType}`;
 	}
+};
+
+/** Collapse whitespace only up to the visible headline. One more word lets clip find the same boundary. */
+export const entrySummary = (entry: SessionEntry): string => {
+	const text = entryHeadline(entry);
+	const words = /\S+/g;
+	let line = "";
+	for (let word = words.exec(text); word; word = words.exec(text)) {
+		line += (line ? " " : "") + word[0];
+		if (line.length > HEADLINE_CHARS) break;
+	}
+	return clip(line, HEADLINE_CHARS) || "(empty)";
 };
 
 /** Everything the entry holds, for reading one back. */
@@ -140,14 +140,17 @@ export const entryBody = (entry: SessionEntry): string => {
 };
 
 /** Paths the entry's tool calls named. */
-const entryFiles = (entry: SessionEntry): string[] => {
-	if (entry.type !== "message") return [];
+export const entryFiles = (entry: SessionEntry): string[] => {
+	if (entry.type !== "message" || entry.message.role !== "assistant") return [];
 	const paths: string[] = [];
 	for (const block of assistantCalls(entry.message)) {
 		for (const path of extractPaths(block.arguments)) if (!paths.includes(path)) paths.push(path);
 	}
 	return paths;
 };
+
+/** Detach a cached prefix from large joined buffers. clip needs one extra unit to detect overflow. */
+const clipForSearch = (text: string, limit: number): string => clip(retainedSlice(text, 0, limit + 1), limit);
 
 /**
  * Text search runs over: what the entry says plus the arguments of its tool
@@ -166,11 +169,12 @@ const entrySearchText = (entry: SessionEntry): string => {
 		.map((block) => extractToolCallArgsText(block.arguments))
 		.filter(Boolean)
 		.join("\n");
-	return args ? `${text}\n${clip(args, TOOL_ARGS_CHARS)}` : text;
+	return args ? `${text}\n${clipForSearch(args, TOOL_ARGS_CHARS)}` : text;
 };
 
 /** A run of base64 characters this long may be encoded data (an image, a file). */
-const BASE64_RUN = /[A-Za-z0-9+/=]{1000,}/g;
+const MIN_ENCODED_RUN = 1000;
+const BASE64_RUN = /[A-Za-z0-9+/=]+/g;
 
 /** Encoded data mixes digits and both cases; joined identifiers, hex and rules do not. */
 const looksEncoded = (run: string): boolean => {
@@ -191,47 +195,32 @@ const looksEncoded = (run: string): boolean => {
  * replaced. Terms match as substrings, so a short term would otherwise hit
  * hundreds of times inside one image and the whole run would count as one word.
  */
-const searchText = (entry: SessionEntry): string =>
-	clip(entrySearchText(entry), SEARCH_TEXT_CHARS).replace(BASE64_RUN, (run) => (looksEncoded(run) ? "…" : run));
-
-/** Every entry as recall shows and searches it, in entry order. */
-export interface RecallCorpus {
-	entries: readonly SessionEntry[];
-	rendered: RecallEntry[];
-}
-
-export const buildCorpus = (entries: readonly SessionEntry[]): RecallCorpus => {
-	const rendered: RecallEntry[] = [];
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index];
-		const files = entryFiles(entry);
-		rendered.push({
-			index,
-			role: entryRole(entry),
-			// One line, so a hit list stays a list: a command or a file body would otherwise run on.
-			summary: clip(oneLine(entryHeadline(entry)), HEADLINE_CHARS) || "(empty)",
-			text: searchText(entry),
-			...(files.length > 0 && { files }),
-		});
+export const searchText = (entry: SessionEntry): string => {
+	const text = clipForSearch(entrySearchText(entry), SEARCH_TEXT_CHARS);
+	// A run of 1000 characters must cover at least one whole aligned 500-character block.
+	// Ordinary prose and logs can skip the replacement pass entirely.
+	const step = MIN_ENCODED_RUN / 2;
+	for (let i = step; i + step <= text.length; i += step) {
+		if (/\s/.test(text.slice(i, i + step))) continue;
+		return text.replace(BASE64_RUN, (run) => (run.length >= MIN_ENCODED_RUN && looksEncoded(run) ? "…" : run));
 	}
-	return { entries, rendered };
+	return text;
 };
 
-/** A file a tool call named, the tool that named it, and whether its arguments
- *  carry content to read back. */
-export interface NamedFile {
-	path: string;
-	toolName: string;
-	drillable: boolean;
-}
-
-export const namedFiles = (entry: SessionEntry): NamedFile[] => {
-	if (entry.type !== "message") return [];
-	const out: NamedFile[] = [];
-	for (const block of assistantCalls(entry.message)) {
-		const path = extractPath(block.arguments);
-		if (!path) continue;
-		out.push({ path, toolName: block.name ?? "call", drillable: isContentBearing(block.arguments) });
+/** Every tool call that named one path, in session-file order. */
+export const getTouchedFiles = (entries: readonly SessionEntry[]) => {
+	const files = new Map<string, { index: number; call: ToolCall }[]>();
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (entry.type !== "message" || entry.message.role !== "assistant" || typeof entry.message.content === "string") continue;
+		for (const call of entry.message.content) {
+			if (call.type !== "toolCall") continue;
+			const path = extractPath(call.arguments);
+			if (!path) continue;
+			const calls = files.get(path);
+			if (calls) calls.push({ index, call });
+			else files.set(path, [{ index, call }]);
+		}
 	}
-	return out;
+	return [...files];
 };

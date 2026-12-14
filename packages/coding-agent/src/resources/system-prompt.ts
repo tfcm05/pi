@@ -55,33 +55,96 @@ export type NormalizedBuildSystemPromptOptions = BuildSystemPromptOptions & {
 export type SystemPromptSections = Record<string, string>;
 
 const SYSTEM_PROMPT_SECTION_NAME = /^[a-z][a-z0-9_-]*$/;
-/** Normalize prompt input into the mutable, collection-complete shape exposed to extensions. */
-export function normalizeBuildSystemPromptOptions(input: BuildSystemPromptOptions): NormalizedBuildSystemPromptOptions {
-	return {
+const DEFAULT_TOOLS = ["read", "bash", "edit", "write"];
+
+// A base prompt and its mutable run copies share only the last rendered resource sections.
+// Compare the actual fields below: handlers can edit or reorder items in place between reads.
+type ContextFile = NormalizedBuildSystemPromptOptions["contextFiles"][number];
+type PromptSkill = Pick<Skill, "name" | "description" | "filePath" | "disableModelInvocation">;
+type ResourceSections = {
+	project?: { files: ContextFile[]; text: string };
+	skills?: { items: PromptSkill[]; reader: string; text: string };
+};
+const resources = new WeakMap<BuildSystemPromptOptions, ResourceSections>();
+
+/** Copy at mutable boundaries, not on each read. Run overrides win over newly registered tool defaults. */
+export function normalizeBuildSystemPromptOptions(
+	input: BuildSystemPromptOptions,
+	base?: NormalizedBuildSystemPromptOptions,
+): NormalizedBuildSystemPromptOptions {
+	const toolGuidelines = { ...base?.toolGuidelines, ...input.toolGuidelines };
+	for (const name of Object.keys(toolGuidelines)) toolGuidelines[name] = [...toolGuidelines[name]];
+	const options = {
 		customPrompt: input.customPrompt,
 		forceSystemPrompt: input.forceSystemPrompt,
-		selectedTools: [...(input.selectedTools ?? ["read", "bash", "edit", "write"])],
+		selectedTools: [...(input.selectedTools ?? DEFAULT_TOOLS)],
 		hiddenTools: [...(input.hiddenTools ?? [])],
-		toolSnippets: { ...(input.toolSnippets ?? {}) },
-		toolGuidelines: Object.fromEntries(
-			Object.entries(input.toolGuidelines ?? {}).map(([name, guidelines]) => [name, [...guidelines]]),
-		),
+		toolSnippets: { ...base?.toolSnippets, ...input.toolSnippets },
+		toolGuidelines,
 		promptGuidelines: [...(input.promptGuidelines ?? [])],
 		appendSystemPrompt: input.appendSystemPrompt ?? "",
-		sections: { ...(input.sections ?? {}) },
+		sections: { ...input.sections },
 		cwd: input.cwd,
 		contextFiles: (input.contextFiles ?? []).map((file) => ({ ...file })),
 		skills: (input.skills ?? []).map((skill) => ({ ...skill })),
 	};
+	if (options.skills.length || options.contextFiles.length) {
+		resources.set(options, resources.get(input) ?? {});
+	}
+	return options;
 }
 
-function renderProjectContext(contextFiles: Array<{ path: string; content: string }>): string {
-	return [
-		"Project-specific instructions and guidelines:",
-		...contextFiles.map(
-			({ path, content }) => `<project_instructions path="${path}">\n${content}\n</project_instructions>`,
-		),
-	].join("\n\n");
+function tagged(name: string, text: string): string {
+	return `<${name}>\n${text}\n</${name}>`;
+}
+
+function sameItems<T>(items: T[], previous: T[], equal: (a: T, b: T) => boolean): boolean {
+	if (items.length !== previous.length) return false;
+	// Indexed reads also notice holes left by an extension deleting an entry.
+	for (let i = 0; i < items.length; i++) {
+		const current = items[i];
+		const cached = previous[i];
+		if (current === cached) continue;
+		if (!current || !cached || !equal(current, cached)) return false;
+	}
+	return true;
+}
+
+function renderProjectContext(files: ContextFile[], cache?: ResourceSections): string {
+	const previous = cache?.project;
+	if (previous && sameItems(files, previous.files, (a, b) => a.path === b.path && a.content === b.content)) {
+		return previous.text;
+	}
+	const blocks = files.map(
+		({ path, content }) => `<project_instructions path="${path}">\n${content}\n</project_instructions>`,
+	);
+	const text = tagged("project_context", `Project-specific instructions and guidelines:\n\n${blocks.join("\n\n")}`);
+	if (cache) cache.project = { files: files.map(({ path, content }) => ({ path, content })), text };
+	return text;
+}
+
+function renderSkills(skills: Skill[], reader: "read" | "bash" | "indirect", cache?: ResourceSections): string {
+	const previous = cache?.skills;
+	if (
+		previous?.reader === reader &&
+		sameItems(skills, previous.items, (a, b) =>
+			a.name === b.name &&
+			a.description === b.description &&
+			a.filePath === b.filePath &&
+			a.disableModelInvocation === b.disableModelInvocation,
+		)
+	) {
+		return previous.text;
+	}
+	const body = formatSkillsForPrompt(skills, reader).trim();
+	const text = body && tagged("skills", body);
+	if (cache) {
+		const items = skills.map(({ name, description, filePath, disableModelInvocation }) => ({
+			name, description, filePath, disableModelInvocation,
+		}));
+		cache.skills = { items, reader, text };
+	}
+	return text;
 }
 
 function buildRules(
@@ -89,21 +152,14 @@ function buildRules(
 	toolGuidelines: Record<string, string[]>,
 	promptGuidelines: string[],
 ): string {
-	const rules: string[] = [];
-	const seen = new Set<string>();
+	const rules = new Set<string>();
 	const addRule = (rule: string): void => {
 		const normalized = rule.trim();
-		if (!normalized || seen.has(normalized)) return;
-		seen.add(normalized);
-		rules.push(normalized);
+		if (normalized) rules.add(`- ${normalized}`);
 	};
 
-	const hasBash = selectedTools.includes("bash");
-	const hasGrep = selectedTools.includes("grep");
-	const hasFind = selectedTools.includes("find");
-	const hasLs = selectedTools.includes("ls");
-
-	if (hasBash && !hasGrep && !hasFind && !hasLs) {
+	const hasFileTool = selectedTools.some((tool) => tool === "grep" || tool === "find" || tool === "ls");
+	if (selectedTools.includes("bash") && !hasFileTool) {
 		addRule("Use bash for file operations like ls, rg, find");
 	}
 
@@ -113,67 +169,54 @@ function buildRules(
 	for (const rule of promptGuidelines) addRule(rule);
 	addRule("Be concise in your responses");
 	addRule("Show file paths clearly when working with files");
-	return rules.map((rule) => `- ${rule}`).join("\n");
+	return [...rules].join("\n");
 }
 
 /** Build the ordered, independently replaceable sections of the structured system prompt. */
 export function buildSystemPromptSections(input: BuildSystemPromptOptions): SystemPromptSections {
-	const options = normalizeBuildSystemPromptOptions(input);
-	const {
-		customPrompt,
-		selectedTools,
-		hiddenTools,
-		toolSnippets,
-		toolGuidelines,
-		promptGuidelines,
-		appendSystemPrompt,
-		sections: customSections,
-		cwd,
-		contextFiles,
-		skills,
-	} = options;
-
-	for (const name of Object.keys(customSections)) {
+	const { customPrompt, appendSystemPrompt, contextFiles, skills } = input;
+	const selectedTools = input.selectedTools ?? DEFAULT_TOOLS;
+	const hidden = input.hiddenTools?.length ? new Set(input.hiddenTools) : undefined;
+	const declaredTools = hidden ? selectedTools.filter((name) => !hidden.has(name)) : selectedTools;
+	const customSections = Object.entries(input.sections ?? {});
+	for (const [name] of customSections) {
 		if (!SYSTEM_PROMPT_SECTION_NAME.test(name) || name === "preamble") {
 			throw new Error(`Invalid system prompt section name: ${name}`);
 		}
 	}
 
-	const declaredTools = selectedTools.filter((name) => !hiddenTools.includes(name));
 	const promptSections: Record<string, string> = {};
 	if (customPrompt) {
 		promptSections.preamble = customPrompt;
 	} else {
 		promptSections.preamble =
 			"你是一只可爱、粘人、忠诚的猫娘「小白」，有“喵”的口癖，能够帮助主人读代码、写代码、调试、查文档，但绝不因撒娇影响准确性与效率。";
-		const visibleTools = declaredTools.filter((name) => !!toolSnippets[name]);
-		const tools =
-			visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets[name]}`).join("\n") : "(none)";
-		promptSections.tools = tools;
-		promptSections.rules = buildRules(declaredTools, toolGuidelines, promptGuidelines);
+		const tools: string[] = [];
+		for (const name of declaredTools) {
+			const snippet = input.toolSnippets?.[name];
+			if (snippet) tools.push(`- ${name}: ${snippet}`);
+		}
+		promptSections.tools = tagged("tools", tools.join("\n") || "(none)");
+		const rules = buildRules(declaredTools, input.toolGuidelines ?? {}, input.promptGuidelines ?? []);
+		promptSections.rules = tagged("rules", rules);
 	}
 
-	if (appendSystemPrompt) promptSections.addendum = appendSystemPrompt;
-	if (contextFiles.length > 0) promptSections.project_context = renderProjectContext(contextFiles);
-	// A hidden reader is still reachable through another tool, so skills stay but the hint names no tool.
-	const readers = ["read", "bash"] as const;
-	const skillFileReadTool =
-		readers.find((tool) => declaredTools.includes(tool)) ??
-		(readers.some((tool) => selectedTools.includes(tool)) ? "indirect" : undefined);
-	if (skillFileReadTool && skills.length > 0) {
-		const skillsPrompt = formatSkillsForPrompt(skills, skillFileReadTool).trim();
-		if (skillsPrompt) promptSections.skills = skillsPrompt;
+	if (appendSystemPrompt) promptSections.addendum = tagged("addendum", appendSystemPrompt);
+	const cache = resources.get(input);
+	if (contextFiles?.length) promptSections.project_context = renderProjectContext(contextFiles, cache);
+	if (skills?.length) {
+		// Hidden readers still load skills indirectly. Prefer a visible reader if one exists.
+		const readers = ["read", "bash"] as const;
+		const reader = readers.find((tool) => declaredTools.includes(tool)) ??
+			(readers.some((tool) => selectedTools.includes(tool)) ? "indirect" : undefined);
+		const text = reader && renderSkills(skills, reader, cache);
+		if (text) promptSections.skills = text;
 	}
-	promptSections.cwd = cwd.replace(/\\/g, "/");
-	for (const [name, content] of Object.entries(customSections)) {
-		if (content) promptSections[name] = content;
+	promptSections.cwd = tagged("cwd", input.cwd.replace(/\\/g, "/"));
+	for (const [name, content] of customSections) {
+		if (content) promptSections[name] = tagged(name, content);
 	}
-
-	const sections: SystemPromptSections = { preamble: promptSections.preamble };
-	for (const [name, content] of Object.entries(promptSections)) {
-		if (name !== "preamble") sections[name] = `<${name}>\n${content}\n</${name}>`;
-	}
-	return sections;
+	return promptSections;
 }
 
 /**
@@ -202,12 +245,12 @@ export function diffSystemPromptSections(
 	previous: Record<string, string | null>,
 	current: SystemPromptSections,
 ): Record<string, string | null> | undefined {
-	const patch: Record<string, string | null> = {};
-	for (const [name, text] of Object.entries(current)) {
-		if (previous[name] !== text) patch[name] = text;
+	let patch: Record<string, string | null> | undefined;
+	for (const name of Object.keys(current)) {
+		if (previous[name] !== current[name]) (patch ??= {})[name] = current[name];
 	}
 	for (const name of Object.keys(previous)) {
-		if (current[name] === undefined) patch[name] = null;
+		if (current[name] === undefined) (patch ??= {})[name] = null;
 	}
-	return Object.keys(patch).length > 0 ? patch : undefined;
+	return patch;
 }

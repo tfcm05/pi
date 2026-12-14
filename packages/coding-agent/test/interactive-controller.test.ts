@@ -1,19 +1,26 @@
 /**
  * Interactive controller event-flow tests: agent-session events → chat rendering, keyboard
  * handling on the CustomEditor, and editor-slot selector lifecycle. These run against a minimal
- * `InteractiveHost`-shaped object, real `TuiMainScreen`,
- * and real `CustomEditor` — no PTY, no real session.
+ * `InteractiveHost`-shaped object, real `TuiMainScreen` and real `CustomEditor`, without a PTY.
  */
 
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { Container, TuiMainScreen } from "pi-tui";
+import { Container, ScrollView, TuiMainScreen } from "pi-tui";
 import { CustomEditor } from "../src/modes/interactive/components/editors/custom-editor.ts";
 import type { InteractiveEditorHost, InteractiveEventHost } from "../src/modes/interactive/mode/interactive-host.ts";
 import {
 	addMessageToChat,
 	handleEvent,
+	handleSessionCommand,
+	loadOlderContextUi,
+	mountContextUiWindow,
+	renderInitialMessages,
 	setupKeyHandlers,
+	syncContextUiState,
 } from "../src/modes/interactive/mode/interactive-controller.ts";
 import {
 	clearAllQueues,
@@ -23,14 +30,19 @@ import {
 	showStatus,
 	queueCompactionMessage,
 } from "../src/modes/interactive/mode/interactive-ui-helpers.ts";
+import { SessionManager } from "../src/persistence/session-manager.ts";
+import { createAgentSession } from "../src/session/sdk.ts";
 import { KeybindingsManager } from "../src/settings/keybindings.ts";
-import { getEditorTheme, initTheme } from "../src/ui-kit/theme/theme.ts";
+import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
+import { getEditorTheme, getMarkdownTheme, initTheme } from "../src/ui-kit/theme/theme.ts";
+import { loadSyntaxHighlight } from "../src/utils/lazy.ts";
 
 initTheme();
 
 function makeHost() {
 	// TuiMainScreen with an inert terminal so render frames never touch the real stdout.
 	const terminal = {
+		columns: 80,
 		write: () => {},
 		setProgramStatus: () => {},
 		start: () => {},
@@ -68,6 +80,7 @@ function makeHost() {
 		managedToolStatusStarted: false,
 		shutdownRequested: false,
 		pendingTools: new Map(),
+		contextUiRowMeans: { user: 3, assistant: 8, tool: 4, notice: 2 },
 		compactionQueuedMessages: [] as Array<{ text: string; mode: "steer" | "followUp" }>,
 		pendingUserInputs: [] as string[],
 		entriesRenderedByBoundaryCompaction: new Set<string>(),
@@ -146,6 +159,90 @@ function chatText(chatContainer: Container): string {
 		.join("\n");
 }
 
+test("a plain first paint needs no redraw when deferred grammars arrive", async () => {
+	const markdown = getMarkdownTheme();
+	const plain = markdown.highlightCode?.("plain");
+	assert.ok(plain?.[0]?.includes("plain"));
+	const syntax = loadSyntaxHighlight();
+	const initial = syntax.getHighlightLanguageCount();
+	assert.equal(await syntax.loadAllHighlightLanguages(), false);
+	assert.ok(syntax.getHighlightLanguageCount() > initial);
+	assert.deepEqual(markdown.highlightCode?.("plain"), plain);
+});
+
+test("first paint and /session count the whole file without opening compacted history", async (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-restore-ui-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const source = SessionManager.create(cwd, cwd);
+	const old = source.appendMessage({ role: "user", content: "old prompt", timestamp: 1 });
+	source.appendCompaction("abandoned", null, 10);
+	source.branch(old);
+	source.appendCompaction("current", null, 20);
+	source.appendMessage({ role: "user", content: "live prompt", timestamp: 2 });
+	source.flushSessionIndex();
+	const sessionManager = SessionManager.open(source.getSessionFile()!);
+	const { session } = await createAgentSession({ cwd, agentDir: cwd, sessionManager });
+	t.after(() => session.dispose());
+	const { host, chatContainer } = makeHost();
+	Object.assign(host, {
+		session, sessionManager, settingsManager: session.settingsManager, getMarkdownThemeWithSettings: getMarkdownTheme,
+	});
+	renderInitialMessages(host);
+	handleSessionCommand(host);
+	const text = chatText(chatContainer);
+	assert.match(text, /Session compacted 2 times/);
+	assert.match(text, /User: 2/);
+	assert.match(text, /live prompt/);
+	assert.doesNotMatch(text, /old prompt/);
+	assert.ok(sessionManager.getColdEntryIds().has(old));
+});
+
+test("boundary compaction renders retained and appended entries once without a history read", async (t) => {
+	const sessionManager = SessionManager.inMemory();
+	sessionManager.appendMessage({ role: "user", content: "discarded", timestamp: 1 });
+	const kept = sessionManager.appendMessage({ role: "user", content: "retained", timestamp: 2 });
+	sessionManager.appendMessage({ role: "system", content: "omitted", timestamp: 3 });
+	const branch = t.mock.method(sessionManager, "getBranch");
+	const { host, chatContainer } = makeHost();
+	Object.assign(host, { sessionManager, getMarkdownThemeWithSettings: getMarkdownTheme });
+	const cut = sessionManager.appendCompaction("checkpoint", kept, 42);
+	const one = sessionManager.appendCustomMessageEntry("note", "after one", true);
+	const two = sessionManager.appendCustomMessageEntry("note", "after two", true);
+	for (const id of [cut, one, two]) {
+		await handleEvent(host, { type: "entry_appended", entry: sessionManager.getEntry(id)! });
+	}
+	const text = chatText(chatContainer);
+	assert.match(text, /retained.*checkpoint.*after one.*after two/s);
+	assert.doesNotMatch(text, /discarded|omitted/);
+	assert.equal(text.match(/after /g)?.length, 2);
+	assert.equal(host.entriesRenderedByBoundaryCompaction.size, 0);
+	const last = sessionManager.appendCompaction("final cut", two, 53);
+	await handleEvent(host, { type: "entry_appended", entry: sessionManager.getEntry(last)! });
+	assert.match(chatText(chatContainer), /after two.*final cut/s);
+	assert.equal(branch.mock.callCount(), 0);
+});
+
+test("completed compaction shows one billing notice after the summary and preserves model order", async () => {
+	const sessionManager = SessionManager.inMemory();
+	const firstKeptEntryId = sessionManager.appendMessage({ role: "user", content: "retained", timestamp: 1 });
+	const usage = {
+		input: 30, output: 12, cacheRead: 0, cacheWrite: 0, totalTokens: 42,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	const id = sessionManager.appendCompaction("checkpoint", firstKeptEntryId, 81, undefined, true, usage);
+	const { host, chatContainer } = makeHost();
+	Object.assign(host, { sessionManager, getMarkdownThemeWithSettings: getMarkdownTheme });
+	Object.assign(host.settingsManager, { getNotices: () => ({ compactionCosts: true }) });
+	await handleEvent(host, {
+		type: "compaction_end", reason: "manual", aborted: false, willRetry: false,
+		result: { firstKeptEntryId, summary: "checkpoint", tokensBefore: 81, usage },
+	});
+	const text = chatText(chatContainer);
+	assert.match(text, /retained.*checkpoint.*Compaction: 42 tokens billed/s);
+	assert.equal(text.match(/tokens billed/g)?.length, 1);
+	assert.deepEqual(host.contextUiEntries.map((entry) => entry.id), [id, firstKeptEntryId]);
+});
+
 const assistantMessage = (content: object[]) =>
 	({
 		role: "assistant",
@@ -190,6 +287,105 @@ test("tool lifecycle: start adds a pending row, end removes it from pendingTools
 		isError: false,
 	});
 	assert.equal(pending.size, 0, "end clears the pending row");
+});
+
+test("a tool delta updates its own row and still mounts new calls in the live partial", async (t) => {
+	const { host, chatContainer } = makeHost();
+	const calls = ["a", "b"].map((id) => ({ type: "toolCall", id, name: "read", arguments: { path: id } }));
+	const message = assistantMessage(calls);
+	await handleEvent(host, { type: "message_start", message });
+	const delta = (contentIndex: number) =>
+		handleEvent(host, {
+			type: "message_update",
+			message,
+			assistantMessageEvent: { type: "toolcall_delta", contentIndex, partial: message, delta: "" },
+		});
+	await delta(0);
+	const first = host.pendingTools.get("a");
+	assert.ok(first);
+	const updates = t.mock.method(first, "updateArgs");
+	calls[1].arguments = { path: "updated.ts" };
+	calls.push({ type: "toolCall", id: "c", name: "read", arguments: { path: "next.ts" } });
+	await delta(1);
+	assert.equal(updates.mock.callCount(), 0);
+	assert.deepEqual([...host.pendingTools.keys()], ["a", "b", "c"]);
+	assert.match(chatText(chatContainer), /updated\.ts[\s\S]*next\.ts/);
+	calls[0].arguments.path = "edited.ts";
+	await delta(0);
+	assert.match(chatText(chatContainer), /edited\.ts/);
+});
+
+test("prepending history cannot freeze or replace a pending tool, even with a reused call id", async (t) => {
+	const { host, chatContainer } = makeHost();
+	host.contextUiStart = 1;
+	host.contextUiEntries = [
+		{
+			type: "message",
+			id: "old",
+			parentId: null,
+			timestamp: new Date(0).toISOString(),
+			message: assistantMessage([{ type: "toolCall", id: "id", name: "read", arguments: { path: "old.ts" } }]),
+		},
+		{ type: "custom", id: "recent", parentId: "old", timestamp: new Date(1).toISOString(), customType: "metadata" },
+	];
+	mountContextUiWindow(host);
+	const call = { toolCallId: "id", toolName: "read", args: { path: "live.ts" } };
+	await handleEvent(host, { type: "tool_execution_start", ...call });
+	const row = host.pendingTools.get("id");
+	assert.ok(row);
+	const freeze = t.mock.method(row, "freezeToolTimer");
+	loadOlderContextUi(host);
+	assert.equal(freeze.mock.callCount(), 0);
+	assert.equal(host.pendingTools.get("id"), row);
+	const result = { content: [{ type: "text", text: "finished" }] };
+	await handleEvent(host, { type: "tool_execution_end", ...call, result, isError: false });
+	assert.equal(host.pendingTools.size, 0);
+	assert.match(chatText(chatContainer), /old\.ts[\s\S]*live\.ts[\s\S]*finished/);
+});
+
+test("both the initial window and a prepended page keep the call for a leading tool result", () => {
+	const { host, chatContainer } = makeHost();
+	const entries: SessionEntry[] = [];
+	const entry = () => ({ id: String(entries.length), parentId: null, timestamp: new Date(0).toISOString() });
+	for (const [id, size] of [["older", 24], ["recent", 48]] as const) {
+		entries.push({
+			...entry(),
+			type: "message",
+			message: assistantMessage([{ type: "toolCall", id, name: "read", arguments: { path: `${id}.ts` } }]),
+		});
+		entries.push({ ...entry(), type: "custom", customType: "metadata" });
+		entries.push({
+			...entry(),
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "read",
+				content: [{ type: "text", text: `${id} result` }],
+				isError: false,
+				timestamp: 0,
+			},
+		});
+		for (let i = 1; i < size; i++) {
+			entries.push({ ...entry(), type: "message", message: { role: "user", content: "next", timestamp: i } });
+		}
+	}
+	syncContextUiState(host, entries, false);
+	mountContextUiWindow(host);
+	assert.match(chatText(chatContainer), /recent result/);
+	assert.doesNotMatch(chatText(chatContainer), /older result/);
+	const view = new ScrollView(chatContainer);
+	host.transcriptScrollView = view;
+	const before = chatContainer.render(80);
+	view.updateLayout(before.length, 10, () => {});
+	view.scrollTo(2); // first row after the hint and its spacer
+	loadOlderContextUi(host);
+	const after = chatContainer.render(80);
+	assert.equal(view.contentHeight, after.length);
+	assert.deepEqual(after.slice(view.scrollTop), before.slice(2));
+	assert.deepEqual(chatText(chatContainer).match(/\w+ result/g), ["older result", "recent result"]);
+	assert.equal(host.contextUiStart, 0);
+	assert.equal(host.pendingTools.size, 0);
 });
 
 test("agent_start clears pending tools and restores the escape handler", async () => {

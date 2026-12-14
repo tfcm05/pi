@@ -1,5 +1,5 @@
 import type { AssistantMessage } from "pi-ai";
-import type { SessionEntry } from "../../shared/schema/session-entry.ts";
+import type { FileEntry } from "../../shared/schema/session-entry.ts";
 
 /**
  * Prompt-cache TTL: idle gaps longer than this are worth mentioning as the
@@ -89,103 +89,63 @@ function detectMiss(
 	};
 }
 
-function asPreviousRequest(message: AssistantMessage, reportedCache: boolean): PreviousRequest | undefined {
-	const usage = message.usage;
-	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-	if (promptTokens <= 0) return undefined;
-	return {
-		promptTokens,
-		modelKey: `${message.provider}/${message.model}`,
-		timestamp: message.timestamp,
-		reportedCache: reportedCache || usage.cacheRead + usage.cacheWrite > 0,
-	};
-}
-
 export type CacheScanPrev = PreviousRequest | undefined;
 
 /** Advance prompt-cache scan state by one append-only session entry (no pricing). */
-export function advanceCacheScanPrev(prev: CacheScanPrev, entry: SessionEntry): CacheScanPrev {
-	if (entry.type === "compaction" || entry.type === "branch_summary") {
-		return undefined;
-	}
-	if (entry.type === "usage" && entry.kind === "cache_warm") {
-		const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
-		if (promptTokens > 0) {
-			return {
-				promptTokens,
-				modelKey: `${entry.provider}/${entry.model}`,
-				timestamp: Date.parse(entry.timestamp),
-				reportedCache: true,
-			};
-		}
-		return prev;
-	}
-	if (entry.type === "message" && entry.message.role === "assistant") {
-		return asPreviousRequest(entry.message, prev?.reportedCache ?? false) ?? prev;
-	}
-	return prev;
+export function advanceCacheScanPrev(prev: CacheScanPrev, entry: FileEntry): CacheScanPrev {
+	if (entry.type === "compaction" || entry.type === "branch_summary") return undefined;
+	const request = entry.type === "message" && entry.message.role === "assistant"
+		? entry.message
+		: entry.type === "usage" && entry.kind === "cache_warm" ? entry : undefined;
+	if (!request) return prev;
+	const { input, cacheRead, cacheWrite } = request.usage;
+	const promptTokens = input + cacheRead + cacheWrite;
+	if (promptTokens <= 0) return prev;
+	return {
+		promptTokens,
+		modelKey: `${request.provider}/${request.model}`,
+		timestamp: typeof request.timestamp === "string" ? Date.parse(request.timestamp) : request.timestamp,
+		reportedCache: entry.type === "usage" || !!prev?.reportedCache || cacheRead + cacheWrite > 0,
+	};
 }
 
-function scan(
-	entries: SessionEntry[],
+interface CacheMissSnapshot {
+	misses: Map<AssistantMessage, CacheMiss>;
+	rates: { provider: string; model: string; cost: { cacheRead: number } }[];
+}
+
+/** Only misses without a reported read price depend on the mutable model catalog. */
+export function collectCacheMisses(
+	entries: readonly FileEntry[],
 	models: ModelPriceSource,
-): { prev: PreviousRequest | undefined; totals: CacheWasteTotals; misses: Map<AssistantMessage, CacheMiss> } {
-	let prev: PreviousRequest | undefined;
-	const totals: CacheWasteTotals = { missedTokens: 0, missedCost: 0, missCount: 0 };
+	cached: CacheMissSnapshot | null,
+): CacheMissSnapshot {
+	if (cached?.rates.every(({ provider, model, cost }) => {
+		return (models.getModel(provider, model)?.cost.cacheRead ?? 0) === cost.cacheRead;
+	})) return cached;
+
+	// Retain just the distinct rates used by this scan, never the runtime or a mutable cost object.
+	const rates: CacheMissSnapshot["rates"] = [];
+	const prices: ModelPriceSource = {
+		getModel(provider, model) {
+			const known = rates.find((rate) => rate.provider === provider && rate.model === model);
+			if (known) return known;
+			const rate = { provider, model, cost: { cacheRead: models.getModel(provider, model)?.cost.cacheRead ?? 0 } };
+			rates.push(rate);
+			return rate;
+		},
+	};
+	let prev: CacheScanPrev;
 	const misses = new Map<AssistantMessage, CacheMiss>();
 
 	for (const entry of entries) {
 		if (entry.type === "message" && entry.message.role === "assistant") {
-			const miss = detectMiss(prev, entry.message, models);
-			if (miss) {
-				totals.missedTokens += miss.missedTokens;
-				totals.missedCost += miss.missedCost;
-				totals.missCount += 1;
-				misses.set(entry.message, miss);
-			}
+			const miss = detectMiss(prev, entry.message, prices);
+			if (miss) misses.set(entry.message, miss);
 		}
 		prev = advanceCacheScanPrev(prev, entry);
 	}
-	return { prev, totals, misses };
+	return { misses, rates };
 }
 
-/**
- * Cumulative cache waste across a session: prompt tokens that should have been
- * cache reads (they were in the previous turn's prompt) but were re-billed.
- */
-export function computeCacheWaste(entries: SessionEntry[], models: ModelPriceSource): CacheWasteTotals {
-	return scan(entries, models).totals;
-}
-
-/**
- * All counted cache misses across a session, keyed by the assistant message
- * (by reference) that paid for them. Used to re-derive transcript notices when
- * rebuilding the chat from entries (resume, post-compaction rebuild).
- */
-export function collectCacheMisses(
-	entries: SessionEntry[],
-	models: ModelPriceSource,
-): Map<AssistantMessage, CacheMiss> {
-	return scan(entries, models).misses;
-}
-
-/**
- * Detect a cache miss on a just-completed assistant message.
- * `entries` must not yet contain `message` (message_end fires before persistence).
- */
-export function detectCacheMiss(
-	entries: SessionEntry[],
-	message: AssistantMessage,
-	models: ModelPriceSource,
-): CacheMiss | undefined {
-	return detectCacheMissFromPrev(scan(entries, models).prev, message, models);
-}
-
-/** Detect a cache miss using precomputed scan state (entries must not include `message`). */
-export function detectCacheMissFromPrev(
-	prev: CacheScanPrev,
-	message: AssistantMessage,
-	models: ModelPriceSource,
-): CacheMiss | undefined {
-	return detectMiss(prev, message, models);
-}
+export { detectMiss as detectCacheMissFromPrev };

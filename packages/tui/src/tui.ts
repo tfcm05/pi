@@ -545,11 +545,7 @@ export class TranscriptContainer extends Container {
 		this.transcriptIndex.clear();
 	}
 
-	/**
-	 * With a render window + line backup (main screen), children fully above the window
-	 * and not dirty are copied from the previous frame. Avoids re-materializing scrollback
-	 * every paint. Alt already windows in layoutFlowContainer.
-	 */
+	/** Main-screen scrollback uses transcript-local rows. Fullscreen windows in layoutFlowContainer. */
 	override render(width: number): string[] {
 		const retained = getRenderingContext();
 		const safeWidth = Math.max(1, Math.floor(width));
@@ -558,54 +554,39 @@ export class TranscriptContainer extends Container {
 		index.beginLayout(safeWidth);
 
 		const window = retained?.getRenderWindow();
-		const backup = retained?.getLineBackup();
 		const base = retained?.placementOrigin() ?? 0;
-		const lines: string[] = [];
 		const mouseChildren: Array<{ component: Component; height: number }> = [];
-		// Once any child re-renders, backup y-offsets may diverge; stop stitching after that.
-		let stitchAllowed = true;
-
-		for (let i = 0; i < this.children.length; i++) {
-			const child = this.children[i]!;
-			const childTop = index.prefix(i);
-			const height = index.heightAt(i);
-			const absTop = base + childTop;
-			const fullyAbove = window !== undefined && absTop + height <= window.top;
-			const canStitch =
-				stitchAllowed &&
-				retained !== undefined &&
-				backup !== undefined &&
-				window !== undefined &&
-				index.isMeasuredAt(i) &&
-				fullyAbove &&
-				!retained.isDirty(child) &&
-				absTop + height <= backup.length;
-
-			let childLines: string[];
-			if (canStitch) {
-				childLines = backup.slice(absTop, absTop + height);
-				if (childLines.length !== height) {
-					stitchAllowed = false;
-					retained.setPlacementOrigin(base + childTop);
-					childLines = cachedComponentLines(retained, child, safeWidth);
-					index.setHeight(i, childLines.length);
-					retained.place(child, base + childTop, childLines.length);
-				}
-			} else if (retained) {
-				stitchAllowed = false;
-				retained.setPlacementOrigin(base + childTop);
-				childLines = cachedComponentLines(retained, child, safeWidth);
-				index.setHeight(i, childLines.length);
-				retained.place(child, base + childTop, childLines.length);
-			} else {
-				stitchAllowed = false;
-				childLines = child.render(safeWidth);
-				index.setHeight(i, childLines.length);
+		let lines: string[] = [];
+		// A header can move the transcript and a removal can shift every later child.
+		// Only stitch the common, clean prefix from the transcript's own previous render.
+		const backup = retained?.transcripts.get(this);
+		if (retained && window && !retained.freshFrame && backup?.width === safeWidth && backup.generation === retained.generation) {
+			const limit = window.top - base;
+			let end = 0;
+			for (const entry of backup.children) {
+				const i = mouseChildren.length;
+				if (entry.component !== this.children[i] || end + entry.height > limit || retained.isDirty(entry.component)) break;
+				if (!index.isMeasuredAt(i) || entry.height !== index.heightAt(i)) break;
+				mouseChildren.push(entry);
+				end += entry.height;
 			}
+			if (end) lines = backup.lines.slice(0, end);
+		}
+
+		for (let i = mouseChildren.length; i < this.children.length; i++) {
+			const child = this.children[i]!;
+			const top = base + lines.length;
+			retained?.setPlacementOrigin(top);
+			const childLines = cachedComponentLines(retained, child, safeWidth);
+			index.setHeight(i, childLines.length);
+			retained?.place(child, top, childLines.length);
 			mouseChildren.push({ component: child, height: childLines.length });
 			for (const line of childLines) lines.push(line);
 		}
 		this.setMouseLayout(safeWidth, mouseChildren);
+		if (retained && window) {
+			retained.transcripts.set(this, { width: safeWidth, generation: retained.generation, lines, children: mouseChildren });
+		}
 		return lines;
 	}
 
@@ -838,12 +819,16 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	setFocus(component: Component | null): void {
-		if (isFocusable(this.focusedComponent)) {
-			this.focusedComponent.focused = false;
+		// Focus changes the cursor markers embedded in retained rows, even without keyboard input.
+		const previous = this.focusedComponent;
+		if (isFocusable(previous)) {
+			previous.focused = false;
+			if (previous !== component) markComponentDirty(previous);
 		}
 		this.focusedComponent = component;
 		if (isFocusable(component)) {
 			component.focused = true;
+			markComponentDirty(component);
 		}
 	}
 

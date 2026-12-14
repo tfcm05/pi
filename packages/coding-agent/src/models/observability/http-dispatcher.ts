@@ -14,7 +14,12 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
 	{ label: "disabled", timeoutMs: 0 },
 ] as const;
 
-const loadUndici = lazyModule<typeof undici>("undici", () => require("undici"));
+// The Node bundle supplies just this subset via scripts/undici-fetch.cjs.
+type HttpRuntime = Pick<
+	typeof undici,
+	"Client" | "Pool" | "EnvHttpProxyAgent" | "getGlobalDispatcher" | "setGlobalDispatcher" | "install"
+>;
+const loadUndici = lazyModule<HttpRuntime>("undici", () => require("undici"));
 const originalGlobalFetch = globalThis.fetch;
 let globalsInstalled = false;
 let pending: { timeoutMs: number; descriptor: PropertyDescriptor } | undefined;

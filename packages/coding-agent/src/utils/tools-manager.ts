@@ -1,7 +1,19 @@
-import { type SpawnSyncReturns, spawnSync } from "child_process";
-import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "fs";
+import { spawn, type SpawnSyncReturns, spawnSync } from "node:child_process";
+import { createInterface } from "node:readline";
+import {
+	accessSync,
+	chmodSync,
+	constants,
+	createWriteStream,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	statSync,
+} from "fs";
 import { arch, platform } from "os";
-import { join } from "path";
+import { delimiter, join } from "path";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
 import { getBinDir, VERSION } from "./storage/config.ts";
@@ -11,7 +23,6 @@ import { getPiUserAgent } from "./client-identity.ts";
 const TOOLS_DIR = getBinDir();
 const NETWORK_TIMEOUT_MS = 10_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
-
 
 interface ToolConfig {
 	name: string;
@@ -52,15 +63,70 @@ const TOOLS: Record<string, ToolConfig> = {
 	},
 };
 
-// Check if a command exists in PATH by trying to run it
+// On POSIX, don't synchronously launch a second rg/fd for every search. Recheck PATH on each call.
 function commandExists(cmd: string): boolean {
-	try {
-		const result = spawnSync(cmd, ["--version"], { stdio: "pipe" });
-		// Check for ENOENT error (command not found)
-		return result.error === undefined || result.error === null;
-	} catch {
-		return false;
+	if (process.platform === "win32") return !spawnSync(cmd, ["--version"], { stdio: "ignore" }).error;
+	for (const dir of (process.env.PATH ?? "/usr/bin:/bin").split(delimiter)) {
+		const candidate = join(dir, cmd);
+		try {
+			if (!statSync(candidate, { throwIfNoEntry: false })?.isFile()) continue;
+			accessSync(candidate, constants.X_OK);
+			return true;
+		} catch {
+			// A later PATH entry may be executable.
+		}
 	}
+	return false;
+}
+
+/** Consume fd/rg output synchronously per line. Stop only once the caller has proved a limit was exceeded. */
+export function runSearch(
+	name: "fd" | "ripgrep",
+	executable: string,
+	args: string[],
+	cwd: string | undefined,
+	signal: AbortSignal | undefined,
+	onLine: (line: string) => "stop" | void,
+): Promise<{ code: number | null; stderr: string }> {
+	signal?.throwIfAborted();
+	return new Promise((resolve, reject) => {
+		const child = spawn(executable, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+		const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+		let stopped = false;
+		let stderr = "";
+		// spawn({ signal }) removes its listener on exit, which never fires on a failed spawn.
+		const stop = () => {
+			if (stopped) return;
+			stopped = true;
+			signal?.removeEventListener("abort", stop);
+			if (child.pid) child.kill();
+		};
+		const fail = (error: unknown) => {
+			reject(new Error(`Failed to run ${name}: ${error instanceof Error ? error.message : String(error)}`));
+			stop();
+		};
+		signal?.addEventListener("abort", stop, { once: true });
+		child.on("error", fail);
+		lines.on("error", fail);
+		child.stderr.on("error", fail);
+		child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+			stderr += chunk;
+		});
+		lines.on("line", (line) => {
+			if (stopped) return;
+			try {
+				if (onLine(line) === "stop") stop();
+			} catch (error) {
+				fail(error);
+			}
+		});
+		child.once("close", (code) => {
+			signal?.removeEventListener("abort", stop);
+			lines.close();
+			if (signal?.aborted) reject(new Error("Operation aborted"));
+			else resolve({ code: stopped ? 0 : code, stderr });
+		});
+	});
 }
 
 // Get the path to a tool (system-wide or in our tools dir)

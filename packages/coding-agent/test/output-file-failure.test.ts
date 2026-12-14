@@ -184,6 +184,33 @@ test("a huge line followed by blank lines retains its UTF-8 tail", async () => {
 	}
 });
 
+test("interactive bash retains the same tail and full log across chunk boundaries", async () => {
+	for (const input of [
+		["log abc\n".repeat(32000) + "real end", "\n"],
+		["x".repeat(DEFAULT_MAX_BYTES * 3), "b\n" + "c".repeat(DEFAULT_MAX_BYTES - 2) + "\n"],
+		["x", " ".repeat(DEFAULT_MAX_BYTES * 4), "\n\n"],
+	]) {
+		const operations: BashOperations = {
+			async exec(_command, _cwd, { onData }) {
+				for (const chunk of input) onData(Buffer.from(chunk));
+				return { exitCode: 0 };
+			},
+		};
+		const chunks: string[] = [];
+		const result = await executeBashWithOperations("log", scratch, operations, { onChunk: (s) => chunks.push(s) });
+		assert.ok(result.fullOutputPath);
+		try {
+			const log = input.join("");
+			assert.deepEqual(chunks, input);
+			assert.equal(result.output, truncateTail(log).content);
+			assert.equal(result.truncated, true);
+			assert.equal(readFileSync(result.fullOutputPath, "utf8"), log);
+		} finally {
+			rmSync(result.fullOutputPath, { force: true });
+		}
+	}
+});
+
 test("interactive bash keeps sanitized output after spill fails", async () => {
 	await withUnwritableTempDir(async () => {
 		const output = LONG_OUTPUT.replace(/\n/g, "\r\n") + "\x1b[32mfinish\x1b[0m\r\n";

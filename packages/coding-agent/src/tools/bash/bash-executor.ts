@@ -10,7 +10,7 @@ import { splitIncompleteAnsiSuffix, stripAnsi } from "../../utils/render/ansi.ts
 import { createOutputFileStream, type OutputFileStream } from "../../utils/storage/output-files.ts";
 import { sanitizeBinaryOutput } from "../../utils/process/shell.ts";
 import type { BashOperations } from "./bash.ts";
-import { DEFAULT_MAX_BYTES, truncateTail } from "../truncate.ts";
+import { DEFAULT_MAX_BYTES, sliceTail, truncateTail } from "../truncate.ts";
 
 // ============================================================================
 // Types
@@ -52,24 +52,17 @@ export async function executeBashWithOperations(
 	operations: BashOperations,
 	options?: BashExecutorOptions,
 ): Promise<BashResult> {
-	const outputChunks: string[] = [];
-	let outputBytes = 0;
-	let discardedOutput = false;
-	const maxOutputBytes = DEFAULT_MAX_BYTES * 2;
-
+	let retained = "";
+	let currentWindow = "";
 	let tempFile: OutputFileStream | undefined;
 	let totalBytes = 0;
 	// Output after the command ended (from processes it left running) is not part of its result.
 	let acceptingOutput = true;
 
 	const ensureTempFile = () => {
-		if (tempFile) {
-			return;
-		}
+		if (tempFile) return;
 		tempFile = createOutputFileStream("pi-bash", ".log");
-		for (const chunk of outputChunks) {
-			tempFile.write(chunk);
-		}
+		if (currentWindow) tempFile.write(currentWindow);
 	};
 
 	const decoder = new TextDecoder();
@@ -79,30 +72,25 @@ export async function executeBashWithOperations(
 	const appendText = (rawText: string) => {
 		// Sanitize: strip ANSI, replace binary garbage, normalize newlines
 		const text = sanitizeBinaryOutput(stripAnsi(rawText)).replace(/\r/g, "");
-		if (!text) {
-			return;
-		}
-
-		// Start writing to temp file if exceeds threshold
-		if (totalBytes > DEFAULT_MAX_BYTES) {
-			ensureTempFile();
-		}
-
+		if (!text) return;
+		if (totalBytes > DEFAULT_MAX_BYTES) ensureTempFile();
 		tempFile?.write(text);
 
-		// Keep rolling buffer
-		outputChunks.push(text);
-		outputBytes += text.length;
-		while (outputBytes > maxOutputBytes && outputChunks.length > 1) {
-			const removed = outputChunks.shift()!;
-			outputBytes -= removed.length;
-			discardedOutput = true;
+		// Rotate complete windows, not individual chunks: one chunk can contain the entire useful tail.
+		// Leave room for the final LF so the clipped first line can never look complete.
+		currentWindow += text;
+		if (currentWindow.length > DEFAULT_MAX_BYTES + 1) {
+			let tail = sliceTail(currentWindow, DEFAULT_MAX_BYTES * 2);
+			if (/^\s/.test(tail)) {
+				// truncateTail distinguishes long blank lines from text followed by blanks. Keep that
+				// distinction for the clipped line with a marker strictly outside the visible byte cap.
+				const before = retained + currentWindow.slice(0, currentWindow.length - tail.length);
+				if (/\S/.test(before.slice(before.lastIndexOf("\n") + 1))) tail = `...${tail}`;
+			}
+			retained = tail;
+			currentWindow = "";
 		}
-
-		// Stream to callback
-		if (options?.onChunk) {
-			options.onChunk(text);
-		}
+		options?.onChunk?.(text);
 	};
 
 	const onData = (data: Buffer) => {
@@ -113,12 +101,6 @@ export async function executeBashWithOperations(
 		const { complete, pending } = splitIncompleteAnsiSuffix(pendingAnsi + decoder.decode(data, { stream: true }));
 		pendingAnsi = pending;
 		appendText(complete);
-	};
-
-	const flushOutput = () => {
-		const rest = pendingAnsi + decoder.decode();
-		pendingAnsi = "";
-		appendText(rest);
 	};
 
 	let exitCode: number | null = null;
@@ -137,18 +119,13 @@ export async function executeBashWithOperations(
 	acceptingOutput = false;
 	const cancelled = options?.signal?.aborted ?? false;
 
-	flushOutput();
-	const fullOutput = outputChunks.join("");
-	const truncationResult = truncateTail(fullOutput);
-	if (truncationResult.truncated) {
-		ensureTempFile();
-	}
-	// A failed file is dropped: the result keeps the in-memory tail without a path.
+	appendText(pendingAnsi + decoder.decode());
+	const { content: output, truncated } = truncateTail(retained + currentWindow);
+	if (truncated) ensureTempFile();
 	const saved = await tempFile?.close();
-	const truncated = discardedOutput || truncationResult.truncated;
 
 	return {
-		output: truncationResult.truncated ? truncationResult.content : fullOutput,
+		output,
 		exitCode: cancelled ? undefined : (exitCode ?? undefined),
 		cancelled,
 		truncated,

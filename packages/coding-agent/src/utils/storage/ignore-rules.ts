@@ -1,15 +1,11 @@
-/**
- * Shared `.gitignore`-style rule handling for directory walkers.
- *
- * Both the package scanner and the skill scanner walk a tree with the same ignore library and the same
- * three ignore files, so the parsing lives here instead of twice.
- */
-import { existsSync, readFileSync } from "fs";
-import ignore from "ignore";
-import { join, relative } from "path";
-import { toPosixPath } from "./paths.ts";
+import { readFileSync } from "fs";
+import type ignore from "ignore";
+import { join } from "path";
+import { lazyModule } from "../lazy.ts";
+import type { DirEntry } from "./dir.ts";
 
-export const IGNORE_FILE_NAMES = [".gitignore", ".ignore", ".fdignore"];
+const loadIgnore = lazyModule<typeof ignore>("ignore", () => require("ignore"));
+const IGNORE_FILE_NAMES = [".gitignore", ".ignore", ".fdignore"];
 
 export type IgnoreMatcher = ReturnType<typeof ignore>;
 
@@ -19,44 +15,34 @@ export type IgnoreMatcher = ReturnType<typeof ignore>;
  */
 export function prefixIgnorePattern(line: string, prefix: string): string | null {
 	const trimmed = line.trim();
-	if (!trimmed) return null;
-	if (trimmed.startsWith("#") && !trimmed.startsWith("\\#")) return null;
-
-	let pattern = line;
-	let negated = false;
-
-	if (pattern.startsWith("!")) {
-		negated = true;
-		pattern = pattern.slice(1);
-	} else if (pattern.startsWith("\\!")) {
-		pattern = pattern.slice(1);
-	}
-
-	if (pattern.startsWith("/")) {
-		pattern = pattern.slice(1);
-	}
-
-	const prefixed = prefix ? `${prefix}${pattern}` : pattern;
-	return negated ? `!${prefixed}` : prefixed;
+	if (!trimmed || trimmed.startsWith("#")) return null;
+	const negated = line.startsWith("!");
+	let pattern = negated || line.startsWith("\\!") ? line.slice(1) : line;
+	if (pattern.startsWith("/")) pattern = pattern.slice(1);
+	return (negated ? "!" : "") + prefix + pattern;
 }
 
-/** Fold every ignore file between `rootDir` and `dir` into `ig`. */
-export function addIgnoreRules(ig: IgnoreMatcher, dir: string, rootDir: string): void {
-	const relativeDir = relative(rootDir, dir);
-	const prefix = relativeDir ? `${toPosixPath(relativeDir)}/` : "";
-
+/** Reuse the directory listing, preserving ignore-file precedence even when readdir order differs. */
+export function addIgnoreRules(
+	matcher: IgnoreMatcher | undefined,
+	dir: string,
+	prefix: string,
+	entries: DirEntry[],
+): IgnoreMatcher | undefined {
+	if (!entries.some((entry) => entry.name.startsWith("."))) return matcher;
 	for (const filename of IGNORE_FILE_NAMES) {
-		const ignorePath = join(dir, filename);
-		if (!existsSync(ignorePath)) continue;
+		// Probe the usual spelling on case-insensitive filesystems too.
+		if (!entries.some(({ name }) => name.length === filename.length && name.toLowerCase() === filename)) continue;
+		const createIgnore = loadIgnore();
 		try {
-			const content = readFileSync(ignorePath, "utf-8");
-			const patterns = content
+			const patterns = readFileSync(join(dir, filename), "utf-8")
 				.split(/\r?\n/)
 				.map((line) => prefixIgnorePattern(line, prefix))
 				.filter((line): line is string => Boolean(line));
-			if (patterns.length > 0) {
-				ig.add(patterns);
-			}
-		} catch {}
+			if (patterns.length) (matcher ??= createIgnore()).add(patterns);
+		} catch {
+			// Unreadable ignore files do not hide the directory's resources.
+		}
 	}
+	return matcher;
 }

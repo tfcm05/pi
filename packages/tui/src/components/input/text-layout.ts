@@ -2,9 +2,7 @@
  * Cursor-atomic text segments and word wrapping for the editor: paste markers stay single units, and
  * wrapping works on the same segments the cursor moves over.
  */
-import { cjkBreakRegex, getGraphemeSegmenter, isWhitespaceChar, visibleWidth } from "../../text/width.ts";
-
-const graphemeSegmenter = getGraphemeSegmenter();
+import { cjkBreakRegex, getGraphemeSegmenter, isPrintableAscii, isWhitespaceChar, visibleWidth } from "../../text/width.ts";
 
 /** Regex matching paste markers like `[paste #1 +123 lines]` or `[paste #2 1234 chars]`. */
 export const PASTE_MARKER_REGEX = /\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]/g;
@@ -17,6 +15,22 @@ export function isPasteMarker(segment: string): boolean {
 	return segment.length >= 10 && PASTE_MARKER_SINGLE.test(segment);
 }
 
+type PasteIds = Pick<ReadonlySet<number>, "size" | "has">;
+
+/** Look up one grapheme. Callers slice at the cursor to preserve that boundary after edits. */
+export function graphemeAt(text: string, index: number | "last" = 0, validIds?: PasteIds): Intl.SegmentData | undefined {
+	const position = index === "last" ? text.length - 1 : index;
+	if (!text || position >= text.length) return undefined;
+	// Printable ASCII neighbors rule out both a Unicode prefix and a trailing combining mark.
+	if (!validIds?.size && text[position] && isPrintableAscii(text.slice(Math.max(0, position - 1), position + 2))) {
+		return { segment: text[position], index: position, input: text };
+	}
+	const segments = segmentWithMarkers(text, getGraphemeSegmenter(), validIds);
+	if (!Array.isArray(segments)) return segments.containing(position);
+	if (index === "last") return segments.at(-1);
+	return segments.find((seg) => seg.index <= index && index < seg.index + seg.segment.length);
+}
+
 /**
  * A segmenter that wraps Intl.Segmenter and merges graphemes that fall
  * within paste markers into single atomic segments.  This makes cursor
@@ -27,10 +41,10 @@ export function isPasteMarker(segment: string): boolean {
 export function segmentWithMarkers(
 	text: string,
 	baseSegmenter: Intl.Segmenter,
-	validIds: Set<number>,
-): Iterable<Intl.SegmentData> {
+	validIds?: PasteIds,
+): Intl.Segments | Intl.SegmentData[] {
 	// Fast path: no paste markers in the text or no valid IDs.
-	if (validIds.size === 0 || !text.includes("[paste #")) {
+	if (!validIds?.size || !text.includes("[paste #")) {
 		return baseSegmenter.segment(text);
 	}
 
@@ -88,59 +102,54 @@ export interface TextChunk {
 	endIndex: number;
 }
 
-/**
- * Split a line into word-wrapped chunks.
- * Wraps at word boundaries when possible, falling back to character-level
- * wrapping for words longer than the available width.
- *
- * @param line - The text line to wrap
- * @param maxWidth - Maximum visible width per chunk
- * @param preSegmented - Optional pre-segmented graphemes (e.g. with paste-marker awareness).
- *                       When omitted the default Intl.Segmenter is used.
- * @returns Array of chunks with text and position information
- */
-export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl.SegmentData[]): TextChunk[] {
-	if (!line || maxWidth <= 0) {
-		return [{ text: "", startIndex: 0, endIndex: 0 }];
+/** Wrap at word boundaries when possible. Pre-segmented text may include atomic paste markers. */
+export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Iterable<Intl.SegmentData>): TextChunk[] {
+	if (!line || maxWidth <= 0) return [{ text: "", startIndex: 0, endIndex: 0 }];
+
+	const chunks: TextChunk[] = [];
+	let chunkStart = 0;
+	if (!preSegmented && Number.isInteger(maxWidth) && isPrintableAscii(line)) {
+		// One cell per character. Backtrack only to the end of a run of spaces, never into it.
+		while (chunkStart + maxWidth < line.length) {
+			const limit = chunkStart + maxWidth;
+			let end = limit;
+			while (end > chunkStart && (line[end - 1] !== " " || line[end] === " ")) end--;
+			if (end === chunkStart) end = limit;
+			chunks.push({ text: line.slice(chunkStart, end), startIndex: chunkStart, endIndex: end });
+			chunkStart = end;
+		}
+		chunks.push({ text: line.slice(chunkStart), startIndex: chunkStart, endIndex: line.length });
+		return chunks;
 	}
 
-	const lineWidth = visibleWidth(line);
-	if (lineWidth <= maxWidth) {
+	// Only normalized controls and custom segments can differ from the sum of the grapheme widths.
+	if ((preSegmented || line.includes("\x1b") || line.includes("\t")) && visibleWidth(line) <= maxWidth) {
 		return [{ text: line, startIndex: 0, endIndex: line.length }];
 	}
 
-	const chunks: TextChunk[] = [];
-	const segments = preSegmented ?? [...graphemeSegmenter.segment(line)];
-
 	let currentWidth = 0;
-	let chunkStart = 0;
-
-	// Wrap opportunity: the position after the last whitespace before a non-whitespace
-	// grapheme, i.e. where a line break is allowed.
 	let wrapOppIndex = -1;
 	let wrapOppWidth = 0;
-
-	for (let i = 0; i < segments.length; i++) {
-		const seg = segments[i]!;
-		const grapheme = seg.segment;
+	let previous: "start" | "space" | "cjk" | "text" = "start";
+	for (const { segment: grapheme, index: charIndex } of preSegmented ?? getGraphemeSegmenter().segment(line)) {
 		const gWidth = visibleWidth(grapheme);
-		const charIndex = seg.index;
-		const isWs = !isPasteMarker(grapheme) && isWhitespaceChar(grapheme);
-
-		// Overflow check before advancing.
+		const marker = isPasteMarker(grapheme);
+		const isWs = !marker && isWhitespaceChar(grapheme);
+		const isCjk = !marker && cjkBreakRegex.test(grapheme);
+		// Check the boundary before this grapheme so we can consume the segmenter in one pass.
+		// A marker can follow a space break, but its internal spaces preclude a CJK break before it.
+		if (!isWs && previous !== "start" && (previous === "space" || (!marker && (previous === "cjk" || isCjk)))) {
+			wrapOppIndex = charIndex;
+			wrapOppWidth = currentWidth;
+		}
 		if (currentWidth + gWidth > maxWidth) {
 			if (wrapOppIndex >= 0 && currentWidth - wrapOppWidth + gWidth <= maxWidth) {
-				// Backtrack to last wrap opportunity (the remaining content
-				// plus the current grapheme still fits within maxWidth).
+				// Backtrack only when the remainder plus this grapheme still fits.
 				chunks.push({ text: line.slice(chunkStart, wrapOppIndex), startIndex: chunkStart, endIndex: wrapOppIndex });
 				chunkStart = wrapOppIndex;
 				currentWidth -= wrapOppWidth;
 			} else if (chunkStart < charIndex) {
-				// No viable wrap opportunity: force-break at current position.
-				// This also handles the case where backtracking to a word
-				// boundary wouldn't help because the remaining content plus
-				// the current grapheme (e.g. a wide character) still exceeds
-				// maxWidth.
+				// No viable break point: wrap at the current grapheme.
 				chunks.push({ text: line.slice(chunkStart, charIndex), startIndex: chunkStart, endIndex: charIndex });
 				chunkStart = charIndex;
 				currentWidth = 0;
@@ -149,18 +158,12 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 		}
 
 		if (gWidth > maxWidth) {
-			// A paste marker is one segment but several graphemes, so it can still be split visually:
-			// re-wrap it at grapheme granularity. The segment stays logically atomic for cursor
-			// movement / editing — the split is purely visual for word-wrap layout.
-			//
-			// Anything else here is a single grapheme (a CJK character or emoji with one column to
-			// spare) that cannot be narrowed any further. It gets a line of its own; recursing on it
-			// would call this branch with the same input forever.
-			if (!isPasteMarker(grapheme)) {
+			// Split oversized markers visually, but a single wide grapheme needs a row of its own.
+			previous = "start";
+			if (!marker) {
 				chunks.push({ text: grapheme, startIndex: charIndex, endIndex: charIndex + grapheme.length });
 				chunkStart = charIndex + grapheme.length;
 				currentWidth = 0;
-				wrapOppIndex = -1;
 				continue;
 			}
 			const subChunks = wordWrapLine(grapheme, maxWidth);
@@ -171,29 +174,11 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 			const last = subChunks[subChunks.length - 1]!;
 			chunkStart = charIndex + last.startIndex;
 			currentWidth = visibleWidth(last.text);
-			wrapOppIndex = -1;
 			continue;
 		}
 
-		// Advance.
 		currentWidth += gWidth;
-
-		// Record wrap opportunity: whitespace followed by non-whitespace
-		// (multiple spaces join; the break point is after the last space),
-		// or at a boundary where either side is CJK (CJK allows breaking
-		// between any adjacent characters).
-		const next = segments[i + 1];
-		if (isWs && next && (isPasteMarker(next.segment) || !isWhitespaceChar(next.segment))) {
-			wrapOppIndex = next.index;
-			wrapOppWidth = currentWidth;
-		} else if (!isWs && next && !isWhitespaceChar(next.segment)) {
-			const isCjk = !isPasteMarker(grapheme) && cjkBreakRegex.test(grapheme);
-			const nextIsCjk = !isPasteMarker(next.segment) && cjkBreakRegex.test(next.segment);
-			if (isCjk || nextIsCjk) {
-				wrapOppIndex = next.index;
-				wrapOppWidth = currentWidth;
-			}
-		}
+		previous = isWs ? "space" : isCjk ? "cjk" : "text";
 	}
 
 	// Push final chunk. A grapheme that had to take a line of its own can end the line exactly.
@@ -203,5 +188,3 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 
 	return chunks;
 }
-
-// Kitty CSI-u sequences for printable keys, including optional shifted/base codepoints.

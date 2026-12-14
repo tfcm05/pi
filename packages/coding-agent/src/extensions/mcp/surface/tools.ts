@@ -22,7 +22,7 @@ import {
 	normalizeMcpInputSchema,
 	toLlmContent,
 } from "pi-mcp";
-import { Container, Spacer, Text } from "pi-tui/dist/runtime.js";
+import { Container } from "pi-tui/dist/runtime.js";
 import type { TSchema } from "typebox";
 import type {
 	ToolAnnotations,
@@ -32,10 +32,13 @@ import type {
 	ToolRenderers,
 } from "../../../core/extensions/contract/types.ts";
 import { READ_MCP_RESOURCE_TOOL } from "../../../shared/view/mcp-servers.ts";
-import { formatToolCallWithArgs, getTextOutput, moreLinesHint, replaceTabs } from "../../../tools/renderers/render-utils.ts";
+import {
+	appendToolOutput,
+	formatToolCallWithArgs,
+	getTextOutput,
+	renderToolText,
+} from "../../../tools/renderers/render-utils.ts";
 import { formatSize } from "../../../tools/truncate.ts";
-import { keyHint } from "../../../ui-kit/keybinding-hints.ts";
-import { VisualLinePreview } from "../../../ui-kit/visual-truncate.ts";
 import { writeOutputFile } from "../../../utils/storage/output-files.ts";
 import type { McpExposure } from "../config.ts";
 import { textOf as textOfBlocks } from "../../../shared/text-content.ts";
@@ -48,8 +51,6 @@ export function toToolExposure(exposure: McpExposure): ToolExposure {
 	return exposure === "codemode" ? "deferred" : exposure;
 }
 
-/** Visual (wrapped) result lines shown before the output is expanded. */
-const OUTPUT_PREVIEW_LINES = 5;
 /** Tool that reads the resources named by resource links. */
 export { READ_MCP_RESOURCE_TOOL };
 
@@ -286,36 +287,16 @@ export function createMcpToolDefinition(options: {
 export function createMcpToolRenderers(label: string): ToolRenderers {
 	return {
 		renderCall(args, theme, context) {
-			const component = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			component.setText(formatToolCallWithArgs(label, args, theme, context.expanded));
-			return component;
+			return renderToolText(context, formatToolCallWithArgs(label, args, theme, context.expanded));
 		},
 		renderResult(result, options, theme, context) {
 			const component = (context.lastComponent as Container | undefined) ?? new Container();
 			component.clear();
-			const output = getTextOutput(result, context.showImages).trim();
-			if (!output) return component;
-			const color = context.isError ? "error" : "toolOutput";
-			const styled = replaceTabs(output)
-				.split("\n")
-				.map((line) => theme.fg(color, line))
-				.join("\n");
-			component.addChild(new Spacer(1));
-			if (options.expanded) {
-				component.addChild(new Text(styled, 0, 0));
-			} else {
-				// Limit wrapped lines, not logical ones: MCP results are often one long JSON line.
-				component.addChild(
-					new VisualLinePreview({
-						text: styled,
-						maxVisualLines: OUTPUT_PREVIEW_LINES,
-						keep: "start",
-						formatHint: (hidden) => moreLinesHint(hidden, theme),
-					}),
-				);
-				const fullOutputPath = (result.details as McpToolDetails | undefined)?.fullOutputPath;
-				if (fullOutputPath) component.addChild(new Text(theme.fg("muted", `Full output: ${fullOutputPath}`), 0, 0));
-			}
+			appendToolOutput(component, getTextOutput(result, context.showImages).trim(), theme, {
+				expanded: options.expanded,
+				isError: context.isError,
+				fullOutputPath: (result.details as McpToolDetails | undefined)?.fullOutputPath,
+			});
 			return component;
 		},
 	};

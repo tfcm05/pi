@@ -1,5 +1,5 @@
 import { Key, type KeyId } from "pi-tui/dist/runtime.js";
-import { type TSchemaOptions, Type } from "typebox";
+import * as Type from "typebox";
 
 const modifiers = ["ctrl", "shift", "alt", "super"] as const;
 const baseKeyPattern = `(?:[a-z0-9]|${Object.values(Key)
@@ -14,7 +14,7 @@ export const KeyIdSchema = Type.Unsafe<KeyId>(
 	}),
 );
 
-export function keybindingValueSchema(options?: TSchemaOptions) {
+export function keybindingValueSchema(options?: Type.TSchemaOptions) {
 	return Type.Union([KeyIdSchema, Type.Array(KeyIdSchema)], options);
 }
 

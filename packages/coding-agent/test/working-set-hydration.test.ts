@@ -3,13 +3,14 @@
  * are recovered by seeking into the file through a sidecar offset index.
  */
 import assert from "node:assert/strict";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { SessionManager } from "../src/persistence/session-manager.ts";
 import { createRecallToolDefinition } from "../src/tools/recall.ts";
-import { buildContextEntries } from "../src/persistence/session-context-entries.ts";
+import { buildContextEntries, stripColdEntry } from "../src/persistence/session-context-entries.ts";
 import {
 	loadEntriesFromFile,
 	loadWorkingSetFromFile,
@@ -211,6 +212,37 @@ test("batched reads preserve sparse order, UTF-8 boundaries and complete rows be
 	});
 });
 
+test("sparse reads bridge small gaps without pulling large outputs into the batch", (t) => {
+	inTempDir((dir) => {
+		const path = join(dir, "sparse.jsonl");
+		const rows = ["one", "二", "x".repeat(20000), "four", "five"].map((name) => ({ type: "session_info", name }));
+		// One small gap, one large gap before a larger row, then a small gap larger than the last row.
+		const gaps = ["", "\nignored\n", `\n${"x".repeat(16384)}\n`, "\n", `\n${"y".repeat(100)}\n`];
+		let text = "";
+		const locations = rows.map((row, i) => {
+			text += gaps[i];
+			const offset = Buffer.byteLength(text);
+			const json = JSON.stringify(row);
+			text += json;
+			return { offset, length: Buffer.byteLength(json) };
+		});
+		writeFileSync(path, text);
+		const reads = t.mock.method(fs, "readSync");
+		syncBuiltinESMExports();
+		try {
+			assert.deepEqual(readEntriesAtLocations(path, locations), rows);
+			assert.deepEqual(reads.mock.calls.map((call) => call.result), [
+				locations[0].length + gaps[1].length + locations[1].length,
+				locations[2].length + gaps[3].length + locations[3].length,
+				locations[4].length,
+			]);
+		} finally {
+			reads.mock.restore();
+			syncBuiltinESMExports();
+		}
+	});
+});
+
 test("a corrupt index fails closed instead of surfacing empty bodies", () => {
 	inTempDir((dir) => {
 		const fixture = buildFixture(dir);
@@ -304,12 +336,7 @@ test("recall hydrates a released cold stub before search or expand", async () =>
 		const stub = sm.getEntries()[0];
 		assert.ok(stub && !hasContent(stub), "the first pre-compaction entry starts as a cold stub");
 
-		const tool = createRecallToolDefinition({
-			getEntries: () => sm.getEntries(),
-			hydrateEntry: (id) => sm.getEntry(id),
-			hydrateAll: () => sm.hydrateAll("recall"),
-			getCwd: () => dir,
-		});
+		const tool = createRecallToolDefinition(sm);
 
 		const expanded = recallText(await tool.execute("expand-cold", { expand: [0] }, undefined, undefined, { cwd: dir }));
 		assert.match(expanded, /^#0 \[user\] /, expanded);
@@ -322,4 +349,113 @@ test("recall hydrates a released cold stub before search or expand", async () =>
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+function coldRecall(t: TestContext, branched = false) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-recall-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const path = buildFixture(dir);
+	const [header, ...rows] = loadEntriesFromFile(path);
+	const entries = rows.filter((entry) => entry.type !== "session");
+	if (branched) {
+		// #0..7 and #48..79 are on the active path. Only the abandoned branch named a file.
+		entries[48].parentId = entries[7].id;
+		const call = entries[15];
+		assert.equal(call.type, "message");
+		assert.equal(call.message.role, "assistant");
+		call.message.content = [{ type: "toolCall", id: "r", name: "read", arguments: { path: "other.ts" } }];
+		writeFileSync(path, [header, ...entries].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+	}
+	loadWorkingSetFromFile(path);
+	const manager = SessionManager.open(path, dir);
+	const tool = createRecallToolDefinition(manager);
+	const run = async (params: Parameters<typeof tool.execute>[1]) =>
+		recallText(await tool.execute("recall", params, undefined, undefined, { cwd: dir }));
+	const cold = manager.getColdEntryIds();
+	assert.equal(cold.size, 80);
+	return { manager, entries, run, cold };
+}
+
+test("recall pages a cold range without changing its visibility to history readers", async (t) => {
+	const { manager, entries, run, cold } = coldRecall(t);
+	const held = manager.getBranch();
+	const projection = manager.buildSessionProjection();
+	const page = await run({ range: [5, 69], page: 3 });
+	assert.match(page, /page 3\/4 \(65 entries\):\n\n#45 \[assistant\] pre-assistant-22 /);
+	assert.equal(cold.size, 60);
+	assert.equal(await run({ range: [5, 69], page: 3 }), page);
+	assert.equal(cold.size, 60);
+	assert.equal(manager.buildSessionProjection(), projection);
+	assert.deepEqual(manager.getBranch().slice(5, 70), entries.slice(5, 70));
+	assert.equal(cold.size, 15);
+	assert.ok(!hasContent(held[45]), "never patch a previously returned array");
+	assert.ok(cold.has(entries[4].id) && cold.has(entries[70].id));
+});
+
+test("recall counts sparse pages before reading and falls back only for an empty span", async (t) => {
+	const { run, cold, entries } = coldRecall(t, true);
+	assert.match(await run({ range: [0, 79], page: 3 }), /outside 1-2/);
+	assert.equal(cold.size, 80);
+	assert.match(await run({ range: [0, 79], page: 2 }), /#60 \[user\] pre-user-30 /);
+	assert.equal(cold.size, 60);
+	assert.match(await run({ range: [8, 47], page: 2 }), /Nothing on this conversation path[\s\S]*#28 \[user\] pre-user-14 /);
+	assert.equal(cold.size, 40);
+	assert.ok(cold.has(entries[15].id));
+	assert.match(await run({ mode: "touched" }), /other\.ts +#15 \(read\)/);
+	assert.ok(cold.has(entries[14].id));
+});
+
+test("recall keeps an invalid page lazy until the extension asks for its original span", async (t) => {
+	const { manager, entries, run, cold } = coldRecall(t, true);
+	assert.match(await run({ range: [8, 47], scope: "all", page: 9 }), /outside 1-2/);
+	assert.equal(cold.size, 80);
+	assert.deepEqual(manager.getChildren(entries[14].id), [entries[15]]);
+	assert.equal(cold.size, 79);
+	assert.deepEqual(manager.getEntries().slice(8, 48), entries.slice(8, 48));
+	assert.equal(cold.size, 40);
+});
+
+test("a partial range never exposes the next branch call to touched", async (t) => {
+	const { run, cold, entries } = coldRecall(t, true);
+	// A direct tool invocation can bypass the integer normalization in prepareArguments.
+	await run({ range: [0, 14.5] });
+	assert.match(await run({ mode: "touched" }), /No tool call/);
+	assert.ok(cold.has(entries[15].id));
+	await run({ range: [0, 15] });
+	assert.match(await run({ mode: "touched" }), /other\.ts +#15 \(read\)/);
+});
+
+test("a lineage search keeps other branches cold, but preserves file references and full history", async (t) => {
+	const { manager, entries, run, cold } = coldRecall(t, true);
+	assert.match(await run({ query: "pre-user-29" }), /#58 \[user\] pre-user-29 /);
+	assert.equal(cold.size, 40);
+	assert.match(await run({ query: "pre-assistant-3" }), /#7 \[assistant\] pre-assistant-3 /);
+	assert.equal(cold.size, 40);
+	assert.match(await run({ mode: "touched" }), /other\.ts +#15 \(read\)/);
+	assert.equal(cold.size, 20);
+	assert.deepEqual(manager.getEntries(), entries);
+	assert.equal(cold.size, 0);
+});
+
+test("search widens with fresh bodies, including after an earlier hit and with no selected leaf", async (t) => {
+	const { manager, run, cold } = coldRecall(t, true);
+	await run({ query: "kept-user" });
+	assert.equal(cold.size, 40);
+	const wide = await run({ query: "pre-user-11" });
+	assert.match(wide, /Nothing on this conversation path[\s\S]*#22 \[user\] pre-user-11 /);
+	assert.equal(cold.size, 0);
+	const second = SessionManager.open(manager.getSessionFile()!);
+	second.resetLeaf();
+	const tool = createRecallToolDefinition(second);
+	const result = await tool.execute("empty", { query: "pre-user-11" }, undefined, undefined, { cwd: second.getCwd() });
+	assert.equal(recallText(result), wide);
+});
+
+test("a later cut strips deferred recall history with the original metadata", async (t) => {
+	const { manager, entries, run, cold } = coldRecall(t, true);
+	await run({ range: [8, 47], scope: "all" });
+	assert.equal(cold.size, 60);
+	manager.appendCompaction("next cut", null, 1000);
+	assert.deepEqual(manager.getEntries().slice(8, 48), entries.slice(8, 48).map(stripColdEntry));
+	assert.ok(cold.has(entries[35].id));
 });

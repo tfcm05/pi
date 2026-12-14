@@ -1,46 +1,43 @@
 /**
  * Search over a whole session: an entry matches if its text matches, ranked by
  * BM25 when the query reads as words and taken in order when it reads as a
- * pattern. Also aggregates the files a session touched.
+ * pattern. Keep file positions through ranking; only the requested page needs snippets.
  *
  * Ported from pi-vcc (MIT), whose numbering this fork shares: a hit carries the
  * position of its entry, so a search result can be read back directly.
  */
 
-import type { RecallCorpus, RecallEntry } from "./recall-entries.ts";
-import { namedFiles } from "./recall-entries.ts";
+import type { SessionEntry } from "../shared/schema/session-entry.ts";
 import { escapeRegex } from "../utils/render/text.ts";
+import { entryFiles, entryRole, searchText } from "./recall-entries.ts";
 
-/** A search hit: the entry plus why it matched. */
-export interface SearchHit extends RecallEntry {
-	/** Lines around the first match. */
-	snippet?: string;
-	/** How many query terms matched. */
-	matchCount?: number;
-}
-
-/** A search result, with what it takes to report truncation honestly. */
 export interface SearchResult {
-	hits: SearchHit[];
-	/** Matches found before the cap; may exceed `hits.length`. */
+	indices: number[];
 	totalBeforeCap: number;
-	truncated: boolean;
+	pattern: RegExp;
 }
 
-/** One file named by one entry. */
-interface FileTouch {
-	index: number;
-	toolName: string;
-	/** False when the call names the file but carries no content to read. */
-	drillable?: false;
+// Session entries are append-only. A hydrate, cut or reload replaces the object, even for the same id.
+// Never cache a position, scope, query result or a flattened copy of the role + text + paths string.
+interface SearchDocument {
+	role: string;
+	text: string;
+	paths: string;
+	words?: number;
 }
 
-/** One path across a session, with every entry that named it. */
-export interface TouchedFile {
-	path: string;
-	entries: FileTouch[];
-}
+const documents = new WeakMap<SessionEntry, SearchDocument>();
 
+const searchDocument = (entry: SessionEntry): SearchDocument => {
+	let doc = documents.get(entry);
+	if (!doc) {
+		doc = { role: entryRole(entry), text: searchText(entry), paths: entryFiles(entry).join(" ") };
+		documents.set(entry, doc);
+	}
+	return doc;
+};
+
+const documentText = (doc: SearchDocument) => `${doc.role} ${doc.text} ${doc.paths}`;
 
 /** Quantifier starting at `i`, if any. Only unbounded forms can backtrack forever. */
 const quantifierAt = (pattern: string, i: number): { len: number; unbounded: boolean } => {
@@ -98,12 +95,12 @@ const hasNestedQuantifier = (pattern: string): boolean => {
 };
 
 /** Compile the pattern, or the literal text when it is not a usable regex. */
-const safeRegex = (pattern: string): RegExp => {
-	if (hasNestedQuantifier(pattern)) return new RegExp(escapeRegex(pattern), "i");
+const safeRegex = (pattern: string, flags: "i" | "gi" = "i"): RegExp => {
+	if (hasNestedQuantifier(pattern)) return new RegExp(escapeRegex(pattern), flags);
 	try {
-		return new RegExp(pattern, "i");
+		return new RegExp(pattern, flags);
 	} catch {
-		return new RegExp(escapeRegex(pattern), "i");
+		return new RegExp(escapeRegex(pattern), flags);
 	}
 };
 
@@ -135,8 +132,6 @@ const startBudget = (): (() => void) => {
  */
 const looksLikeRegex = (query: string): boolean => /[|*+?{}()[\]\\^$.]/.test(query.replace(/[.!?]+$/, ""));
 
-const snippetRegex = (terms: string[]): RegExp => new RegExp(terms.map((t) => safeRegex(t).source).join("|"), "i");
-
 const STOPWORDS = new Set([
 	"the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
 	"have", "has", "had", "do", "does", "did", "will", "would", "could",
@@ -159,63 +154,20 @@ const filterStopwords = (terms: string[]): string[] => {
 const BM25_K = 1.2;
 const BM25_B = 0.75;
 
-/** One query term, compiled once per search. */
-interface Term {
-	term: string;
-	re: RegExp;
-	global: RegExp;
-}
-
-const compileTerms = (terms: string[]): Term[] =>
-	terms.map((term) => {
-		const re = safeRegex(term);
-		return { term, re, global: new RegExp(re.source, "gi") };
-	});
-
-const termFreq = (text: string, term: Term): number => text.match(term.global)?.length ?? 0;
-
-const wordCount = (doc: string): number => doc.split(/\s+/).length;
-
-interface BM25Context {
-	n: number;
-	avgDl: number;
-	df: Map<string, number>;
-	matched: Term[][];
-}
-
-const buildBM25Context = (docs: string[], docLens: number[], terms: Term[], checkBudget: () => void): BM25Context => {
-	const df = new Map<string, number>();
-	const matched: Term[][] = [];
-	let totalLen = 0;
-
-	for (let i = 0; i < docs.length; i++) {
-		checkBudget();
-		totalLen += docLens[i];
-		const here: Term[] = [];
-		for (const term of terms) {
-			if (term.re.test(docs[i])) {
-				df.set(term.term, (df.get(term.term) ?? 0) + 1);
-				here.push(term);
-			}
-		}
-		matched.push(here);
-	}
-
-	return { n: docs.length, avgDl: totalLen / Math.max(docs.length, 1), df, matched };
+/** Equivalent to split(/\s+/).length, including the empty fields at the ends. */
+const wordCount = (doc: string): number => {
+	const spaces = /\s+/g;
+	let count = 1;
+	while (spaces.test(doc)) count++;
+	return count;
 };
 
-const bm25Score = (doc: string, dl: number, terms: Term[], ctx: BM25Context): number => {
-	let score = 0;
-	for (const term of terms) {
-		const tf = termFreq(doc, term);
-		if (tf === 0) continue;
-		const docFreq = ctx.df.get(term.term) ?? 0;
-		const idf = Math.log((ctx.n - docFreq + 0.5) / (docFreq + 0.5) + 1);
-		const tfNorm = (tf * (BM25_K + 1)) / (tf + BM25_K * (1 - BM25_B + BM25_B * dl / ctx.avgDl));
-		score += idf * tfNorm;
-	}
-	return score;
-};
+interface ScoredEntry {
+	index: number;
+	doc: SearchDocument;
+	matches: { term: string; tf: number }[];
+	score: number;
+}
 
 /** Longest line kept whole in a snippet. */
 const SNIPPET_LINE_CHARS = 300;
@@ -228,8 +180,8 @@ const clipLine = (line: string, at: number): string => {
 };
 
 /** Lines around the first match, a couple of lines each side. */
-const lineSnippet = (text: string, regex: RegExp, contextLines = 2): string | undefined => {
-	const lines = text.split("\n");
+export const lineSnippet = (entry: SessionEntry, regex: RegExp, contextLines = 2): string | undefined => {
+	const lines = searchDocument(entry).text.split("\n");
 	let matchIdx = -1;
 	let matchAt = 0;
 	for (let i = 0; i < lines.length; i++) {
@@ -264,95 +216,93 @@ const BM25_RELATIVE_FLOOR = 0.2;
 /** Hard cap on reported matches, so paging stays bounded however broad the query. */
 const SEARCH_RESULT_CAP = 50;
 
-const applyRelativeFloor = <T extends { score: number }>(scored: T[], floor: number): T[] => {
-	if (scored.length === 0) return scored;
-	const topScore = scored[0].score;
-	if (topScore <= 0) return scored;
-	return scored.filter((s) => s.score >= topScore * floor);
-};
-
-const capHits = (hits: SearchHit[], cap: number): SearchResult => {
-	const totalBeforeCap = hits.length;
-	const capped = totalBeforeCap > cap ? hits.slice(0, cap) : hits;
-	return { hits: capped, totalBeforeCap, truncated: capped.length < totalBeforeCap };
-};
-
-/**
- * Search the corpus. A query with pattern characters is tried as one pattern
- * first; when that matches nothing it falls back to words, so a stray `?` in a
- * sentence cannot silently lose the answer.
- */
-export const searchEntries = (corpus: RecallCorpus, query: string | undefined): SearchResult => {
-	if (!query?.trim()) {
-		return { hits: corpus.rendered, totalBeforeCap: corpus.rendered.length, truncated: false };
-	}
-
-	const rawQuery = query.trim();
+/** Search the lineage minus skipped entries. Previous misses count for BM25 but need no rematching. */
+export const searchEntries = (
+	entries: readonly SessionEntry[],
+	query: string,
+	lineage?: ReadonlySet<number>,
+	skip?: ReadonlySet<number>,
+	missed?: (index: number) => boolean,
+): SearchResult => {
 	const checkBudget = startBudget();
-	const docs = corpus.rendered.map((entry) => {
-		const files = entry.files?.join(" ") ?? "";
-		return `${entry.role} ${entry.text} ${files}`;
-	});
-
-	if (looksLikeRegex(rawQuery)) {
-		const regex = safeRegex(rawQuery);
-		const hits: SearchHit[] = [];
-		for (let i = 0; i < docs.length; i++) {
-			checkBudget();
-			if (!regex.test(docs[i])) continue;
-			hits.push({ ...corpus.rendered[i], snippet: lineSnippet(corpus.rendered[i].text, regex), matchCount: 1 });
-		}
-		if (hits.length > 0) return capHits(hits, SEARCH_RESULT_CAP);
-	}
-
-	const terms = filterStopwords(rawQuery.split(/\s+/));
-	const snipRe = snippetRegex(terms);
-	const compiled = compileTerms(terms);
-	const docLens = docs.map(wordCount);
-	const ctx = buildBM25Context(docs, docLens, compiled, checkBudget);
-
-	const scored: { hit: SearchHit; score: number }[] = [];
-	for (let i = 0; i < docs.length; i++) {
+	const include = (index: number) => (!lineage || lineage.has(index)) && !skip?.has(index);
+	const candidate = (index: number) => {
+		if (!include(index) || missed?.(index)) return;
 		checkBudget();
-		const here = ctx.matched[i];
-		if (here.length === 0) continue;
-		// Terms the entry does not contain add nothing, so scoring the matched ones gives the same sum.
-		scored.push({
-			hit: {
-				...corpus.rendered[i],
-				snippet: lineSnippet(corpus.rendered[i].text, snipRe),
-				matchCount: here.length,
-			},
-			score: bm25Score(docs[i], docLens[i], here, ctx),
-		});
+		return searchDocument(entries[index]);
+	};
+
+	if (looksLikeRegex(query)) {
+		const pattern = safeRegex(query);
+		const indices: number[] = [];
+		let totalBeforeCap = 0;
+		for (let index = 0; index < entries.length; index++) {
+			const doc = candidate(index);
+			if (!doc || !pattern.test(documentText(doc))) continue;
+			totalBeforeCap++;
+			if (indices.length < SEARCH_RESULT_CAP) indices.push(index);
+		}
+		// A single term would just retry the very same regex with the global flag.
+		if (totalBeforeCap || !/\s/.test(query)) return { indices, totalBeforeCap, pattern };
 	}
 
-	scored.sort((a, b) => b.score - a.score);
-	// Gate on distinct terms: "auth auth" is one term repeated, not a multi-term query.
-	const effectiveTermCount = new Set(terms.map((term) => term.toLowerCase())).size;
-	const floored = effectiveTermCount >= 2 ? applyRelativeFloor(scored, BM25_RELATIVE_FLOOR) : scored;
-	return capHits(
-		floored.map((s) => s.hit),
-		SEARCH_RESULT_CAP,
-	);
-};
+	const terms = filterStopwords(query.split(/\s+/)).map((term) => ({ term, re: safeRegex(term, "gi") }));
+	const pattern = new RegExp(terms.map(({ re }) => re.source).join("|"), "i");
+	const df = new Map<string, number>();
+	const scored: ScoredEntry[] = [];
+	let count = 0;
+	let totalLength = 0;
+	const countDocument = (doc: SearchDocument, text?: string) => {
+		doc.words ??= wordCount(text ?? documentText(doc));
+		totalLength += doc.words;
+		count++;
+	};
+	for (let index = 0; index < entries.length; index++) {
+		const doc = candidate(index);
+		if (!doc) continue;
+		const text = documentText(doc);
+		// Once two hits need ranking, count the rest of this scope as we go.
+		if (!missed && scored.length >= 2) countDocument(doc, text);
+		// Keep frequencies only for hits, not another copy of every document or a term matrix.
+		let hit: ScoredEntry | undefined;
+		for (const { term, re } of terms) {
+			const tf = text.match(re)?.length;
+			if (!tf) continue;
+			df.set(term, (df.get(term) ?? 0) + 1);
+			hit ??= { index, doc, matches: [], score: 0 };
+			hit.matches.push({ term, tf });
+		}
+		if (hit) scored.push(hit);
+	}
+	if (scored.length < 2) return { indices: scored.map((hit) => hit.index), totalBeforeCap: scored.length, pattern };
 
-/** Aggregate the files a session named, in the order the entries are stored. */
-export const getTouchedFiles = (corpus: RecallCorpus): TouchedFile[] => {
-	const map = new Map<string, TouchedFile>();
-	for (let index = 0; index < corpus.entries.length; index++) {
-		for (const file of namedFiles(corpus.entries[index])) {
-			let touched = map.get(file.path);
-			if (!touched) {
-				touched = { path: file.path, entries: [] };
-				map.set(file.path, touched);
-			}
-			touched.entries.push({
-				index,
-				toolName: file.toolName,
-				...(!file.drillable && { drillable: false as const }),
-			});
+	// Backfill through the second hit. A widened search needs the full scope, including earlier misses.
+	const end = missed ? entries.length : scored[1].index + 1;
+	for (let i = 0; i < end; i++) {
+		if (!include(i)) continue;
+		checkBudget();
+		countDocument(searchDocument(entries[i]));
+	}
+	const avgDl = totalLength / count;
+	const idf = new Map<string, number>();
+	for (const [term, freq] of df) idf.set(term, Math.log((count - freq + 0.5) / (freq + 0.5) + 1));
+	for (const hit of scored) {
+		checkBudget();
+		const norm = BM25_K * (1 - BM25_B + BM25_B * hit.doc.words! / avgDl);
+		for (const { term, tf } of hit.matches) {
+			hit.score += idf.get(term)! * ((tf * (BM25_K + 1)) / (tf + norm));
 		}
 	}
-	return [...map.values()];
+	scored.sort((a, b) => b.score - a.score);
+	// "auth auth" is one term repeated, not a multi-term query.
+	const distinct = new Set(terms.map(({ term }) => term.toLowerCase())).size;
+	const floor = distinct >= 2 && scored[0]?.score > 0 ? scored[0].score * BM25_RELATIVE_FLOOR : -Infinity;
+	const indices: number[] = [];
+	let totalBeforeCap = 0;
+	for (const hit of scored) {
+		if (hit.score < floor) break;
+		totalBeforeCap++;
+		if (indices.length < SEARCH_RESULT_CAP) indices.push(hit.index);
+	}
+	return { indices, totalBeforeCap, pattern };
 };

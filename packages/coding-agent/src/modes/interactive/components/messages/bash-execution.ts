@@ -3,26 +3,22 @@
  */
 
 import { Container, Loader, markComponentDirty, Spacer, Text, type TUI } from "pi-tui";
-import {
-	DEFAULT_MAX_BYTES,
-	DEFAULT_MAX_LINES,
-	type TruncationResult,
-	truncateTail,
-} from "../../../../tools/truncate.ts";
+import { DEFAULT_MAX_BYTES, type TruncationResult, truncateTail } from "../../../../tools/truncate.ts";
 import { stripAnsi } from "../../../../utils/render/ansi.ts";
 import { DeferredDisplay } from "../../view/streaming-content-coalesce.ts";
 import { bashTruncationNote } from "../../../../shared/schema/messages.ts";
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyHint, keyText } from "../../../../ui-kit/keybinding-hints.ts";
-import { truncateToVisualLines } from "../../../../ui-kit/visual-truncate.ts";
+import { VisualLinePreview } from "../../../../ui-kit/visual-truncate.ts";
 
 // Preview line limit when not expanded (matches tool execution behavior)
 const PREVIEW_LINES = 20;
 
 export class BashExecutionComponent extends Container {
 	private command: string;
-	private outputLines: string[] = [];
+	private readonly outputChunks: string[] = [];
+	private outputTail = "";
 	private status: "running" | "complete" | "cancelled" | "error" = "running";
 	private exitCode: number | undefined = undefined;
 	private loader: Loader;
@@ -42,12 +38,8 @@ export class BashExecutionComponent extends Container {
 		this.colorKey = excludeFromContext ? "dim" : "bashMode";
 		this.outputPad = outputPad;
 		this.deferredDisplay = new DeferredDisplay(
-			() => {
-				ui.requestRender();
-			},
-			() => {
-				this.updateDisplay();
-			},
+			() => ui.requestRender(),
+			() => this.updateDisplay(),
 			() => markComponentDirty(this),
 		);
 		const borderColor = (str: string) => theme.fg(this.colorKey, str);
@@ -94,20 +86,20 @@ export class BashExecutionComponent extends Container {
 	}
 
 	appendOutput(chunk: string): void {
-		// Strip ANSI codes and normalize line endings
-		// Note: binary data is already sanitized in tui-renderer.ts executeBashCommand
-		const clean = stripAnsi(chunk).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-
-		// Append to output lines
-		const newLines = clean.split("\n");
-		if (this.outputLines.length > 0 && newLines.length > 0) {
-			// Append first chunk to last line (incomplete line continuation)
-			this.outputLines[this.outputLines.length - 1] += newLines[0];
-			this.outputLines.push(...newLines.slice(1));
-		} else {
-			this.outputLines.push(...newLines);
+		const text = stripAnsi(chunk).replace(/\r\n?/g, "\n");
+		this.outputChunks.push(text);
+		this.outputTail += text;
+		// Keep enough UTF-16 units to exceed the byte limit even after a final newline.
+		// Only getOutput() needs to join the full stream.
+		if (this.outputTail.length > 2 * DEFAULT_MAX_BYTES) {
+			const cut = this.outputTail.length - DEFAULT_MAX_BYTES - 2;
+			const tail = this.outputTail.slice(cut);
+			// truncateTail keeps a clipped line before blanks only if it contained text.
+			// Preserve that fact outside the byte window, not a potentially huge line.
+			const start = this.outputTail.lastIndexOf("\n", cut - 1) + 1;
+			const prefix = tail.trim() ? "" : this.outputTail.slice(start, cut).trimEnd().slice(-1);
+			this.outputTail = prefix + tail;
 		}
-
 		this.deferredDisplay.defer();
 	}
 
@@ -135,54 +127,20 @@ export class BashExecutionComponent extends Container {
 	}
 
 	private updateDisplay(): void {
-		// Apply truncation for LLM context limits (same limits as bash tool)
-		const fullOutput = this.outputLines.join("\n");
-		const contextTruncation = truncateTail(fullOutput, {
-			maxLines: DEFAULT_MAX_LINES,
-			maxBytes: DEFAULT_MAX_BYTES,
-		});
-
-		// Get the lines to potentially display (after context truncation)
-		const availableLines = contextTruncation.content ? contextTruncation.content.split("\n") : [];
-
-		// Apply preview truncation based on expanded state
-		const previewLogicalLines = availableLines.slice(-PREVIEW_LINES);
-		const hiddenLineCount = availableLines.length - previewLogicalLines.length;
-
-		// Rebuild content container
+		const contextTruncation = truncateTail(this.outputTail);
+		const lines = contextTruncation.content ? contextTruncation.content.split("\n") : [];
+		const hiddenLineCount = lines.length - PREVIEW_LINES;
 		this.contentContainer.clear();
+		this.contentContainer.addChild(new Text(theme.fg(this.colorKey, theme.bold(`$ ${this.command}`)), this.outputPad, 0));
 
-		// Command header
-		const header = new Text(theme.fg(this.colorKey, theme.bold(`$ ${this.command}`)), this.outputPad, 0);
-		this.contentContainer.addChild(header);
-
-		// Output
-		if (availableLines.length > 0) {
-			if (this.expanded) {
-				// Show all lines
-				const displayText = availableLines.map((line) => theme.fg("muted", line)).join("\n");
-				this.contentContainer.addChild(new Text(`\n${displayText}`, this.outputPad, 0));
-			} else {
-				// Use shared visual truncation utility with width-aware caching
-				const styledOutput = previewLogicalLines.map((line) => theme.fg("muted", line)).join("\n");
-				const styledInput = `\n${styledOutput}`;
-				let cachedWidth: number | undefined;
-				let cachedLines: string[] | undefined;
-				this.contentContainer.addChild({
-					render: (width: number) => {
-						if (cachedLines === undefined || cachedWidth !== width) {
-							const result = truncateToVisualLines(styledInput, PREVIEW_LINES, width, this.outputPad);
-							cachedLines = result.visualLines;
-							cachedWidth = width;
-						}
-						return cachedLines ?? [];
-					},
-					invalidate: () => {
-						cachedWidth = undefined;
-						cachedLines = undefined;
-					},
-				});
-			}
+		if (lines.length) {
+			const visible = this.expanded ? lines : lines.slice(-PREVIEW_LINES);
+			const text = `\n${visible.map((line) => theme.fg("muted", line)).join("\n")}`;
+			this.contentContainer.addChild(
+				this.expanded
+					? new Text(text, this.outputPad, 0)
+					: new VisualLinePreview({ text, maxVisualLines: PREVIEW_LINES, keep: "end", paddingX: this.outputPad }),
+			);
 		}
 
 		// Loader or status
@@ -234,7 +192,7 @@ export class BashExecutionComponent extends Container {
 
 	/** Paint a deferred streaming frame now. */
 	flushPendingPaint(): void {
-		this.deferredDisplay.settle();
+		this.deferredDisplay.applyIfDirty();
 	}
 
 	/** Drop a deferred frame. Used when the row is about to be discarded. */
@@ -246,7 +204,7 @@ export class BashExecutionComponent extends Container {
 	 * Get the raw output for creating BashExecutionMessage.
 	 */
 	getOutput(): string {
-		return this.outputLines.join("\n");
+		return this.outputChunks.join("");
 	}
 
 	/**

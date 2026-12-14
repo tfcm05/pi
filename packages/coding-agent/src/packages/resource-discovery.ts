@@ -2,16 +2,14 @@
  * Filesystem discovery of package resources: which directories are scanned, which files count, and how
  * user patterns and ignore files narrow the result. No network and no install logic here.
  */
-import { existsSync, globSync, readFileSync, statSync } from "fs";
-import ignore from "ignore";
-import { minimatch } from "minimatch";
+import { existsSync, globSync } from "fs";
+import type { Minimatch } from "minimatch";
 import { basename, dirname, join, relative, resolve, sep } from "path";
-import { createSyntheticSourceInfo, type SourceInfo } from "../shared/view/source-info.ts";
+import { compileGlob } from "../utils/lazy.ts";
 import { readDirEntries } from "../utils/storage/dir.ts";
 import { addIgnoreRules, type IgnoreMatcher } from "../utils/storage/ignore-rules.ts";
 import { normalizePath, toPosixPath } from "../utils/storage/paths.ts";
-import { CONFIG_DIR_NAME } from "../utils/storage/config.ts";
-import { readPiManifest, resolveExtensionEntries } from "./pi-manifest.ts";
+import { resolveExtensionEntries } from "./pi-manifest.ts";
 
 export type ResourceType = "extensions" | "skills" | "prompts" | "themes";
 
@@ -23,11 +21,6 @@ const FILE_PATTERNS: Record<ResourceType, RegExp> = {
 	prompts: /\.md$/,
 	themes: /\.json$/,
 };
-
-
-function isPattern(s: string): boolean {
-	return s.startsWith("!") || s.startsWith("+") || s.startsWith("-") || s.includes("*") || s.includes("?");
-}
 
 export function isOverridePattern(s: string): boolean {
 	return s.startsWith("!") || s.startsWith("+") || s.startsWith("-");
@@ -53,7 +46,7 @@ export function splitPatterns(entries: string[]): { plain: string[]; patterns: s
 	const plain: string[] = [];
 	const patterns: string[] = [];
 	for (const entry of entries) {
-		if (isPattern(entry)) {
+		if (isOverridePattern(entry) || hasGlobPattern(entry)) {
 			patterns.push(entry);
 		} else {
 			plain.push(entry);
@@ -62,243 +55,104 @@ export function splitPatterns(entries: string[]): { plain: string[]; patterns: s
 	return { plain, patterns };
 }
 
-function collectFiles(
-	dir: string,
-	filePattern: RegExp,
-	ignoreMatcher?: IgnoreMatcher,
-	rootDir?: string,
-): string[] {
-	const files: string[] = [];
-	if (!existsSync(dir)) return files;
+type SkillDiscoveryMode = "pi" | "agents";
 
-	const root = rootDir ?? dir;
-	const ig = ignoreMatcher ?? ignore();
-	addIgnoreRules(ig, dir, root);
-
-	try {
-		for (const entry of readDirEntries(dir)) {
-			if (entry.name.startsWith(".")) continue;
-			if (entry.name === "node_modules") continue;
-
-			const relPath = toPosixPath(relative(root, entry.path));
-			if (ig.ignores(entry.isDirectory ? `${relPath}/` : relPath)) continue;
-
-			if (entry.isDirectory) {
-				files.push(...collectFiles(entry.path, filePattern, ig, root));
-			} else if (entry.isFile && filePattern.test(entry.name)) {
-				files.push(entry.path);
-			}
-		}
-	} catch {
-		// Ignore errors
+/** One depth-first walk for package resources, auto-discovery and explicit skill directories. */
+function collectFiles(root: string, type: ResourceType, mode: "flat" | "recursive" | "agents"): string[] {
+	if (!existsSync(root)) return [];
+	if (type === "extensions") {
+		const entries = resolveExtensionEntries(root);
+		if (entries) return entries;
 	}
 
+	const files: string[] = [];
+	const pattern = FILE_PATTERNS[type];
+	let matcher: IgnoreMatcher | undefined;
+	function visit(dir: string, prefix: string) {
+		try {
+			const entries = readDirEntries(dir);
+			matcher = addIgnoreRules(matcher, dir, prefix, entries);
+			if (type === "skills") {
+				// A declared skill owns its subtree, even if its frontmatter later proves invalid.
+				const declared = entries.find((entry) => entry.name === "SKILL.md");
+				if (declared?.isFile && !matcher?.ignores(prefix + declared.name)) {
+					files.push(declared.path);
+					return;
+				}
+			}
+
+			// Loose markdown is accepted only at the pi root, or below an .agents root.
+			const includeFiles = type !== "skills" || (mode === "agents" ? dir !== root : dir === root);
+			for (const { name, path, isFile, isDirectory } of entries) {
+				if (name.startsWith(".") || name === "node_modules") continue;
+				if (isDirectory) {
+					const child = `${prefix}${name}/`;
+					if (matcher?.ignores(child)) continue;
+					if (type === "extensions") {
+						const resolved = resolveExtensionEntries(path);
+						if (resolved) files.push(...resolved);
+					} else if (mode !== "flat") {
+						visit(path, child);
+					}
+				} else if (includeFiles && isFile && pattern.test(name) && !matcher?.ignores(prefix + name)) {
+					files.push(path);
+				}
+			}
+		} catch {
+			// Keep the other entries if a directory disappears or cannot be read.
+		}
+	}
+	visit(root, "");
 	return files;
 }
 
-type SkillDiscoveryMode = "pi" | "agents";
-
-function collectSkillEntries(
-	dir: string,
-	mode: SkillDiscoveryMode,
-	ignoreMatcher?: IgnoreMatcher,
-	rootDir?: string,
-): string[] {
-	const entries: string[] = [];
-	if (!existsSync(dir)) return entries;
-
-	const root = rootDir ?? dir;
-	const ig = ignoreMatcher ?? ignore();
-	addIgnoreRules(ig, dir, root);
-
-	try {
-		const dirEntries = readDirEntries(dir);
-
-		// A directory holding SKILL.md is one skill, not a tree to scan.
-		const declared = dirEntries.find((entry) => entry.name === "SKILL.md");
-		if (declared?.isFile && !ig.ignores(toPosixPath(relative(root, declared.path)))) {
-			entries.push(declared.path);
-			return entries;
-		}
-
-		for (const entry of dirEntries) {
-			if (entry.name.startsWith(".")) continue;
-			if (entry.name === "node_modules") continue;
-
-			const relPath = toPosixPath(relative(root, entry.path));
-			const shouldIncludeMarkdownFile =
-				entry.isFile &&
-				entry.name.endsWith(".md") &&
-				!ig.ignores(relPath) &&
-				((mode === "pi" && dir === root) || (mode === "agents" && dir !== root));
-			if (shouldIncludeMarkdownFile) {
-				entries.push(entry.path);
-				continue;
-			}
-
-			if (!entry.isDirectory) continue;
-			if (ig.ignores(`${relPath}/`)) continue;
-
-			entries.push(...collectSkillEntries(entry.path, mode, ig, root));
-		}
-	} catch {
-		// Ignore errors
-	}
-
-	return entries;
-}
-
 export function collectAutoSkillEntries(dir: string, mode: SkillDiscoveryMode): string[] {
-	return collectSkillEntries(dir, mode);
-}
-
-function findGitRepoRoot(startDir: string): string | null {
-	let dir = resolve(startDir);
-	while (true) {
-		if (existsSync(join(dir, ".git"))) {
-			return dir;
-		}
-		const parent = dirname(dir);
-		if (parent === dir) {
-			return null;
-		}
-		dir = parent;
-	}
+	return collectFiles(dir, "skills", mode === "pi" ? "recursive" : "agents");
 }
 
 export function collectAncestorAgentsSkillDirs(startDir: string): string[] {
 	const skillDirs: string[] = [];
-	const resolvedStartDir = resolve(startDir);
-	const gitRepoRoot = findGitRepoRoot(resolvedStartDir);
-
-	let dir = resolvedStartDir;
+	let dir = resolve(startDir);
 	while (true) {
 		skillDirs.push(join(dir, ".agents", "skills"));
-		if (gitRepoRoot && dir === gitRepoRoot) {
-			break;
-		}
 		const parent = dirname(dir);
-		if (parent === dir) {
-			break;
-		}
+		if (parent === dir || existsSync(join(dir, ".git"))) break;
 		dir = parent;
 	}
-
 	return skillDirs;
 }
 
-function collectFlatResourceEntries(dir: string, includeFile: (name: string) => boolean): string[] {
-	const entries: string[] = [];
-	if (!existsSync(dir)) return entries;
-
-	const ig = ignore();
-	addIgnoreRules(ig, dir, dir);
-
-	try {
-		for (const entry of readDirEntries(dir)) {
-			if (entry.name.startsWith(".")) continue;
-			if (entry.name === "node_modules") continue;
-
-			const relPath = toPosixPath(relative(dir, entry.path));
-			if (ig.ignores(relPath)) continue;
-
-			if (entry.isFile && includeFile(entry.name)) {
-				entries.push(entry.path);
-			}
-		}
-	} catch {
-		return entries;
-	}
-
-	return entries;
-}
-
 export function collectAutoPromptEntries(dir: string): string[] {
-	return collectFlatResourceEntries(dir, (name) => name.endsWith(".md"));
+	return collectFiles(dir, "prompts", "flat");
 }
 
 export function collectAutoThemeEntries(dir: string): string[] {
-	return collectFlatResourceEntries(dir, (name) => name.endsWith(".json"));
+	return collectFiles(dir, "themes", "flat");
 }
 
 export function collectAutoExtensionEntries(dir: string): string[] {
-	const entries: string[] = [];
-	if (!existsSync(dir)) return entries;
-
-	// First check if this directory itself has explicit extension entries (package.json or index)
-	const rootEntries = resolveExtensionEntries(dir);
-	if (rootEntries) {
-		return rootEntries;
-	}
-
-	// Otherwise, discover extensions from directory contents
-	const ig = ignore();
-	addIgnoreRules(ig, dir, dir);
-
-	try {
-		for (const entry of readDirEntries(dir)) {
-			if (entry.name.startsWith(".")) continue;
-			if (entry.name === "node_modules") continue;
-
-			const relPath = toPosixPath(relative(dir, entry.path));
-			if (ig.ignores(entry.isDirectory ? `${relPath}/` : relPath)) continue;
-
-			if (entry.isFile && (entry.name.endsWith(".ts") || entry.name.endsWith(".js"))) {
-				entries.push(entry.path);
-			} else if (entry.isDirectory) {
-				const resolvedEntries = resolveExtensionEntries(entry.path);
-				if (resolvedEntries) {
-					entries.push(...resolvedEntries);
-				}
-			}
-		}
-	} catch {
-		// Ignore errors
-	}
-
-	return entries;
+	return collectFiles(dir, "extensions", "flat");
 }
 
-/**
- * Collect resource files from a directory based on resource type.
- * Extensions use smart discovery (index.ts in subdirs), others use recursive collection.
- */
 export function collectResourceFiles(dir: string, resourceType: ResourceType): string[] {
-	if (resourceType === "skills") {
-		return collectSkillEntries(dir, "pi");
-	}
-	if (resourceType === "extensions") {
-		return collectAutoExtensionEntries(dir);
-	}
-	return collectFiles(dir, FILE_PATTERNS[resourceType]);
+	return collectFiles(dir, resourceType, "recursive");
 }
 
-function matchesAnyPattern(filePath: string, patterns: string[], baseDir: string): boolean {
-	const rel = toPosixPath(relative(baseDir, filePath));
+/** Exact overrides match paths, never just a basename. A skill can also be addressed by its directory. */
+function matchTargets(filePath: string, baseDir: string) {
+	const paths = [toPosixPath(relative(baseDir, filePath)), toPosixPath(filePath)];
 	const name = basename(filePath);
-	const filePathPosix = toPosixPath(filePath);
-	const isSkillFile = name === "SKILL.md";
-	const parentDir = isSkillFile ? dirname(filePath) : undefined;
-	const parentRel = isSkillFile ? toPosixPath(relative(baseDir, parentDir!)) : undefined;
-	const parentName = isSkillFile ? basename(parentDir!) : undefined;
-	const parentDirPosix = isSkillFile ? toPosixPath(parentDir!) : undefined;
+	const names = [name];
+	if (name === "SKILL.md") {
+		const parent = dirname(filePath);
+		paths.push(toPosixPath(relative(baseDir, parent)), toPosixPath(parent));
+		names.push(basename(parent));
+	}
+	return { filePath, paths, names };
+}
 
-	return patterns.some((pattern) => {
-		const normalizedPattern = toPosixPath(normalizePath(pattern));
-		if (
-			minimatch(rel, normalizedPattern) ||
-			minimatch(name, normalizedPattern) ||
-			minimatch(filePathPosix, normalizedPattern)
-		) {
-			return true;
-		}
-		if (!isSkillFile) return false;
-		return (
-			minimatch(parentRel!, normalizedPattern) ||
-			minimatch(parentName!, normalizedPattern) ||
-			minimatch(parentDirPosix!, normalizedPattern)
-		);
-	});
+function matchesGlob(target: ReturnType<typeof matchTargets>, pattern: Minimatch): boolean {
+	return target.paths.some((path) => pattern.match(path)) || target.names.some((name) => pattern.match(name));
 }
 
 function normalizeExactPattern(pattern: string): string {
@@ -306,121 +160,65 @@ function normalizeExactPattern(pattern: string): string {
 	return toPosixPath(normalizePath(normalized));
 }
 
-function matchesAnyExactPattern(filePath: string, patterns: string[], baseDir: string): boolean {
-	if (patterns.length === 0) return false;
-	const rel = toPosixPath(relative(baseDir, filePath));
-	const name = basename(filePath);
-	const filePathPosix = toPosixPath(filePath);
-	const isSkillFile = name === "SKILL.md";
-	const parentDir = isSkillFile ? dirname(filePath) : undefined;
-	const parentRel = isSkillFile ? toPosixPath(relative(baseDir, parentDir!)) : undefined;
-	const parentDirPosix = isSkillFile ? toPosixPath(parentDir!) : undefined;
-
-	return patterns.some((pattern) => {
-		const normalized = normalizeExactPattern(pattern);
-		if (normalized === rel || normalized === filePathPosix) {
-			return true;
-		}
-		if (!isSkillFile) return false;
-		return normalized === parentRel || normalized === parentDirPosix;
-	});
-}
-
 export function getOverridePatterns(entries: string[]): string[] {
-	return entries.filter((pattern) => pattern.startsWith("!") || pattern.startsWith("+") || pattern.startsWith("-"));
+	return entries.filter(isOverridePattern);
 }
 
 export function isEnabledByOverrides(filePath: string, patterns: string[], baseDir: string): boolean {
-	const overrides = getOverridePatterns(patterns);
-	const excludes = overrides.filter((pattern) => pattern.startsWith("!")).map((pattern) => pattern.slice(1));
-	const forceIncludes = overrides.filter((pattern) => pattern.startsWith("+")).map((pattern) => pattern.slice(1));
-	const forceExcludes = overrides.filter((pattern) => pattern.startsWith("-")).map((pattern) => pattern.slice(1));
+	return applyPatterns([filePath], getOverridePatterns(patterns), baseDir).has(filePath);
+}
 
-	let enabled = true;
-	if (excludes.length > 0 && matchesAnyPattern(filePath, excludes, baseDir)) {
-		enabled = false;
+/** Include globs, exclude globs, then exact + and - overrides. Re-inclusions go at the end. */
+export function applyPatterns(allPaths: string[], patterns: string[], baseDir: string): Set<string> {
+	if (!allPaths.length || !patterns.length) return new Set(allPaths);
+	const includes: Minimatch[] = [];
+	const excludes: Minimatch[] = [];
+	const forceIncludes = new Set<string>();
+	const forceExcludes = new Set<string>();
+	for (const pattern of patterns) {
+		if (pattern.startsWith("+")) forceIncludes.add(normalizeExactPattern(pattern.slice(1)));
+		else if (pattern.startsWith("-")) forceExcludes.add(normalizeExactPattern(pattern.slice(1)));
+		else if (pattern.startsWith("!")) excludes.push(compileGlob(toPosixPath(normalizePath(pattern.slice(1)))));
+		else includes.push(compileGlob(toPosixPath(normalizePath(pattern))));
 	}
-	if (forceIncludes.length > 0 && matchesAnyExactPattern(filePath, forceIncludes, baseDir)) {
-		enabled = true;
+
+	const enabled = new Set<string>();
+	const restored: string[] = [];
+	for (const path of allPaths) {
+		const target = matchTargets(path, baseDir);
+		if (forceExcludes.size && target.paths.some((p) => forceExcludes.has(p))) continue;
+		if (
+			(!includes.length || includes.some((pattern) => matchesGlob(target, pattern))) &&
+			!excludes.some((pattern) => matchesGlob(target, pattern))
+		) {
+			enabled.add(path);
+		} else if (forceIncludes.size && target.paths.some((p) => forceIncludes.has(p))) {
+			restored.push(path);
+		}
 	}
-	if (forceExcludes.length > 0 && matchesAnyExactPattern(filePath, forceExcludes, baseDir)) {
-		enabled = false;
-	}
+	for (const path of restored) enabled.add(path);
 	return enabled;
 }
 
-/**
- * Apply patterns to paths and return a Set of enabled paths.
- * Pattern types:
- * - Plain patterns: include matching paths
- * - `!pattern`: exclude matching paths
- * - `+path`: force-include exact path (overrides exclusions)
- * - `-path`: force-exclude exact path (overrides force-includes)
- */
-export function applyPatterns(allPaths: string[], patterns: string[], baseDir: string): Set<string> {
-	const includes: string[] = [];
-	const excludes: string[] = [];
-	const forceIncludes: string[] = [];
-	const forceExcludes: string[] = [];
-
-	for (const p of patterns) {
-		if (p.startsWith("+")) {
-			forceIncludes.push(p.slice(1));
-		} else if (p.startsWith("-")) {
-			forceExcludes.push(p.slice(1));
-		} else if (p.startsWith("!")) {
-			excludes.push(p.slice(1));
-		} else {
-			includes.push(p);
-		}
-	}
-
-	// Step 1: Apply includes (or all if no includes)
-	let result: string[];
-	if (includes.length === 0) {
-		result = [...allPaths];
-	} else {
-		result = allPaths.filter((filePath) => matchesAnyPattern(filePath, includes, baseDir));
-	}
-
-	// Step 2: Apply excludes
-	if (excludes.length > 0) {
-		result = result.filter((filePath) => !matchesAnyPattern(filePath, excludes, baseDir));
-	}
-
-	// Step 3: Force-include (add back from allPaths, overriding exclusions)
-	if (forceIncludes.length > 0) {
-		for (const filePath of allPaths) {
-			if (!result.includes(filePath) && matchesAnyExactPattern(filePath, forceIncludes, baseDir)) {
-				result.push(filePath);
-			}
-		}
-	}
-
-	// Step 4: Force-exclude (remove even if included or force-included)
-	if (forceExcludes.length > 0) {
-		result = result.filter((filePath) => !matchesAnyExactPattern(filePath, forceExcludes, baseDir));
-	}
-
-	return new Set(result);
-}
-
+/** A delta records only matched paths. First match fixes order, last match fixes the value. */
 export function applyAutoloadDisabledPatterns(allPaths: string[], patterns: string[], baseDir: string): Map<string, boolean> {
 	const result = new Map<string, boolean>();
+	if (!allPaths.length || !patterns.length) return result;
+	const targets = allPaths.map((path) => matchTargets(path, baseDir));
 	for (const pattern of patterns) {
-		const target = pattern.slice(
-			pattern.startsWith("+") || pattern.startsWith("-") || pattern.startsWith("!") ? 1 : 0,
-		);
+		const raw = isOverridePattern(pattern) ? pattern.slice(1) : pattern;
 		const enabled = !pattern.startsWith("-") && !pattern.startsWith("!");
-		const exact = pattern.startsWith("+") || pattern.startsWith("-");
-		for (const filePath of allPaths) {
-			if (
-				exact ? matchesAnyExactPattern(filePath, [target], baseDir) : matchesAnyPattern(filePath, [target], baseDir)
-			) {
-				result.set(filePath, enabled);
+		if (pattern.startsWith("+") || pattern.startsWith("-")) {
+			const exact = normalizeExactPattern(raw);
+			for (const { filePath, paths } of targets) {
+				if (paths.includes(exact)) result.set(filePath, enabled);
+			}
+		} else {
+			const glob = compileGlob(toPosixPath(normalizePath(raw)));
+			for (const target of targets) {
+				if (matchesGlob(target, glob)) result.set(target.filePath, enabled);
 			}
 		}
 	}
 	return result;
 }
-

@@ -15,9 +15,9 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 } from "pi-agent-core";
-import type { JsonObject, NestedToolCallRecord, NestedToolCalls, TextContent, Usage } from "pi-ai";
+import type { JsonObject, NestedToolCallRecord, NestedToolCalls, Usage } from "pi-ai";
+import { ownedSlice } from "pi-ai/utils/wire/text";
 import { combineUsage } from "./usage-totals.ts";
-import { textOf as textOfContent } from "../shared/text-content.ts";
 
 /**
  * Limits of the nested-call record on a tool result: arguments
@@ -31,7 +31,22 @@ export const NESTED_CALL_LIMITS = {
 	maxErrorChars: 500,
 } as const;
 
-const encoder = new TextEncoder();
+/** Match the newline-joined text, without joining or retaining the rest of a large result. */
+function nestedErrorPrefix(content: string | AgentToolResult["content"]): string {
+	const limit = NESTED_CALL_LIMITS.maxErrorChars;
+	if (typeof content === "string") return content.slice(0, limit);
+	let text = "";
+	let separator = "";
+	for (const block of content) {
+		if (block.type !== "text") continue;
+		text += separator;
+		if (text.length === limit) break;
+		text += String(block.text ?? "").slice(0, limit - text.length);
+		if (text.length === limit) break;
+		separator = "\n";
+	}
+	return text;
+}
 
 /** What the nested calls of one model-issued tool call leave on its tool result message. */
 export interface NestedCallSummary {
@@ -61,7 +76,7 @@ export class NestedCallRecorder {
 		}
 		const record: NestedToolCallRecord = { id: toolCall.id, name: toolCall.name, status: "unfinished" };
 		const json = JSON.stringify(toolCall.arguments ?? {});
-		const bytes = encoder.encode(json).length;
+		const bytes = Buffer.byteLength(json);
 		if (
 			bytes > NESTED_CALL_LIMITS.maxArgumentBytesPerCall ||
 			this.argumentBytes + bytes > NESTED_CALL_LIMITS.maxArgumentBytesTotal
@@ -82,7 +97,7 @@ export class NestedCallRecorder {
 		record.status = isError ? "error" : "ok";
 		record.durationMs = Math.round(performance.now() - (this.startedAt.get(record) ?? performance.now()));
 		this.startedAt.delete(record);
-		if (isError && errorText) record.error = errorText.slice(0, NESTED_CALL_LIMITS.maxErrorChars);
+		if (isError && errorText) record.error = ownedSlice(errorText, 0, NESTED_CALL_LIMITS.maxErrorChars);
 	}
 
 	addUsage(usage: Usage): void {
@@ -228,7 +243,8 @@ export class NestedToolCallRunner {
 			release?.();
 		}
 
-		scope.recorder.finish(record, outcome.isError, textOfContent(outcome.result.content ?? []));
+		const errorText = record && outcome.isError ? nestedErrorPrefix(outcome.result.content ?? []) : "";
+		scope.recorder.finish(record, outcome.isError, errorText);
 		// Nested results are not persisted, so their usage is only counted through the recorder.
 		if (outcome.result.usage) scope.recorder.addUsage(outcome.result.usage);
 		await this.host.emit({

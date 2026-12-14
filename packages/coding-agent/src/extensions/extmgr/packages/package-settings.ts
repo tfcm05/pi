@@ -1,7 +1,6 @@
 /** Lookups over the package entries of one settings scope. */
-import { type PackageSource } from "../../../shared/settings/settings-schema.ts";
-import { SettingsManager } from "../../../settings/settings-manager.ts";
-import { type Scope } from "../types/index.ts";
+import { type PackageSource, SettingsManager } from "../../../settings/settings-manager.ts";
+import type { Scope } from "../types/index.ts";
 import { normalizePackageIdentity, packageSourceString } from "../utils/source.ts";
 import { getAgentDir, getProjectConfigDir } from "../utils/pi-paths.ts";
 

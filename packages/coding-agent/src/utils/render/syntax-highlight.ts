@@ -50,8 +50,11 @@ for (const [name, language] of Object.entries(eagerLanguages)) {
 }
 
 let allLanguagesPromise: Promise<void> | undefined;
+let languageRequested = false;
 
-export function loadAllHighlightLanguages(): Promise<void> {
+/** Only repaint if a renderer consulted the partial registry, including for embedded languages. */
+export async function loadAllHighlightLanguages(): Promise<boolean> {
+	const before = getHighlightLanguageCount();
 	if (!allLanguagesPromise) {
 		allLanguagesPromise = new Promise((resolve) => {
 			setImmediate(() => {
@@ -65,7 +68,8 @@ export function loadAllHighlightLanguages(): Promise<void> {
 			});
 		});
 	}
-	return allLanguagesPromise;
+	await allLanguagesPromise;
+	return languageRequested && before !== getHighlightLanguageCount();
 }
 
 export type HighlightFormatter = (text: string) => string;
@@ -78,129 +82,60 @@ export interface HighlightOptions {
 	theme?: HighlightTheme;
 }
 
-const SPAN_CLOSE = "</span>";
-const HIGHLIGHT_CLASS_PREFIX = "hljs-";
-
 function getScopeFromSpanTag(tag: string): string | undefined {
 	const match = /\sclass\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(tag);
-	const classValue = match?.[1] ?? match?.[2];
-	if (!classValue) {
-		return undefined;
-	}
-
-	for (const className of classValue.split(/\s+/)) {
-		if (className.startsWith(HIGHLIGHT_CLASS_PREFIX)) {
-			return className.slice(HIGHLIGHT_CLASS_PREFIX.length);
-		}
-	}
-
-	return undefined;
+	const classes = match?.[1] ?? match?.[2];
+	return classes && /(?:^|\s)hljs-(\S*)/.exec(classes)?.[1];
 }
 
 function getScopeFormatter(scope: string, theme: HighlightTheme): HighlightFormatter | undefined {
 	const exact = theme[scope];
-	if (exact) {
-		return exact;
-	}
-
-	const dotIndex = scope.indexOf(".");
-	if (dotIndex !== -1) {
-		const prefixFormatter = theme[scope.slice(0, dotIndex)];
-		if (prefixFormatter) {
-			return prefixFormatter;
-		}
-	}
-
-	const dashIndex = scope.indexOf("-");
-	if (dashIndex !== -1) {
-		const prefixFormatter = theme[scope.slice(0, dashIndex)];
-		if (prefixFormatter) {
-			return prefixFormatter;
-		}
-	}
-
-	return undefined;
-}
-
-function getActiveFormatter(scopes: Array<string | undefined>, theme: HighlightTheme): HighlightFormatter | undefined {
-	for (let i = scopes.length - 1; i >= 0; i--) {
-		const scope = scopes[i];
-		if (!scope) {
-			continue;
-		}
-		const formatter = getScopeFormatter(scope, theme);
-		if (formatter) {
-			return formatter;
-		}
-	}
-	return theme.default;
-}
-
-function isSpanOpenTagStart(html: string, index: number): boolean {
-	if (!html.startsWith("<span", index)) {
-		return false;
-	}
-	const nextChar = html[index + "<span".length];
-	return nextChar === ">" || nextChar === " " || nextChar === "\t" || nextChar === "\n" || nextChar === "\r";
+	if (exact) return exact;
+	const dot = scope.indexOf(".");
+	const parent = dot < 0 ? undefined : theme[scope.slice(0, dot)];
+	if (parent) return parent;
+	const dash = scope.indexOf("-");
+	return dash < 0 ? undefined : theme[scope.slice(0, dash)];
 }
 
 export function renderHighlightedHtml(html: string, theme: HighlightTheme = {}): string {
+	// highlight.js emits escaped text and nested spans. Capture the common single-class
+	// form directly, but keep support for multiple classes and embedded languages.
+	const markup = /<\/span>|<span class="hljs-([^"\s>]+)">|<span(?:[ \t\n\r][^>]*)?>|&/g;
+	const parents: (HighlightFormatter | undefined)[] = [];
+	let formatter = theme.default;
 	let output = "";
-	let textBuffer = "";
-	const scopes: Array<string | undefined> = [];
-
-	const flushText = () => {
-		if (!textBuffer) {
-			return;
-		}
-		const formatter = getActiveFormatter(scopes, theme);
-		output += formatter
-			? textBuffer
-					.split("\n")
-					.map((line) => (line ? formatter(line) : line))
-					.join("\n")
-			: textBuffer;
-		textBuffer = "";
-	};
-
-	let index = 0;
-	while (index < html.length) {
-		if (isSpanOpenTagStart(html, index)) {
-			const tagEndIndex = html.indexOf(">", index + 5);
-			if (tagEndIndex !== -1) {
-				flushText();
-				const tag = html.slice(index, tagEndIndex + 1);
-				const scope = getScopeFromSpanTag(tag);
-				scopes.push(scope);
-				index = tagEndIndex + 1;
-				continue;
-			}
-		}
-
-		if (html.startsWith(SPAN_CLOSE, index)) {
-			flushText();
-			if (scopes.length > 0) {
-				scopes.pop();
-			}
-			index += SPAN_CLOSE.length;
+	let text = "";
+	let start = 0;
+	while (true) {
+		const match = markup.exec(html);
+		text += html.slice(start, match?.index ?? html.length);
+		if (match?.[0] === "&") {
+			const entity = decodeHtmlEntityAt(html, match.index);
+			text += entity?.text ?? "&";
+			start = match.index + (entity?.length ?? 1);
+			markup.lastIndex = start;
 			continue;
 		}
 
-		if (html[index] === "&") {
-			const decoded = decodeHtmlEntityAt(html, index);
-			if (decoded) {
-				textBuffer += decoded.text;
-				index += decoded.length;
-				continue;
-			}
+		if (text) {
+			// Never extend a color across line breaks or style empty fragments.
+			const style = formatter;
+			if (!style) output += text;
+			else if (!text.includes("\n")) output += style(text);
+			else output += text.replace(/[^\n]+/g, (line) => style(line));
+			text = "";
 		}
-
-		textBuffer += html[index];
-		index++;
+		if (!match) return output;
+		if (match[0] === "</span>") {
+			formatter = parents.pop() ?? theme.default;
+		} else {
+			parents.push(formatter);
+			const scope = match[1] ?? getScopeFromSpanTag(match[0]);
+			if (scope) formatter = getScopeFormatter(scope, theme) ?? formatter;
+		}
+		start = markup.lastIndex;
 	}
-
-	flushText();
-	return output;
 }
 
 export function highlight(code: string, options: HighlightOptions = {}): string {
@@ -214,6 +149,7 @@ export function highlight(code: string, options: HighlightOptions = {}): string 
 }
 
 export function supportsLanguage(name: string): boolean {
+	languageRequested = true;
 	return hljs.getLanguage(name) !== undefined;
 }
 

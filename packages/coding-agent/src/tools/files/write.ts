@@ -1,9 +1,9 @@
 import type { AgentTool } from "pi-agent-core";
-import { mkdir as fsMkdir, writeFile as fsWriteFile } from "fs/promises";
-import { dirname } from "path";
-import { type Static, Type } from "typebox";
+import { mkdir as fsMkdir, writeFile as fsWriteFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import * as Type from "typebox";
 import type { ToolDefinition, ToolExecutionContext } from "../tool-protocol.ts";
-import { withFileMutationQueue } from "./file-mutation-queue.ts";
+import { checkMutationAbort, withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { writeRenderers } from "../renderers/write.ts";
 import { wrapToolDefinition } from "../tool-definition-wrapper.ts";
@@ -18,7 +18,7 @@ export const writeToolSystemPromptContribution = {
 	guidelines: ["Use write only for new files or complete rewrites."],
 } as const;
 
-export type WriteToolInput = Static<typeof writeSchema>;
+export type WriteToolInput = Type.Static<typeof writeSchema>;
 
 /**
  * Pluggable operations for the write tool.
@@ -31,11 +31,6 @@ export interface WriteOperations {
 	mkdir: (dir: string) => Promise<void>;
 }
 
-const defaultWriteOperations: WriteOperations = {
-	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
-	mkdir: (dir) => fsMkdir(dir, { recursive: true }).then(() => {}),
-};
-
 export interface WriteToolOptions {
 	/** Custom operations for file writing. Default: local filesystem */
 	operations?: WriteOperations;
@@ -45,7 +40,7 @@ export function createWriteToolDefinition(
 	cwd: string,
 	options?: WriteToolOptions,
 ): ToolDefinition<typeof writeSchema, undefined> {
-	const ops = options?.operations ?? defaultWriteOperations;
+	const ops = options?.operations;
 	return {
 		name: "write",
 		label: "write",
@@ -55,33 +50,29 @@ export function createWriteToolDefinition(
 		promptGuidelines: [...writeToolSystemPromptContribution.guidelines],
 		parameters: writeSchema,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
-		async execute(
-			_toolCallId,
-			{ path, content }: { path: string; content: string },
-			signal?: AbortSignal,
-			_onUpdate?,
-			ctx?: ToolExecutionContext,
-		) {
+		async execute(_toolCallId, input: WriteToolInput, signal?: AbortSignal, _onUpdate?, ctx?: ToolExecutionContext) {
+			const { path, content } = input;
 			const absolutePath = resolveToCwd(path, ctx?.cwd || cwd);
-			const dir = dirname(absolutePath);
 			return withFileMutationQueue(absolutePath, async () => {
-				// Do not reject from an abort event listener here: that would release the
-				// mutation queue while an in-flight filesystem operation may still finish.
-				// Checking signal.aborted after each await observes the same aborts while
-				// keeping the queue locked until the current operation has settled.
-				const throwIfAborted = (): void => {
-					if (signal?.aborted) throw new Error("Operation aborted");
-				};
-
-				throwIfAborted();
-				// Create parent directories if needed.
-				await ops.mkdir(dir);
-				throwIfAborted();
-
-				// Write the file contents.
-				await ops.writeFile(absolutePath, content);
-				throwIfAborted();
-
+				checkMutationAbort(signal);
+				if (ops) {
+					await ops.mkdir(dirname(absolutePath));
+					checkMutationAbort(signal);
+					await ops.writeFile(absolutePath, content);
+				} else {
+					// The parent normally exists. Only retry a failed open, never a partial write.
+					try {
+						await fsWriteFile(absolutePath, content);
+					} catch (error) {
+						const { code, syscall } = error as NodeJS.ErrnoException;
+						if (syscall !== "open" || (code !== "ENOENT" && code !== "ENOTDIR")) throw error;
+						checkMutationAbort(signal);
+						await fsMkdir(dirname(absolutePath), { recursive: true });
+						checkMutationAbort(signal);
+						await fsWriteFile(absolutePath, content);
+					}
+				}
+				checkMutationAbort(signal);
 				return {
 					content: [{ type: "text", text: `Successfully wrote to ${path}` }],
 					details: undefined,

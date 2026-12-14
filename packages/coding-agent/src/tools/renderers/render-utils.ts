@@ -1,8 +1,17 @@
 import * as os from "node:os";
 import { pathToFileURL } from "node:url";
-import { getCapabilities, getImageDimensions, hyperlink, imageFallback, Text } from "pi-tui/dist/runtime.js";
+import {
+	type Container,
+	getCapabilities,
+	getImageDimensions,
+	hyperlink,
+	imageFallback,
+	Spacer,
+	Text,
+} from "pi-tui/dist/runtime.js";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
+import { VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
 import { stripAnsi } from "../../utils/render/ansi.ts";
 import { resolvePath } from "../../utils/storage/paths.ts";
 import { sanitizeBinaryOutput } from "../../utils/process/shell.ts";
@@ -61,25 +70,20 @@ export function getTextOutput(
 ): string {
 	if (!result) return "";
 
-	const textBlocks = result.content.filter((c) => c.type === "text");
-	const imageBlocks = result.content.filter((c) => c.type === "image");
-
-	let output = textBlocks.map((c) => sanitizeBinaryOutput(stripAnsi(c.text || "")).replace(/\r/g, "")).join("\n");
-
-	const caps = getCapabilities();
-	if (imageBlocks.length > 0 && (!caps.images || !showImages)) {
-		const imageIndicators = imageBlocks
-			.map((img) => {
-				const mimeType = img.mimeType ?? "image/unknown";
-				const dims =
-					img.data && img.mimeType ? (getImageDimensions(img.data, img.mimeType) ?? undefined) : undefined;
-				return imageFallback(mimeType, dims);
-			})
-			.join("\n");
-		output = output ? `${output}\n${imageIndicators}` : imageIndicators;
+	const text: string[] = [];
+	const images: string[] = [];
+	for (const block of result.content) {
+		if (block.type === "text") {
+			text.push(normalizeDisplayText(sanitizeBinaryOutput(stripAnsi(block.text || ""))));
+		} else if (block.type === "image" && (!showImages || !getCapabilities().images)) {
+			const { data, mimeType } = block;
+			const dims = data && mimeType ? (getImageDimensions(data, mimeType) ?? undefined) : undefined;
+			images.push(imageFallback(mimeType ?? "image/unknown", dims));
+		}
 	}
-
-	return output;
+	const output = text.join("\n");
+	if (!images.length) return output;
+	return output ? `${output}\n${images.join("\n")}` : images.join("\n");
 }
 
 const COLLAPSED_ARGS_CHARS = 100;
@@ -180,6 +184,35 @@ export function renderToolText(context: { lastComponent?: unknown }, text: strin
 export function moreLinesHint(hidden: number, theme: Theme, total?: number): string {
 	const tail = total === undefined ? `${hidden} more lines,` : `${hidden} more lines, ${total} total,`;
 	return `${theme.fg("muted", `... (${tail}`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
+}
+
+/** MCP and codemode show the first five visual lines, with the file path outside the clipped output. */
+export function appendToolOutput(
+	component: Container,
+	output: string,
+	theme: Theme,
+	options: { expanded: boolean; isError: boolean; fullOutputPath?: string },
+): void {
+	if (!output) return;
+	const color = options.isError ? "error" : "toolOutput";
+	const styleLine = (line: string) => theme.fg(color, line);
+	component.addChild(new Spacer(1));
+	if (options.expanded) {
+		component.addChild(new Text(replaceTabs(output).split("\n").map(styleLine).join("\n"), 0, 0));
+		return;
+	}
+	component.addChild(
+		new VisualLinePreview({
+			text: output,
+			styleLine,
+			maxVisualLines: 5,
+			keep: "start",
+			formatHint: (hidden) => moreLinesHint(hidden, theme),
+		}),
+	);
+	if (options.fullOutputPath) {
+		component.addChild(new Text(theme.fg("muted", `Full output: ${options.fullOutputPath}`), 0, 0));
+	}
 }
 
 /** The "[Truncated: a, b]" note for a clipped result, on its own line; empty when nothing was clipped. */

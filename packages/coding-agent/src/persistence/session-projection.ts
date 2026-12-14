@@ -1,7 +1,13 @@
 import type { AgentMessage } from "pi-agent-core";
 import { uuidv7 } from "pi-ai";
 import { randomUUID } from "crypto";
-import { buildContextEntries, findModelSource, resolveSessionPath, selectContextEntries } from "./session-context-entries.ts";
+import {
+	buildContextEntries,
+	findModelSource,
+	resolveSessionPath,
+	selectContextEntries,
+	stripColdEntry,
+} from "./session-context-entries.ts";
 import { CURRENT_SESSION_VERSION, isNeverStripType, parseSessionEntries } from "./session-store.ts";
 import {
 	createBranchSummaryMessage,
@@ -193,7 +199,8 @@ export function applySessionSetting(projection: SessionProjection, entry: Sessio
 		projection.thinkingLevel = entry.thinkingLevel;
 	} else if (entry.type === "model_change") {
 		projection.model = { provider: entry.provider, modelId: entry.modelId };
-	} else if (entry.type === "message" && entry.message.role === "assistant") {
+	} else if (entry.type === "message" && entry.message.role === "assistant" && "api" in entry.message) {
+		// Index-only accounting metadata must not drive selection if a branch read failed.
 		projection.model = { provider: entry.message.provider, modelId: entry.message.model };
 	}
 }
@@ -257,24 +264,27 @@ export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry 
 
 /** Build provenance-preserving, compaction-aware model context. */
 export function buildSessionProjection(leafId: string | null, byId: Map<string, SessionEntry>): SessionProjection {
-	const path = resolveSessionPath(leafId, byId);
+	return projectSessionPath(resolveSessionPath(leafId, byId));
+}
+
+/** Project a resolved branch into fresh arrays, including fresh context-edit and summary messages. */
+export function projectSessionPath(path: SessionEntry[]): SessionProjection {
 	const projection: SessionProjection = { entries: [], messages: [], thinkingLevel: "off", model: null };
 	const model = findModelSource(path);
 	const thinking = path.findLast((entry) => entry.type === "thinking_level_change");
 	if (model) applySessionSetting(projection, model);
 	if (thinking) applySessionSetting(projection, thinking);
-	// Reuse the path already walked above; buildContextEntries() would walk it a second time.
 	const contextEntries = selectContextEntries(path);
-	const edits = new Map<string, ContextEditEntry>();
+	let edits: Map<string, ContextEditEntry> | undefined;
 	for (const entry of contextEntries) {
-		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
+		if (entry.type === "context_edit") (edits ??= new Map()).set(entry.targetId, entry);
 	}
 	for (const sourceEntry of contextEntries) {
 		// Only the newest compaction contributes a checkpoint and summary.
 		const messages =
 			sourceEntry.type === "compaction" && projection.entries.length > 0
 				? []
-				: projectContextEntry(sourceEntry, edits.get(sourceEntry.id));
+				: projectContextEntry(sourceEntry, edits?.get(sourceEntry.id));
 		projection.entries.push({ sourceEntry, messages });
 		for (const message of messages) projection.messages.push(message);
 	}
@@ -288,48 +298,6 @@ export function buildSessionContext(leafId: string | null, byId: Map<string, Ses
 }
 
 /**
- * Drop heavy payloads from an entry that sits outside the compaction working set.
- * Keeps tree metadata (id/parentId/type/timestamp) and usage fields used by the footer.
- * Note: never-strip types (incl. `custom`) are owned by {@link isNeverStripType} /
- * `applyWorkingSetHydrate` — do not fork a second allowlist.
- */
-export function stripColdEntry(entry: SessionEntry): SessionEntry {
-	switch (entry.type) {
-		case "message": {
-			const message = entry.message;
-			if (
-				message.role === "assistant" ||
-				message.role === "toolResult" ||
-				message.role === "user" ||
-				message.role === "system" ||
-				message.role === "custom"
-			) {
-				return { ...entry, message: { ...message, content: [] } };
-			}
-			if (message.role === "bashExecution") return { ...entry, message: { ...message, output: "" } };
-			if (message.role === "branchSummary" || message.role === "compactionSummary") {
-				return { ...entry, message: { ...message, summary: "" } };
-			}
-			return entry;
-		}
-		case "custom":
-			return { ...entry, data: undefined };
-		case "custom_message":
-			return {
-				...entry,
-				content: typeof entry.content === "string" ? "" : [],
-				details: undefined,
-			};
-		case "branch_summary":
-			return { ...entry, summary: "", details: undefined };
-		case "compaction":
-			return { ...entry, summary: "", details: undefined, systemMessage: undefined };
-		default:
-			return entry;
-	}
-}
-
-/**
  * After open + migration + index build: keep compaction working set heavy,
  * strip older entries to light stubs (offsets remain for on-demand hydrate).
  * Returns the set of cold (stripped) entry ids.
@@ -340,15 +308,25 @@ export function applyWorkingSetHydrate(
 	leafId: string | null,
 	options?: { shouldStrip?: (id: string) => boolean },
 ): Set<string> {
-	const workingIds = new Set<string>();
-	for (const entry of buildContextEntries(leafId, byId)) workingIds.add(entry.id);
 	const coldIds = new Set<string>();
+	stripOutsideContext(fileEntries, byId, buildContextEntries(leafId, byId), coldIds, options?.shouldStrip);
+	return coldIds;
+}
 
+/** Keep existing cold stubs in place across successive compactions. */
+export function stripOutsideContext(
+	fileEntries: FileEntry[],
+	byId: Map<string, SessionEntry>,
+	context: SessionEntry[],
+	coldIds: Set<string>,
+	shouldStrip?: (id: string) => boolean,
+): void {
+	const workingIds = new Set<string>();
+	for (const entry of context) workingIds.add(entry.id);
 	for (let i = 0; i < fileEntries.length; i++) {
 		const entry = fileEntries[i]!;
-		if (entry.type === "session") continue;
-		if (workingIds.has(entry.id)) continue;
-		if (options?.shouldStrip && !options.shouldStrip(entry.id)) continue;
+		if (entry.type === "session" || coldIds.has(entry.id) || workingIds.has(entry.id)) continue;
+		if (shouldStrip && !shouldStrip(entry.id)) continue;
 		// Single source with isNeverStripType (incl. custom — extension store / codemode).
 		if (isNeverStripType(entry.type)) continue;
 		const stripped = stripColdEntry(entry);
@@ -356,11 +334,10 @@ export function applyWorkingSetHydrate(
 		byId.set(stripped.id, stripped);
 		coldIds.add(stripped.id);
 	}
-	return coldIds;
 }
 // Re-exported so existing importers of this barrel keep working. Leaf modules: the
 // persistence triangle (projection/store/discovery) must import the leaves directly.
-export { buildContextEntries, resolveSessionPath, selectContextEntries } from "./session-context-entries.ts";
+export { buildContextEntries, resolveSessionPath, selectContextEntries, stripColdEntry } from "./session-context-entries.ts";
 export { getDefaultSessionDirPath } from "./session-paths.ts";
 
 export {

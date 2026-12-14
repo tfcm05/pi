@@ -12,7 +12,8 @@ import { getCapabilities, setCapabilities } from "../src/terminal/terminal-image
 import { stripTerminalSequences } from "../src/text/ansi.ts";
 import { visibleWidth } from "../src/text/width.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
-import { type Component, Container, TranscriptContainer } from "../src/tui.ts";
+import { TuiMainScreen } from "../src/tui-main-screen.ts";
+import { type Component, Container, CURSOR_MARKER, TranscriptContainer } from "../src/tui.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = join(here, "fixtures", "adopted-tty-resize.ts");
@@ -71,8 +72,9 @@ test("refreshTerminalStreamSize leaves the size unchanged when the query fails",
 	assert.equal(emitted, 0);
 });
 
-test("ProcessTerminal reports the refreshed size after each SIGWINCH on an adopted stdout", async () => {
+test("ProcessTerminal reads adopted stdout before painting and only signals on query failure", (t) => {
 	if (process.platform === "win32") return;
+	const kill = t.mock.method(process, "kill", () => true);
 	let ioctlColumns = 80;
 	let ioctlRows = 40;
 	let resizeCount = 0;
@@ -80,8 +82,8 @@ test("ProcessTerminal reports the refreshed size after each SIGWINCH on an adopt
 
 	const stdout = {
 		isTTY: true,
-		columns: 80,
-		rows: 40,
+		columns: 100,
+		rows: 30,
 		write() {
 			return true;
 		},
@@ -145,6 +147,10 @@ test("ProcessTerminal reports the refreshed size after each SIGWINCH on an adopt
 		);
 		assert.equal(terminal.columns, 80);
 		assert.equal(terminal.rows, 40);
+		assert.equal(kill.mock.callCount(), 0, "a synthetic signal would repaint the first frame");
+		assert.equal(resizeCount, 0);
+		process.emit("SIGWINCH");
+		assert.equal(resizeCount, 1, "a real reflow can end at the original size");
 
 		ioctlColumns = 60;
 		ioctlRows = 20;
@@ -155,7 +161,7 @@ test("ProcessTerminal reports the refreshed size after each SIGWINCH on an adopt
 		assert.equal(terminal.rows, 20);
 		assert.equal(lastResize.columns, 60);
 		assert.equal(lastResize.rows, 20);
-		assert.ok(resizeCount >= 1);
+		assert.equal(resizeCount, 2);
 
 		ioctlColumns = 120;
 		ioctlRows = 50;
@@ -163,6 +169,15 @@ test("ProcessTerminal reports the refreshed size after each SIGWINCH on an adopt
 		assert.equal(terminal.columns, 120);
 		assert.equal(terminal.rows, 50);
 		assert.deepEqual(lastResize, { columns: 120, rows: 50 });
+		assert.equal(resizeCount, 3);
+
+		terminal.stop();
+		t.mock.method(stdout._handle, "getWindowSize", () => -1);
+		terminal.start(() => {}, () => {});
+		assert.equal(kill.mock.callCount(), 1);
+		assert.deepEqual(kill.mock.calls[0]!.arguments, [process.pid, "SIGWINCH"]);
+		process.emit("SIGWINCH");
+		assert.equal(kill.mock.callCount(), 1, "a failed query in the signal handler must not signal again");
 	} finally {
 		terminal.stop();
 		if (stdoutDescriptor) Object.defineProperty(process, "stdout", stdoutDescriptor);
@@ -225,19 +240,11 @@ try:
         if event.get("columns") != wanted_cols or event.get("rows") != wanted_rows:
             raise SystemExit(f"refresh did not apply kernel size: {event}")
     else:
-        # start() may emit a resize at the original size; wait it out before resizing.
-        time.sleep(0.15)
         set_size(master, wanted_rows, wanted_cols)
-        time.sleep(0.05)
         proc.stdin.write(b"winch\\n")
         proc.stdin.flush()
-        deadline = time.time() + 5.0
-        event = None
-        while time.time() < deadline:
-            event = read_event(proc, "resize", timeout=max(0.1, deadline - time.time()))
-            if event.get("columns") == wanted_cols and event.get("rows") == wanted_rows:
-                break
-        else:
+        event = read_event(proc, "resize")
+        if event.get("columns") != wanted_cols or event.get("rows") != wanted_rows:
             raise SystemExit(f"terminal resize used stale size: {event}")
         proc.stdin.write(b"quit\\n")
         proc.stdin.flush()
@@ -557,5 +564,83 @@ test("fullscreen rows erase only the cells after their text", () => {
 		assert.ok(rows.get(3)!.endsWith("\x1b[K"), "an empty row is erased");
 	} finally {
 		tui.stop();
+	}
+});
+
+test("regular screen reuses only unchanged scrollback and keeps raw rows separate from terminal output", () => {
+	const terminal = new ResizableTerminal(40, 5);
+	const tui = new TuiMainScreen(terminal, true);
+	const chat = new TranscriptContainer();
+	const image = "\x1b_Ga=T,f=100,i=31,q=2;DATA\x1b\\";
+	const history = ["a\tb", image, ...Array.from({ length: 100 }, (_, i) => `line ${i}`)];
+	const tail = new Text("answer", 0, 0);
+	chat.addChild({ render: () => history, invalidate() {} });
+	chat.addChild(tail);
+	tui.addChild(chat);
+	const input = {
+		focused: false,
+		render() {
+			return [`> ${this.focused ? CURSOR_MARKER : ""}input`];
+		},
+		invalidate() {},
+	};
+	tui.addChild(input);
+	tui.setFocus(input);
+	tui.start();
+	try {
+		tui.renderNow();
+		terminal.writes.length = 0;
+		tail.setText("answer extended");
+		tui.renderNow();
+		const state = tui.captureRenderState();
+		assert.deepEqual(state.previousRawLines.slice(0, history.length), history);
+		assert.equal(stripTerminalSequences(state.previousLines[0]!), "a   b");
+		assert.equal(state.hardwareCursorRow, history.length + 1);
+		assert.ok(state.previousRawLines.at(-1)!.includes(CURSOR_MARKER));
+		assert.ok(!state.previousLines.at(-1)!.includes(CURSOR_MARKER));
+		assert.ok(!terminal.writes.join("").includes(image));
+		const overlay = tui.showOverlay(new Text("overlay", 0, 0), { width: 12 });
+		tui.renderNow();
+		const covered = tui.captureRenderState();
+		assert.ok(covered.previousLines.some((line) => line.includes("overlay")));
+		assert.ok(!covered.previousRawLines.at(-1)!.includes(CURSOR_MARKER));
+		overlay.hide();
+		tui.renderNow();
+		const restored = tui.captureRenderState();
+		assert.deepEqual(restored.previousLines, state.previousLines);
+		assert.deepEqual(restored.previousRawLines, state.previousRawLines);
+		terminal.writes.length = 0;
+		chat.replaceChild(0, new Text("new history", 0, 0));
+		tui.renderNow();
+		assert.match(terminal.writes.join(""), /d=I,i=31,/);
+		assert.equal(stripTerminalSequences(tui.captureRenderState().previousLines[0]!).trimEnd(), "new history");
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("regular scrollback stays attached to its transcript when the header grows or a message is removed", () => {
+	const tui = new TuiMainScreen(new ResizableTerminal(40, 5));
+	const header = new Text("header", 0, 0);
+	const chat = new TranscriptContainer();
+	const first = { render: () => ["first"], invalidate() {} };
+	const rows = Array.from({ length: 100 }, (_, i) => `history ${i}`);
+	chat.addChild(first);
+	chat.addChild({ render: () => ["second"], invalidate() {} });
+	chat.addChild({ render: () => rows, invalidate() {} });
+	tui.addChild(header);
+	tui.addChild(chat);
+	tui.start();
+	try {
+		tui.renderNow();
+		header.setText("header\nexpanded");
+		chat.addChild({ render: () => ["tail"], invalidate() {} });
+		tui.renderNow();
+		assert.deepEqual(tui.captureRenderState().previousRawLines.slice(2), ["first", "second", ...rows, "tail"]);
+		chat.removeChild(first);
+		tui.renderNow();
+		assert.deepEqual(tui.captureRenderState().previousRawLines.slice(2), ["second", ...rows, "tail"]);
+	} finally {
+		tui.stop({ preserveScreen: true });
 	}
 });

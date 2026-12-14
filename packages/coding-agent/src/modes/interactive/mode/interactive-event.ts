@@ -5,11 +5,10 @@
 
 import { Spacer } from "pi-tui";
 import type { AgentSessionEvent } from "../../../session/agent/agent-session.ts";
-import { createCompactionSummaryMessage, createCustomMessage } from "../../../shared/schema/messages.ts";
+import { createCustomMessage } from "../../../shared/schema/messages.ts";
 import { theme } from "../../../ui-kit/theme/theme.ts";
 import { CompactionStatusIndicator, RetryStatusIndicator } from "../components/chrome/status-indicator.ts";
 import { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
-import { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
 import { ThemedText } from "../components/render/themed-text.ts";
 import {
 	isEmbeddedStatus,
@@ -23,11 +22,10 @@ import {
 } from "./interactive-status.ts";
 import {
 	addCacheWarmingUsage,
-	addCompactionCostNotice,
 	addCustomEntryToChat,
 	addMessageToChat,
+	addToolToChat,
 	getMarkdownTransformers,
-	getRegisteredToolDefinition,
 	maybeShowCacheMissNotice,
 	maybeShowInstallChangeWarning,
 	maybeShowThinkingDropNotice,
@@ -111,23 +109,15 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 				const entries = host.sessionManager.buildContextEntries();
 				if (entries[0]?.id !== event.entry.id) break;
 				host.chatContainer.clear();
-				const branch = host.sessionManager.getBranch();
-				const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
-				const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
-				const retainedEntries = entries.slice(1);
-				renderSessionEntries(host, retainedEntries.filter((entry) => !entriesAfterCompaction.has(entry.id)));
-				addMessageToChat(host, 
-					createCompactionSummaryMessage(event.entry.summary, event.entry.tokensBefore, event.entry.timestamp),
-				);
-				if (event.entry.usage) {
-					addCompactionCostNotice(host, {
-						type: "compaction_cost",
-						kind: "compaction",
-						usage: event.entry.usage,
-					});
-				}
-				renderSessionEntries(host, retainedEntries.filter((entry) => entriesAfterCompaction.has(entry.id)));
-				for (const entryId of entriesAfterCompaction) host.entriesRenderedByBoundaryCompaction.add(entryId);
+				// Context is [cut, ...retained, ...tail]. The tail starts at the cut's direct child.
+				const child = entries.findIndex((entry) => entry.parentId === event.entry.id);
+				const split = child === -1 ? entries.length : child;
+				const retained = entries.slice(1, split);
+				retained.push(event.entry);
+				renderSessionEntries(host, retained);
+				const tail = entries.slice(split);
+				renderSessionEntries(host, tail);
+				for (const entry of tail) host.entriesRenderedByBoundaryCompaction.add(entry.id);
 				syncContextUiState(host, entries, true);
 				invalidateActiveFooter(host);
 				host.ui.requestRender();
@@ -178,36 +168,21 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 				// Markdown rebuild is coalesced. Tool-argument rebuilds are coalesced inside the row.
 				host.streamingContentCoalescer.schedule();
 
+				// The partial is live and may already contain the next tool. Mount every
+				// new row, but an argument delta only invalidates the indicated call.
+				const update = event.assistantMessageEvent;
+				const target = update.type === "toolcall_delta" ? event.message.content[update.contentIndex] : undefined;
 				let addedToolRow = false;
-				for (const content of host.streamingMessage.content) {
-					if (content.type === "toolCall") {
-						if (!host.pendingTools.has(content.id)) {
-							const component = new ToolExecutionComponent(
-								content.name,
-								content.id,
-								content.arguments,
-								{
-									showImages: host.settingsManager.getShowImages(),
-									imageWidthCells: host.settingsManager.getImageWidthCells(),
-									outputPad: host.outputPad,
-								},
-								getRegisteredToolDefinition(host, content.name),
-								host.ui,
-								host.sessionManager.getCwd(),
-							);
-							component.setExpanded(host.toolOutputExpanded);
-							host.chatContainer.addChild(component);
-							host.pendingTools.set(content.id, component);
-							addedToolRow = true;
-						} else {
-							const component = host.pendingTools.get(content.id);
-							if (component) {
-								component.updateArgs(content.arguments);
-							}
-						}
+				for (const content of event.message.content) {
+					if (content.type !== "toolCall") continue;
+					const row = host.pendingTools.get(content.id);
+					if (!row) {
+						host.pendingTools.set(content.id, addToolToChat(host, content.name, content.id, content.arguments));
+						addedToolRow = true;
+					} else if (target?.type !== "toolCall" || target === content) {
+						row.updateArgs(content.arguments);
 					}
 				}
-				// The new row is already built. Later argument deltas repaint on the coalesced frame.
 				if (addedToolRow) host.ui.requestRender();
 			}
 			break;
@@ -264,25 +239,10 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 			if (event.parentToolCallId) break;
 			let component = host.pendingTools.get(event.toolCallId);
 			if (!component) {
-				component = new ToolExecutionComponent(
-					event.toolName,
-					event.toolCallId,
-					event.args,
-					{
-						showImages: host.settingsManager.getShowImages(),
-						imageWidthCells: host.settingsManager.getImageWidthCells(),
-						outputPad: host.outputPad,
-					},
-					getRegisteredToolDefinition(host, event.toolName),
-					host.ui,
-					host.sessionManager.getCwd(),
-				);
-				component.setExpanded(host.toolOutputExpanded);
-				host.chatContainer.addChild(component);
+				component = addToolToChat(host, event.toolName, event.toolCallId, event.args);
 				host.pendingTools.set(event.toolCallId, component);
 			}
 			component.markExecutionStarted();
-			host.ui.requestRender();
 			break;
 		}
 
@@ -369,22 +329,11 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 					throw new Error("Completed compaction is missing from the session context");
 				}
 				host.chatContainer.clear();
-				// The latest compaction is prepended for model context; append it below at its chronological position.
-				renderSessionEntries(host, entries.slice(1));
-				addMessageToChat(host, 
-					createCompactionSummaryMessage(
-						event.result.summary,
-						event.result.tokensBefore,
-						new Date().toISOString(),
-					),
-				);
-				if (event.result.usage) {
-					addCompactionCostNotice(host, {
-						type: "compaction_cost",
-						kind: "compaction",
-						usage: event.result.usage,
-					});
-				}
+				// Show the summary and its billing notice after the retained entries, not at the head.
+				const retained = entries.slice(1);
+				const { summary, tokensBefore, usage } = event.result;
+				retained.push({ ...entries[0], summary, tokensBefore, usage });
+				renderSessionEntries(host, retained);
 				syncContextUiState(host, entries, true);
 				invalidateActiveFooter(host);
 			} else if (event.errorMessage) {

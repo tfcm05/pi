@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -254,6 +255,60 @@ test("identical source shares transformed text, never ESM state or the original 
 	assert.deepEqual(b.default(), [1, other]);
 	assert.deepEqual(a.default(), [2, entry]);
 	assert.equal(fs.readdirSync(objects).length, 1);
+});
+
+test("validated graphs reuse the live namespace without another entry resolution", async (t) => {
+	const { entry, load, write } = createFixture(t, {
+		"src/index.ts": `import { name } from "./name.ts";
+			let read = () => { read = () => name + "!"; return name; };
+			export { read as default };`,
+		"src/name.ts": `export const name = "one";`,
+	});
+	const first = await load();
+	assert.equal(first.default(), "one");
+	const url = pathToFileURL(entry).href;
+	let resolutions = 0;
+	const hook = registerHooks({
+		resolve(specifier, context, next) {
+			if (specifier.startsWith(url)) resolutions++;
+			return next(specifier, context);
+		},
+	});
+	t.after(() => hook.deregister());
+	assert.equal((await load()).default(), "one!");
+	assert.equal(resolutions, 0);
+	write("src/name.ts", `export const name = "two";`);
+	assert.equal((await load()).default(), "two");
+	assert.ok(resolutions > 0);
+	assert.equal(first.default(), "one!");
+});
+
+test("concurrent loads wait for the entry's top-level await before exposing its exports", async (t) => {
+	const { load } = createFixture(t, {
+		"src/index.ts": `import { entered, ready } from "gate";
+			entered(); await ready; export default () => 42;`,
+	});
+	const entered = Promise.withResolvers<void>();
+	const ready = Promise.withResolvers<void>();
+	const virtualModules = { gate: { entered: entered.resolve, ready: ready.promise } };
+	const first = load({ virtualModules });
+	await entered.promise;
+	const second = load({ virtualModules });
+	setImmediate(ready.resolve);
+	const [a, b] = await Promise.all([first, second]);
+	assert.equal(a, b);
+	assert.equal(b.default(), 42);
+});
+
+test("thenable entries can resolve to a different module namespace on each import", async (t) => {
+	const { load } = createFixture(t, {
+		"src/index.ts": `let calls = 0;
+			export function then(resolve) { resolve(++calls === 1 ? import("./one.ts") : import("./two.ts")); }`,
+		"src/one.ts": `export default () => 1;`,
+		"src/two.ts": `export default () => 2;`,
+	});
+	assert.equal((await load()).default(), 1);
+	assert.equal((await load()).default(), 2);
 });
 
 test("cycles use one module identity across extensionless, .js and .ts paths", async (t) => {

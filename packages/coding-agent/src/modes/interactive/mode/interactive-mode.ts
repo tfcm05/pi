@@ -836,12 +836,10 @@ export class InteractiveMode {
 			this.builtInHeader = new Text("", 0, 0);
 			this.headerContainer.addChild(this.builtInHeader);
 		}
-		this.ui.requestRender();
 
 		// Enable input handlers before the first paint; managed tools are ensured after that.
 		hostOps.setupKeyHandlers(this);
 		hostOps.setupEditorSubmitHandler(this);
-		this.ui.requestRender();
 
 		// Paint history before extension bind / session_start so interactive is ready earlier.
 		// Same renderBeforeBind path as hot rebind; resources and dialogs land after the first paint.
@@ -861,24 +859,18 @@ export class InteractiveMode {
 		onThemeChange(() => {
 			this.ui.invalidate();
 			hostOps.updateEditorBorderColor(this);
-			this.ui.requestRender();
 		});
 
-		// Set up git branch watcher (uses provider instead of footer)
-		this.footerDataProvider.onBranchChange(() => {
-			hostOps.invalidateActiveFooter(this);
-			this.ui.requestRender();
-		});
+		// Rebinding already initialized the footer's provider count.
+		this.footerDataProvider.onBranchChange(() => hostOps.invalidateActiveFooter(this));
 
-		// Initialize available provider count for footer display
-		await hostOps.updateAvailableProviderCount(this);
-
-		// Flush the completed startup state before loading the remaining syntax grammars.
+		// Keep the synchronous highlighter load out of init. The second stage yields
+		// again so pending terminal input can run before the full grammar registry.
 		this.ui.renderNow();
-		void loadSyntaxHighlight().loadAllHighlightLanguages().then(() => {
+		setImmediate(async () => {
 			if (!this.isInitialized) return;
-			this.ui.invalidate();
-			this.ui.requestRender();
+			const needsRepaint = await loadSyntaxHighlight().loadAllHighlightLanguages();
+			if (needsRepaint && this.isInitialized) this.ui.invalidate();
 		});
 	}
 

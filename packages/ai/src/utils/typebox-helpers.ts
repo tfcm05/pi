@@ -1,4 +1,4 @@
-import { type TUnsafe, Type } from "typebox";
+import { type TUnsafe, Unsafe } from "typebox";
 
 /**
  * Creates a string enum schema compatible with Google's API and other providers
@@ -15,9 +15,9 @@ export function StringEnum<T extends readonly string[]>(
 	values: T,
 	options?: { description?: string; default?: T[number] },
 ): TUnsafe<T[number]> {
-	return Type.Unsafe<T[number]>({
+	return Unsafe<T[number]>({
 		type: "string",
-		enum: values as any,
+		enum: values,
 		...(options?.description && { description: options.description }),
 		...(options?.default && { default: options.default }),
 	});

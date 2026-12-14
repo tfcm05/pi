@@ -11,6 +11,7 @@ import { setExtensionHostProvider } from "../src/core/extensions/host/registrati
 import extensionsManager from "../src/extensions/extmgr/index.ts";
 import { ModelConfig } from "../src/models/catalog/model-config.ts";
 import { DefaultPackageManager } from "../src/packages/package-manager.ts";
+import { applyPatterns } from "../src/packages/resource-discovery.ts";
 import { DefaultResourceLoader } from "../src/resources/resource-loader.ts";
 import { SettingsManager } from "../src/settings/settings-manager.ts";
 import { generateDiffString, generateEditDiff, generateUnifiedPatch } from "../src/tools/files/edit-diff.ts";
@@ -34,9 +35,13 @@ test("plain resources and unversioned packages leave optional work off the start
 	assert.deepEqual(parseFrontmatter("\uFEFFplain\r\ntext"), { frontmatter: {}, body: "plain\ntext" });
 	initTheme("dark");
 	assert.deepEqual(new CodeHighlighter().highlight("plain", undefined), [theme.fg("mdCodeBlock", "plain")]);
-	for (const id of ["diff", "hosted-git-info", "semver", "yaml", "highlight.js/lib/core.js"]) {
+	const path = join(cwd, "example.ts");
+	assert.equal(applyPatterns([path], ["-example.ts"], cwd).size, 0);
+	for (const id of ["diff", "hosted-git-info", "ignore", "minimatch", "semver", "yaml", "highlight.js/lib/core.js"]) {
 		assert.equal(require.cache[require.resolve(id)], undefined, id);
 	}
+	assert.ok(applyPatterns([path], ["*.ts"], cwd).has(path));
+	assert.ok(require.cache[require.resolve("minimatch")]);
 	packages.getInstalledPath("npm:@example/plugin@^1.2", "project");
 	assert.ok(require.cache[require.resolve("semver")]);
 	assert.equal(parseGitUrl("git:github.com/owner/plugin@v1.2.3")?.ref, "v1.2.3");
@@ -88,6 +93,8 @@ test("models.json reuses validation, not file contents, and only allows partial 
 	assert.equal(valid.getError(), undefined);
 	const input: ("text" | "image")[] | undefined = valid.getProvider("test")?.models?.[0].input;
 	assert.deepEqual(input, ["image"]);
+	assert.ok(Object.isFrozen(valid.getProvider("test")));
+	assert.ok(Object.isFrozen(input));
 
 	const models = [{ id: "demo", cost: { input: 1 } }];
 	writeFileSync(path, JSON.stringify({ providers: { test: { models } } }));
@@ -121,14 +128,29 @@ test("Markdown and tools share the same initial and deferred grammars", async ()
 	assert.equal(renderer.highlight(sql, "sql"), plain);
 	const syntax = loadSyntaxHighlight();
 	const initial = syntax.getHighlightLanguageCount();
-	await syntax.loadAllHighlightLanguages();
+	assert.equal(await syntax.loadAllHighlightLanguages(), true, "initial code needs a repaint");
 	assert.ok(syntax.getHighlightLanguageCount() > initial);
 	const highlighted = renderer.highlight(sql, "sql");
 	assert.notDeepEqual(highlighted, plain);
 	assert.deepEqual(markdown.highlightCode?.(sql, "sql"), highlighted);
+	assert.equal(await syntax.loadAllHighlightLanguages(), false, "a warm worker needs no second repaint");
 	assert.equal(setTheme("light").success, true);
 	assert.notEqual(renderer.highlight(sql, "sql"), highlighted);
 	assert.deepEqual(markdown.highlightCode?.(sql, "sql"), renderer.highlight(sql, "sql"));
+});
+
+test("syntax colors follow nested spans and leave escaped source and line boundaries intact", () => {
+	const { renderHighlightedHtml } = loadSyntaxHighlight();
+	const styles = {
+		keyword: (text: string) => `[${text}]`,
+		title: (text: string) => `{${text}}`,
+		default: (text: string) => `(${text})`,
+	};
+	const html =
+		'<span class="hljs-keyword">if &lt;\n\n&amp;<span class="xml">nested</span>' +
+		"<span class='other hljs-title.class'>A&#x27;B</span>else</span>&lt;span&gt;";
+	assert.equal(renderHighlightedHtml(html, styles), "[if <]\n\n[&][nested]{A'B}[else](<span>)");
+	assert.equal(renderHighlightedHtml("&amp;lt; &#62; &bogus; &quot;"), '&lt; > &bogus; "');
 });
 
 test("extension manager completes without the UI and refreshes sources on session replacement", async (t) => {
@@ -169,6 +191,7 @@ test("extension manager completes without the UI and refreshes sources on sessio
 	assert.ok(shortcut);
 	await shortcut.handler(ctx);
 	assert.match(String(output.mock.calls.at(-1)?.arguments[0]), /local extensions/i);
+	assert.equal(require.cache[require.resolve("../src/shared/settings/settings-schema.ts")], undefined);
 });
 
 test("extension imports evaluate the TUI, host and validators independently and share their bindings", async (t) => {
@@ -194,9 +217,9 @@ test("extension imports evaluate the TUI, host and validators independently and 
 	const entry = join(root, "extension.ts");
 	writeFileSync(entry, `import type { ExtensionAPI } from "pi-coding-agent";
 		import type { Text } from "pi-tui";
-		import { Type } from "typebox";
+		import type { Type } from "typebox";
 		export default (pi: ExtensionAPI) => {
-			if (Type) pi.on("session_start", name => import(name));
+			pi.on("session_start", name => import(name));
 		};`);
 	const result = await loadExtensionsCached([entry], root);
 	assert.deepEqual(result.errors, []);
@@ -210,6 +233,15 @@ test("extension imports evaluate the TUI, host and validators independently and 
 	assert.ok(!loaded.has(hostUrl) && !loaded.has(compileUrl) && !loaded.has(valueUrl));
 	const tuiUrl = import.meta.resolve("pi-tui");
 	assert.ok(!loaded.has(tuiUrl));
+	const typeboxUrl = new URL("../src/core/extensions/host/typebox-api.ts", import.meta.url).href;
+	assert.ok(!loaded.has(typeboxUrl));
+	const typebox = await load("typebox");
+	assert.ok(loaded.has(typeboxUrl));
+	assert.equal(typeof typebox.Type, "object");
+	assert.equal(typebox.Type, typebox.default);
+	assert.equal(typebox.Type, (await load("@sinclair/typebox")).Type);
+	assert.equal(typebox.Type, (await load("pi-ai")).Type);
+	assert.equal(typebox.Type, (await load("pi-ai/compat")).Type);
 	const tui = await load("pi-tui");
 	assert.ok(loaded.has(tuiUrl));
 	assert.equal(typeof tui.Editor, "function");

@@ -1,6 +1,58 @@
 import { open } from "node:fs/promises";
+import type { AgentToolResult } from "pi-agent-core";
 import { createOutputFileStream, type OutputFileResult, type OutputFileStream } from "../utils/storage/output-files.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	formatSize,
+	type TruncationResult,
+	truncateHead,
+	truncateTail,
+} from "./truncate.ts";
+
+/** File listings and search matches have their own row limits. Only keep enough text for the byte cap. */
+export class FileListOutput {
+	private readonly rows: string[] = [];
+	private bytes = 0;
+	private embeddedLines = 0;
+	private endsWithLF = false;
+	count = 0;
+
+	push(row: string): void {
+		// Keep a character beyond the cap plus a possible trailing LF so truncateHead can decide the cut.
+		if (this.bytes <= DEFAULT_MAX_BYTES + 1) this.rows.push(row.slice(0, DEFAULT_MAX_BYTES + 2));
+		this.bytes += Buffer.byteLength(row) + (this.count ? 1 : 0);
+		this.count++;
+	}
+
+	/** Custom glob and directory entries may contain literal newlines. */
+	pushPath(path: string): void {
+		for (let i = path.indexOf("\n"); i !== -1; i = path.indexOf("\n", i + 1)) this.embeddedLines++;
+		this.endsWithLF = !path || path.endsWith("\n");
+		this.push(path);
+	}
+
+	result<T extends { truncation?: TruncationResult }>(
+		empty: string,
+		details: T,
+		limitNotice?: string,
+		lineNotice?: string,
+	): AgentToolResult<T | undefined> {
+		let text = this.count ? this.rows.join("\n") : empty;
+		const notices = limitNotice ? [limitNotice] : [];
+		if (this.bytes > DEFAULT_MAX_BYTES) {
+			const truncation = truncateHead(text, { maxLines: Number.MAX_SAFE_INTEGER });
+			truncation.totalBytes = this.bytes;
+			truncation.totalLines = this.count + this.embeddedLines - Number(this.endsWithLF);
+			details.truncation = truncation;
+			text = truncation.content;
+			notices.push(`${formatSize(DEFAULT_MAX_BYTES)} limit reached`);
+		}
+		if (lineNotice) notices.push(lineNotice);
+		if (notices.length) text += `\n\n[${notices.join(". ")}]`;
+		return { content: [{ type: "text", text }], details: notices.length ? details : undefined };
+	}
+}
 
 export interface OutputAccumulatorOptions {
 	maxLines?: number;
@@ -19,10 +71,6 @@ export interface FullOutput {
 	content: string;
 	/** Whether `content` omits part of the output. */
 	truncated: boolean;
-}
-
-function byteLength(text: string): number {
-	return Buffer.byteLength(text, "utf-8");
 }
 
 /**
@@ -48,7 +96,6 @@ export class OutputAccumulator {
 	private completedLines = 0;
 	private totalLines = 0;
 	private currentLineBytes = 0;
-	private hasOpenLine = false;
 	private finished = false;
 
 	private tempFile: OutputFileStream | undefined;
@@ -81,34 +128,20 @@ export class OutputAccumulator {
 		}
 		this.finished = true;
 		this.appendDecodedText(this.decoder.decode());
-		if (this.shouldUseTempFile()) {
-			this.ensureTempFile();
-		}
+		if (this.shouldUseTempFile()) this.ensureTempFile();
+		else this.rawChunks = [];
 	}
 
 	snapshot(options: { persistIfTruncated?: boolean } = {}): OutputSnapshot {
-		const tailTruncation = truncateTail(this.getRetainedText(), {
-			maxLines: this.maxLines,
-			maxBytes: this.maxBytes,
-		});
-		const truncated = this.totalLines > this.maxLines || this.totalDecodedBytes > this.maxBytes;
-		const truncatedBy = truncated
-			? (tailTruncation.truncatedBy ?? (this.totalDecodedBytes > this.maxBytes ? "bytes" : "lines"))
-			: null;
-		const truncation: TruncationResult = {
-			...tailTruncation,
-			truncated,
-			truncatedBy,
-			totalLines: this.totalLines,
-			totalBytes: this.totalDecodedBytes,
-			maxLines: this.maxLines,
-			maxBytes: this.maxBytes,
-		};
-
-		if (options.persistIfTruncated && truncation.truncated) {
-			this.ensureTempFile();
+		const truncation = truncateTail(this.getRetainedText(), { maxLines: this.maxLines, maxBytes: this.maxBytes });
+		truncation.totalLines = this.totalLines;
+		truncation.totalBytes = this.totalDecodedBytes;
+		// A retained suffix may fit by itself even though earlier output has already been dropped.
+		if (this.totalLines > this.maxLines || this.totalDecodedBytes > this.maxBytes) {
+			truncation.truncated = true;
+			truncation.truncatedBy ??= this.totalDecodedBytes > this.maxBytes ? "bytes" : "lines";
+			if (options.persistIfTruncated) this.ensureTempFile();
 		}
-
 		return { content: truncation.content, truncation, fullOutputFile: this.tempFile?.result };
 	}
 
@@ -126,6 +159,14 @@ export class OutputAccumulator {
 	 */
 	async readFullOutput(maxBytes: number): Promise<FullOutput> {
 		const fullOutputFile = this.tempFile?.result;
+		// Short commands and line-only spills often still have the whole decoded result in memory.
+		if (
+			this.finished &&
+			this.tailBytes === this.totalDecodedBytes &&
+			(!fullOutputFile || (fullOutputFile.kind === "saved" && this.totalRawBytes <= maxBytes))
+		) {
+			return { content: this.tailText, truncated: false };
+		}
 		if (!fullOutputFile) {
 			return { content: new TextDecoder().decode(Buffer.concat(this.rawChunks)), truncated: false };
 		}
@@ -166,7 +207,7 @@ export class OutputAccumulator {
 			return;
 		}
 
-		const bytes = byteLength(text);
+		const bytes = Buffer.byteLength(text);
 		this.totalDecodedBytes += bytes;
 		this.tailText += text;
 		this.tailBytes += bytes;
@@ -174,48 +215,24 @@ export class OutputAccumulator {
 			this.trimTail();
 		}
 
-		let newlines = 0;
 		let lastNewline = -1;
 		for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
-			newlines++;
+			this.completedLines++;
 			lastNewline = i;
 		}
-		if (newlines === 0) {
-			this.currentLineBytes += bytes;
-			this.hasOpenLine = true;
-		} else {
-			this.completedLines += newlines;
-			const tail = text.slice(lastNewline + 1);
-			this.currentLineBytes = byteLength(tail);
-			this.hasOpenLine = tail.length > 0;
-		}
-		this.totalLines = this.completedLines + (this.hasOpenLine ? 1 : 0);
+		this.currentLineBytes =
+			lastNewline === -1 ? this.currentLineBytes + bytes : Buffer.byteLength(text.slice(lastNewline + 1));
+		this.totalLines = this.completedLines + Number(this.currentLineBytes > 0);
 	}
 
 	private trimTail(): void {
-		const buffer = Buffer.from(this.tailText, "utf-8");
-		if (buffer.length <= this.maxRollingBytes) {
-			this.tailBytes = buffer.length;
-			return;
-		}
-
+		// Encode at most one window plus the character before it, not the entire incoming chunk.
+		const buffer = Buffer.from(this.tailText.slice(-this.maxRollingBytes - 1));
 		let start = buffer.length - this.maxRollingBytes;
-		while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) {
-			start++;
-		}
-
-		this.tailStartsAtLineBoundary = start === 0 ? this.tailStartsAtLineBoundary : buffer[start - 1] === 0x0a;
+		while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start++;
+		this.tailStartsAtLineBoundary = buffer[start - 1] === 0x0a;
 		this.tailText = buffer.subarray(start).toString("utf-8");
-		this.tailBytes = byteLength(this.tailText);
-	}
-
-	private getSnapshotText(): string {
-		if (this.tailStartsAtLineBoundary) {
-			return this.tailText;
-		}
-
-		const firstNewline = this.tailText.indexOf("\n");
-		return firstNewline === -1 ? this.tailText : this.tailText.slice(firstNewline + 1);
+		this.tailBytes = buffer.length - start;
 	}
 
 	/**
@@ -224,7 +241,8 @@ export class OutputAccumulator {
 	 * nothing is left, so it keeps the end of that line instead.
 	 */
 	private getRetainedText(): string {
-		const clippedText = this.getSnapshotText();
+		if (this.tailStartsAtLineBoundary) return this.tailText;
+		const clippedText = this.tailText.slice(this.tailText.indexOf("\n") + 1);
 		return clippedText.trim().length === 0 ? this.tailText : clippedText;
 	}
 

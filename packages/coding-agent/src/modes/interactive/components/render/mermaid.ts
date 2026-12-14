@@ -1,28 +1,19 @@
-import { getCapabilities, Marked, type Token } from "pi-tui";
-import type { AnsiTheme, MermaidArt } from "lovely-mermaid";
+import { getCapabilities, type Token } from "pi-tui";
+import { lexMarkdownBlocks } from "pi-tui/dist/markdown-parser.js";
+import type { AnsiTheme, MermaidArt, render, toAnsi } from "lovely-mermaid";
 import type { MarkdownTransformer } from "../../../../core/extensions/contract/types.ts";
 import type { MermaidRenderingMode } from "../../../../settings/settings-manager.ts";
 import type { Theme, ThemeColor } from "../../../../ui-kit/theme/theme.ts";
 
-const markdownParser = new Marked();
-
-type LovelyMermaid = Pick<typeof import("lovely-mermaid"), "render" | "toAnsi">;
+type LovelyMermaid = { render: typeof render; toAnsi: typeof toAnsi };
 let lovelyMermaid: LovelyMermaid | undefined;
 let lovelyMermaidLoading: Promise<LovelyMermaid> | undefined;
 
-function ensureLovelyMermaid(): LovelyMermaid | undefined {
-	if (lovelyMermaid) return lovelyMermaid;
-	void ensureLovelyMermaidLoaded();
-	return undefined;
-}
-
 /** Awaitable warm-up for tests / first paint. */
-export async function ensureLovelyMermaidLoaded(): Promise<LovelyMermaid> {
-	if (lovelyMermaid) return lovelyMermaid;
+export function ensureLovelyMermaidLoaded(): Promise<LovelyMermaid> {
 	lovelyMermaidLoading ??= import("lovely-mermaid").then((mod) => {
-		const loaded: LovelyMermaid = { render: mod.render, toAnsi: mod.toAnsi };
-		lovelyMermaid = loaded;
-		return loaded;
+		lovelyMermaid = { render: mod.render, toAnsi: mod.toAnsi };
+		return lovelyMermaid;
 	});
 	return lovelyMermaidLoading;
 }
@@ -106,14 +97,14 @@ export function createMermaidMarkdownTransformer(options: MermaidTransformerOpti
 			return markdown;
 		}
 
-		const mermaid = ensureLovelyMermaid();
+		const mermaid = lovelyMermaid;
 		if (!mermaid) {
-			void lovelyMermaidLoading?.then(() => options.onReady?.());
+			void ensureLovelyMermaidLoaded().then(() => options.onReady?.());
 			return markdown;
 		}
 
-		return markdownParser
-			.lexer(markdown)
+		// The Markdown component parses inline styles after all extension transforms have run.
+		return lexMarkdownBlocks(markdown)
 			.map((token) => {
 				if (!isMermaid(token)) return token.raw;
 				const art = mermaid.render(token.text);
