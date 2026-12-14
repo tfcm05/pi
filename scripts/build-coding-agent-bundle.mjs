@@ -44,37 +44,15 @@ const syncEntryPlugin = {
 	},
 };
 
-const lazyJitiPlugin = {
-	name: "lazy-jiti-transform",
-	setup(build) {
-		build.onResolve({ filter: /^jiti\/static$/ }, () => ({
-			namespace: "lazy-jiti",
-			path: "jiti/static",
-		}));
-		build.onLoad({ filter: /.*/, namespace: "lazy-jiti" }, () => ({
-			contents: `
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-let createJitiImpl;
-
-export function createJiti(...args) {
-	createJitiImpl ??= require("jiti").createJiti;
-	return createJitiImpl(...args);
-}
-`,
-			loader: "js",
-		}));
-	},
-};
-
 function commonBuildOptions() {
 	return {
 		absWorkingDir: repoRoot,
 		banner,
 		bundle: true,
 		define: { PI_BUNDLED_NODE: "true" },
-		external: ["@silvia-odwyer/photon-node"],
+		// Only standalone binaries embed Babel. Don't duplicate jiti in a Node chunk.
+		alias: { "jiti/static": "jiti" },
+		external: [...allowedExternalPackages],
 		format: "esm",
 		legalComments: "none",
 		logLevel: "warning",
@@ -82,11 +60,6 @@ function commonBuildOptions() {
 		minifySyntax: true,
 		minifyWhitespace: true,
 		platform: "node",
-		// The source uses jiti/static so Bun embeds its Babel transform. The Node
-		// package replaces it with a synchronous lazy require so jiti loads only
-		// when importing an extension; Babel remains deferred until a cache miss
-		// needs transformation.
-		plugins: [lazyJitiPlugin],
 		sourcemap: false,
 		target: "node22.19",
 		// Do not apply the monorepo's source-oriented path aliases while bundling
@@ -167,7 +140,7 @@ const mainResult = await build({
 		// split graph, not as a standalone sidecar: classes must be shared with main.
 		"extension-entry": join(codingAgentDistDir, "api", "extension-entry.js"),
 	},
-	plugins: [lazyJitiPlugin, syncEntryPlugin],
+	plugins: [syncEntryPlugin],
 	outdir: bundleDir,
 	chunkNames: "chunks/[name]-[hash]",
 	splitting: true,

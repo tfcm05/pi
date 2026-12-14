@@ -5,7 +5,8 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -269,6 +270,52 @@ test("a mixed ESM dependency runs once and rechecks its local require on reload"
 	}
 	assert.equal(readFileSync(marker, "utf8"), "runrun");
 });
+
+for (const mode of ["disabled", "fallback", "deferred"] as const) {
+	test(`jiti ${mode}: local JS and JSON reload without replay or global cache eviction`, async (t) => {
+		const cwd = extensionDir(t);
+		const saved = process.env.PI_EXTENSION_CACHE;
+		process.env.PI_EXTENSION_CACHE = mode === "disabled" ? "0" : "1";
+		t.after(() => {
+			if (saved === undefined) delete process.env.PI_EXTENSION_CACHE;
+			else process.env.PI_EXTENSION_CACHE = saved;
+		});
+		const entry = join(cwd, "extension.ts");
+		const marker = join(cwd, "marker");
+		const config = join(cwd, "config.json");
+		const require = createRequire(entry);
+		mkdirSync(join(cwd, "node_modules", "dependency"), { recursive: true });
+		writeFileSync(join(cwd, "node_modules", "dependency", "index.js"), `module.exports = {};`);
+		const dependency = require("dependency") as { loaded?: boolean };
+		dependency.loaded = true;
+		writeFileSync(config, `{"name":"outside"}`);
+		const outside: unknown = require(config);
+		writeFileSync(join(cwd, "helper.cjs"), `module.exports = { config: require("./config.json") };`);
+		writeFileSync(join(cwd, "mixed.mjs"), `import { appendFileSync } from "node:fs";
+			appendFileSync(${JSON.stringify(marker)}, "run");
+			export const config = require("./helper.cjs").config;`);
+		writeFileSync(join(cwd, "local.cts"), `import { config } from "./mixed.mjs";
+			if (!require("dependency").loaded) throw new Error("duplicate package");
+			if (require("./config.json") !== config) throw new Error("duplicate JSON");
+			export const name: string = config.name;`);
+		writeFileSync(entry, mode === "deferred"
+			? `export default async pi => {
+				const file = "./local.cts";
+				const { name } = await import(file);
+				pi.registerFlag(name, { type: "boolean" });
+			}`
+			: `import { name } from "./local.cts"; export default pi => pi.registerFlag(name, { type: "boolean" });`);
+		for (const name of ["first", "other"]) {
+			writeFileSync(config, `\uFEFF${JSON.stringify({ name })}`);
+			const result = await loadExtensionsCached([entry], cwd);
+			assert.deepEqual(result.errors, []);
+			assert.deepEqual([...result.extensions[0].flags.keys()], [name]);
+			assert.equal(require(config), outside);
+			assert.equal(require("dependency"), dependency);
+		}
+		assert.equal(readFileSync(marker, "utf8"), "runrun");
+	});
+}
 
 test("a top-level dynamic link failure never replays an already executing graph", async (t) => {
 	const cwd = extensionDir(t);

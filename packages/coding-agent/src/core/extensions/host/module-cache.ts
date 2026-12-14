@@ -10,7 +10,7 @@ export interface ExtensionModuleCacheOptions {
 	aliases?: Record<string, string>;
 	virtualModules?: Record<string, unknown>;
 	cacheRoot?: string;
-	loadDeferred?: (file: string) => unknown;
+	loadDeferred?: (file: string, source: string, onRead: (file: string, source: string) => void) => unknown;
 	onDiagnostic?: (message: string) => void;
 }
 
@@ -27,7 +27,7 @@ interface Graph {
 	objects: string;
 	aliases?: Record<string, string>;
 	virtualModules?: Record<string, unknown>;
-	loadDeferred?: (file: string) => unknown;
+	loadDeferred?: ExtensionModuleCacheOptions["loadDeferred"];
 	files: Map<string, string>;
 	resolutions: Map<string, string>;
 	deferred: Map<string, string>;
@@ -261,7 +261,9 @@ function installHooks(): void {
 				!/\b(?:const|let|var|import)\s+(?:\*\s+as\s+)?module\b/.test(raw);
 			if (JITI_ONLY.test(file) || commonExports || needsModule) {
 				if (!graph.started || !graph.loadDeferred) throw new Error(`unsupported extension dependency ${file}`);
-				const value = graph.loadDeferred(file);
+				const value = graph.loadDeferred(file, raw, (dependency, source) => {
+					graph.files.set(dependency, hash("sha256", TRANSFORM + source));
+				});
 				const namespace = { default: value, ...(value && typeof value === "object" ? value : {}) };
 				hosts.set(url, namespace);
 				return { format: "module", source: shimSource(url, namespace), shortCircuit: true };

@@ -6,9 +6,10 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Provider } from "pi-ai";
 import type { KeyId } from "pi-tui";
-import type { createJiti } from "jiti";
+import type { createJiti, Jiti, JitiResolveOptions, ModuleCache, NodeModule } from "jiti";
 import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode, LEGACY_PACKAGE_SCOPES } from "../../../utils/storage/config.ts";
 import { canonicalizePath, resolvePath } from "../../../utils/storage/paths.ts";
+import { stripBom } from "../../../utils/render/text.ts";
 import { createEventBus, type EventBus } from "../../../utils/event-bus.ts";
 import type { ExecOptions } from "../../../utils/process/exec.ts";
 import { execCommand } from "../../../utils/process/exec.ts";
@@ -35,6 +36,7 @@ import type {
 	ToolRendererResolver,
 } from "../contract/types.ts";
 import { STALE_EXTENSION_CTX_MESSAGE } from "../contract/extension-values.ts";
+import type * as ExtensionModuleCache from "./module-cache.ts";
 import { extensionHostState, resolveExtensionHost } from "./registrations.ts";
 
 const require = createRequire(import.meta.url);
@@ -45,20 +47,24 @@ const isNodeSeaBinary =
 const isTypeScriptSourceRuntime = !isBunBinary && path.extname(fileURLToPath(import.meta.url)) === ".ts";
 const usesEmbeddedModules = isBunBinary || isNodeSeaBinary || isBundledNode;
 
-let createJitiPromise: Promise<typeof createJiti> | undefined;
-let moduleCachePromise: Promise<typeof import("./module-cache.ts")> | undefined;
+let moduleCachePromise: Promise<typeof ExtensionModuleCache> | undefined;
 
 /** Loaded on demand: cold paths (print/rpc startup) never pay for the cache module. */
-function getModuleCache(): Promise<typeof import("./module-cache.ts")> {
+function getModuleCache(): Promise<typeof ExtensionModuleCache> {
 	moduleCachePromise ??= import("./module-cache.ts");
 	return moduleCachePromise;
 }
 
+// The Node CLI and its synchronous deferred hook share the installed lazy transform.
+const createNodeJiti: typeof createJiti = (id, options) => {
+	const runtime = require("jiti") as { createJiti: typeof createJiti };
+	return runtime.createJiti(id, options);
+};
+
 function getCreateJiti(): Promise<typeof createJiti> {
-	createJitiPromise ??= (usesEmbeddedModules ? import("./jiti-static-loader.ts") : import("./jiti-loader.ts")).then(
-		(module) => module.createJiti,
-	);
-	return createJitiPromise;
+	return isBunBinary || isNodeSeaBinary
+		? import("./jiti-static-loader.ts").then((module) => module.createJiti)
+		: Promise.resolve(createNodeJiti);
 }
 
 let virtualModulesPromise: Promise<Record<string, unknown>> | undefined;
@@ -563,6 +569,70 @@ function createExtensionAPI(
 	};
 }
 
+const JITI_SCRIPT = /\.[cm]?[jt]sx?$/i;
+
+// moduleCache:false doesn't bypass native require(JSON) or the native import
+// jiti attempts before transpiling JS. Never evict a different loader's modules
+// or retry local JS after its top-level effects have started.
+function evaluateJitiModule(
+	jiti: Jiti,
+	entry: string,
+	deferred?: { source: string; onRead: (file: string, source: string) => void },
+): unknown {
+	const root = path.dirname(entry);
+	const isDependency = (file: string) => path.relative(root, file).split(path.sep).includes("node_modules");
+	const json = new Map<string, unknown>();
+
+	function load(local: Jiti, file: string, async: boolean): unknown {
+		if (json.has(file)) return json.get(file);
+		const raw = fs.readFileSync(file, "utf8");
+		deferred?.onRead(file, raw);
+		if (!file.endsWith(".json")) {
+			return local.evalModule(raw, { filename: file, async, cache, forceTranspile: true });
+		}
+		// Match jiti's non-enumerable default, but only on our private copy.
+		const value: unknown = JSON.parse(stripBom(raw));
+		if (value && typeof value === "object" && !("default" in value)) {
+			Object.defineProperty(value, "default", { value });
+		}
+		json.set(file, value);
+		return value;
+	}
+
+	// jiti 2.7 registers each module in evalModule's cache before calling it.
+	// Only wrap its own bindings. Let jiti handle cycles, aliases and packages.
+	const cache: ModuleCache = new Proxy(Object.create(null) as ModuleCache, {
+		set(modules, filename: string, mod: NodeModule) {
+			modules[filename] = mod;
+			if (isDependency(filename)) return true;
+			const local = mod.require as Jiti;
+			const originalImport = local.import;
+			function resolve(id: string, async: boolean, options?: JitiResolveOptions): string | undefined {
+				if (!id.startsWith(".") && !id.startsWith("file:") && !path.isAbsolute(id)) return undefined;
+				const name = id.startsWith("file:") ? fileURLToPath(id) : id;
+				const target = async ? local.esmResolve(name, options) : local.resolve(name);
+				if (!target) return undefined;
+				const file = async ? fileURLToPath(target) : target;
+				if (modules[file] || isDependency(file)) return undefined;
+				return JITI_SCRIPT.test(file) || file.endsWith(".json") ? file : undefined;
+			}
+			local.import = async <T>(id: string, options?: JitiResolveOptions & { default?: true }) => {
+				const file = resolve(id, true, options);
+				if (!file) return originalImport<T>(id, options);
+				const value = await load(local, file, true);
+				return (options?.default ? (value as { default?: unknown } | null)?.default ?? value : value) as T;
+			};
+			mod.require = Object.assign((id: string) => {
+				const file = resolve(id, false);
+				return file ? load(local, file, false) : local(id);
+			}, local);
+			return true;
+		},
+	});
+	const source = deferred?.source ?? fs.readFileSync(entry, "utf8");
+	return jiti.evalModule(source, { filename: entry, async: !deferred, cache, forceTranspile: true });
+}
+
 async function loadExtensionModule(extensionPath: string): Promise<ExtensionFactory | undefined> {
 	extensionHostState.onFileLoad?.();
 	const file = canonicalizePath(extensionPath);
@@ -581,9 +651,8 @@ async function loadExtensionModule(extensionPath: string): Promise<ExtensionFact
 			virtualModules,
 			// A computed dependency can first reveal its format after the factory
 			// has started. The Node hook is synchronous and cannot replay the entry.
-			loadDeferred(dependency) {
-				const legacy = require("jiti") as { createJiti: typeof createJiti };
-				return legacy.createJiti(file, jitiOptions)(dependency);
+			loadDeferred(dependency, source, onRead) {
+				return evaluateJitiModule(createNodeJiti(file, jitiOptions), dependency, { source, onRead });
 			},
 			onDiagnostic:
 				process.env.PI_EXTENSION_CACHE_DEBUG === "1" ? (message: string) => console.warn(message) : undefined,
@@ -599,11 +668,7 @@ async function loadExtensionModule(extensionPath: string): Promise<ExtensionFact
 	}
 	const createJitiImpl = await getCreateJiti();
 	const jiti = createJitiImpl(import.meta.url, jitiOptions);
-	// jiti.import may try native JS first even with tryNative disabled, replaying
-	// a failed evaluation or returning a stale CommonJS module after an edit.
-	const mod = /\.[cm]?js$/i.test(file) && !isBunBinary
-		? await jiti.evalModule(fs.readFileSync(file, "utf8"), { filename: file, async: true, forceTranspile: true })
-		: await jiti.import(file);
+	const mod = isBunBinary || !JITI_SCRIPT.test(file) ? await jiti.import(file) : await evaluateJitiModule(jiti, file);
 	const factory = (mod as { default?: unknown } | undefined)?.default ?? mod;
 	return typeof factory === "function" ? (factory as ExtensionFactory) : undefined;
 }
