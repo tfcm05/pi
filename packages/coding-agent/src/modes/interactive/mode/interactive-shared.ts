@@ -1,12 +1,10 @@
 import type { AgentSessionRuntimeDiagnostic } from "../../../shared/view/diagnostics.ts";
 import * as fs from "node:fs";
-import type { AgentMessage } from "pi-agent-core";
 import type { ImageContent, Model, Usage } from "pi-ai";
 import { fuzzyFilter, type ProgramResumeCommand } from "pi-tui";
 import type { AutocompleteItem, Component, EditorComponent, TUI, Terminal } from "pi-tui";
 import { defaultModelPerProvider } from "../../../models/catalog/model-resolver.ts";
 import { SessionManager } from "../../../persistence/session-manager.ts";
-import type { SessionEntry } from "../../../shared/schema/session-entry.ts";
 import type { AgentSession } from "../../../session/agent/agent-session.ts";
 import type { TuiMode } from "../../../settings/settings-manager.ts";
 import { theme } from "../../../ui-kit/theme/theme.ts";
@@ -95,24 +93,9 @@ export type CompactionQueuedMessage = {
 };
 
 export type CompactionCostNotice = {
-	type: "compaction_cost";
 	kind: "compaction" | "branch_summary";
 	usage: Usage;
 };
-
-export type RenderSessionItem = AgentMessage | Extract<SessionEntry, { type: "custom" | "usage" }> | CompactionCostNotice;
-
-export function isCustomSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "custom" }> {
-	return "type" in item && item.type === "custom";
-}
-
-export function isCompactionCostNotice(item: RenderSessionItem): item is CompactionCostNotice {
-	return "type" in item && item.type === "compaction_cost";
-}
-
-export function isUsageSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "usage" }> {
-	return "type" in item && item.type === "usage";
-}
 
 // EIO: tty reads/ioctls from an orphaned background process group, or writes after hangup.
 // ENOTTY: the tty was revoked (macOS) and stdin is no longer a terminal.

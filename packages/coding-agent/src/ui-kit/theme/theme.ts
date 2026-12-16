@@ -697,9 +697,7 @@ export function setTheme(name: string, enableWatcher: boolean = false): { succes
 		if (enableWatcher) {
 			startThemeWatcher();
 		}
-		if (onThemeChangeCallback) {
-			onThemeChangeCallback();
-		}
+		onThemeChangeCallback?.();
 		return { success: true };
 	} catch (error) {
 		// Theme is invalid - fall back to the system theme
@@ -717,13 +715,14 @@ export function setThemeInstance(themeInstance: Theme): void {
 	setGlobalTheme(themeInstance);
 	currentThemeName = "<in-memory>";
 	stopThemeWatcher(); // Can't watch a direct instance
-	if (onThemeChangeCallback) {
-		onThemeChangeCallback();
-	}
+	onThemeChangeCallback?.();
 }
 
-export function onThemeChange(callback: () => void): void {
+export function onThemeChange(callback: () => void): () => void {
 	onThemeChangeCallback = callback;
+	return () => {
+		if (onThemeChangeCallback === callback) onThemeChangeCallback = undefined;
+	};
 }
 
 function startThemeWatcher(): void {
@@ -771,10 +770,7 @@ function startThemeWatcher(): void {
 				const reloadedTheme = loadThemeFromPath(themeFile);
 				registeredThemes.set(watchedThemeName, reloadedTheme);
 				setGlobalTheme(reloadedTheme);
-				// Notify callback (to invalidate UI)
-				if (onThemeChangeCallback) {
-					onThemeChangeCallback();
-				}
+				onThemeChangeCallback?.();
 			} catch (_error) {
 				// Ignore errors (file might be in invalid state while being edited)
 			}

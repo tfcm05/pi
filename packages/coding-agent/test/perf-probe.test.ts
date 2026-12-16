@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssistantMessage, Usage, UserMessage } from "pi-ai";
 import { SessionManager } from "../src/persistence/session-manager.ts";
+import { sessionGetContextUsage } from "../src/session/agent/inspect.ts";
 import { convertToLlm } from "../src/shared/schema/messages.ts";
 import { getOrCreatePerfProbe, perfProbe, resetPerfProbe } from "../src/utils/process/perf-probe.ts";
-
 
 const USAGE: Usage = {
 	input: 1,
@@ -74,4 +74,39 @@ test("buildSessionProjection probe counts full rebuilds; noteAppend covers linea
 	assert.equal(perfProbe.projectionRebuilds, 2, "structural append must fall back to a full rebuild");
 
 	assert.equal(getOrCreatePerfProbe().projectionRebuilds, 2);
+});
+
+test("footer usage follows persisted positions, not object identity or a temporary assistant tail", () => {
+	const manager = inMemoryManager();
+	const tokens = () => sessionGetContextUsage(manager, 1000)?.tokens;
+	const reply = { ...assistant("1234567"), usage: { ...USAGE, totalTokens: 100 } };
+	const first = manager.appendMessage(user("1234567"));
+	manager.appendMessage(reply);
+	manager.appendContextEdit(first, null);
+	assert.equal(tokens(), 2);
+	manager.appendCustomEntry("metadata");
+	manager.appendMessage(reply);
+	manager.appendMessage(user("1234567"));
+	manager.appendCustomEntry("metadata");
+	assert.equal(tokens(), 102);
+	const { messages } = manager.buildSessionProjection();
+	messages.push(reply);
+	assert.equal(tokens(), 8);
+	messages.pop();
+	assert.equal(tokens(), 102);
+});
+
+test("mixed projections keep usage indices aligned and reject replies older than a custom prefix", () => {
+	const manager = inMemoryManager();
+	const tokens = () => sessionGetContextUsage(manager, 1000)?.tokens;
+	const note = { role: "custom", customType: "note", display: true, content: "1234567", timestamp: 1 } as const;
+	const reply = { ...assistant("1234567"), usage: { ...USAGE, totalTokens: 100 } };
+	manager.appendMessage(note);
+	manager.appendMessage(reply);
+	manager.appendMessage({ ...note, timestamp: 3 });
+	assert.equal(tokens(), 102);
+	manager.appendMessage({ ...reply, timestamp: 2 });
+	assert.equal(tokens(), 104);
+	manager.appendMessage({ ...reply, timestamp: 3 });
+	assert.equal(tokens(), 100);
 });

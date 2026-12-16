@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -106,11 +106,95 @@ const typeboxPlugin = {
 	},
 };
 
+// Resolve aliases and embedded languages from the installed grammars at build time.
+// Registration is lazy, but V8 still has to read the entire containing file. Keep common
+// fences (including the XML/JS cycle) together and put the long tail in one CJS entry.
+const commonGrammars = new Set([
+	"bash", "c", "cpp", "css", "diff", "go", "handlebars", "java", "javascript", "json",
+	"markdown", "plaintext", "python", "ruby", "rust", "sql", "typescript", "xml", "yaml",
+]);
+const highlightPlugin = {
+	name: "highlight-languages",
+	setup(build) {
+		build.onLoad({ filter: /[/\\]highlight\.js[/\\]lib[/\\]index\.js$/ }, ({ path }) => {
+			const hljs = agentRequire(path);
+			const names = hljs.listLanguages();
+			const extra = build.initialOptions.format === "cjs";
+			const factories = names
+				.filter((name) => commonGrammars.has(name) !== extra)
+				.map((name) => `${JSON.stringify(name)}: () => require(${JSON.stringify(`./languages/${name}.js`)})`)
+				.join(",");
+			if (extra) return { resolveDir: dirname(path), contents: `module.exports = {${factories}};` };
+
+			const aliases = new Map();
+			const dependencies = names.map((name) => {
+				const grammar = hljs.getLanguage(name);
+				for (const alias of [name, ...(grammar.aliases ?? [])]) {
+					if (hljs.getLanguage(alias) === grammar) aliases.set(alias.toLowerCase(), name);
+				}
+				const embedded = new Set();
+				const seen = new Set();
+				function visit(mode) {
+					if (!mode || typeof mode !== "object" || seen.has(mode)) return;
+					seen.add(mode);
+					// An empty list (HTTP bodies) means auto-detect against the whole registry.
+					const sub = mode.subLanguage;
+					if (typeof sub === "string") embedded.add(sub);
+					else if (Array.isArray(sub)) for (const id of sub.length ? sub : names) embedded.add(id);
+					for (const child of Object.values(mode)) visit(child);
+				}
+				visit(grammar);
+				return [name, [...embedded]];
+			});
+			// esbuild's shared require helper lives in chunks/, not next to syntax-highlight.js.
+			// Resolve the one literal sidecar relative to this entry, never to a fence's language.
+			return {
+				resolveDir: dirname(path),
+				contents: `import core from "./core.js";
+					import { createRequire } from "node:module";
+					const aliases = new Map(${JSON.stringify([...aliases])});
+					const pending = new Map(${JSON.stringify(dependencies)});
+					const common = {${factories}};
+					let extra;
+					// Only the private bundle consumes this core. Keep the pinned v10 token tree
+					// but skip its unused HTML pass, including for embedded languages. An empty
+					// language subset gets the default emitter without loading any grammar.
+					const TreeEmitter = core.highlightAuto("", []).emitter.constructor;
+					core.configure({
+						languages: [...pending.keys()],
+						__emitter: class extends TreeEmitter { toHTML() { return ""; } },
+					});
+					function register(id) {
+						const deps = pending.get(id);
+						if (!deps) return;
+						pending.delete(id);
+						for (const child of deps) register(child);
+						const load = common[id] ?? (extra ??= createRequire(import.meta.url)("./highlight-extra.cjs"))[id];
+						core.registerLanguage(id, load());
+					}
+					export default {
+						getLanguage(name) {
+							const id = aliases.get(name.toLowerCase());
+							if (!id) return;
+							register(id);
+							return core.getLanguage(id);
+						},
+						highlight(code, options) {
+							const language = aliases.get(options.language.toLowerCase());
+							return core.highlight(code, { ...options, language });
+						}
+					};`,
+			};
+		});
+	},
+};
+
 function commonBuildOptions() {
 	return {
 		absWorkingDir: repoRoot,
 		banner,
 		bundle: true,
+		charset: "utf8",
 		define: { PI_BUNDLED_NODE: "true" },
 		// Only standalone binaries embed Babel. Don't duplicate jiti in a Node chunk.
 		alias: { "jiti/static": "jiti" },
@@ -160,13 +244,6 @@ function findContainingOutput(metafile, inputSuffix) {
 	throw new Error(`Could not locate bundled output containing ${inputSuffix}`);
 }
 
-function outputBytes(metafiles) {
-	return metafiles.reduce(
-		(total, metafile) => total + Object.values(metafile.outputs).reduce((subtotal, output) => subtotal + output.bytes, 0),
-		0,
-	);
-}
-
 for (const entry of [
 	join(codingAgentDistDir, "cli.js"),
 	join(codingAgentDistDir, "index.js"),
@@ -189,7 +266,8 @@ const cjsResult = await build({
 	...commonBuildOptions(),
 	banner: undefined,
 	format: "cjs",
-	entryPoints: cjsEntries,
+	entryPoints: { ...cjsEntries, "highlight-extra": agentRequire.resolve("highlight.js/lib/index.js") },
+	plugins: [highlightPlugin],
 	outExtension: { ".js": ".cjs" },
 	outdir: bundleDir,
 });
@@ -205,11 +283,30 @@ const mainResult = await build({
 		// split graph, not as a standalone sidecar: classes must be shared with main.
 		"extension-entry": hostEntry,
 	},
-	plugins: [syncEntryPlugin, typeboxPlugin],
+	plugins: [syncEntryPlugin, typeboxPlugin, highlightPlugin],
+	// .mjs lets Node identify ESM without looking up the package scope for each chunk edge.
+	outExtension: { ".js": ".mjs" },
 	outdir: bundleDir,
 	chunkNames: "chunks/[name]-[hash]",
 	splitting: true,
 });
+
+// Keep the existing .js paths for the stub, package exports and synchronous loaders.
+// Entries also referenced by esbuild (theme and extension host) must keep their
+// .mjs URL as well. Re-export instead of evaluating a second copy of the module.
+const outputs = mainResult.metafile.outputs;
+const referenced = new Set(Object.values(outputs).flatMap((out) => out.imports.map((i) => i.path)));
+for (const [file, output] of Object.entries(outputs)) {
+	const path = resolve(repoRoot, file);
+	if (dirname(path) !== bundleDir) continue;
+	const entry = path.replace(/\.mjs$/, ".js");
+	if (referenced.has(file)) {
+		if (output.exports.includes("default")) throw new Error(`Cannot forward default export: ${file}`);
+		writeFileSync(entry, `export * from "./${relative(bundleDir, path)}";\n`);
+	} else {
+		renameSync(path, entry);
+	}
+}
 
 // Native requires resolve from chunks/, not from the original source file. Catch
 // a moved caller or a missed split before shipping a broken lazy path.
@@ -305,6 +402,6 @@ validateExternalImports(metafiles);
 chmodSync(join(bundleDir, "cli.js"), 0o755);
 chmodSync(join(bundleDir, "rpc-entry.js"), 0o755);
 
-const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size;
-const mib = outputBytes(metafiles) / (1024 * 1024);
-console.log(`Built ${relative(repoRoot, bundleDir)} (${files} files, ${mib.toFixed(1)} MiB)`);
+const files = readdirSync(bundleDir, { recursive: true }).filter((name) => /\.[cm]?js$/.test(name));
+const mib = files.reduce((sum, file) => sum + statSync(join(bundleDir, file)).size, 0) / (1024 * 1024);
+console.log(`Built ${relative(repoRoot, bundleDir)} (${files.length} files, ${mib.toFixed(1)} MiB)`);

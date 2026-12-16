@@ -7,6 +7,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { onEditorInitialCharacter } from "pi-tui/dist/components/input/editor.js";
 import { extensionForImageMimeType, readClipboardImage, readClipboardText } from "../../../utils/image/clipboard.ts";
 import { editInExternalEditor } from "../external-editor.ts";
 import {
@@ -114,13 +115,12 @@ export function setupKeyHandlers(host: InteractiveEditorHost): void {
 	host.defaultEditor.onAction("app.session.fork", () => showUserMessageSelector(host));
 	host.defaultEditor.onAction("app.session.resume", () => showSessionSelector(host));
 
-	host.defaultEditor.onChange = (text: string) => {
-		const wasBashMode = host.isBashMode;
-		host.isBashMode = text.trimStart().startsWith("!");
-		if (wasBashMode !== host.isBashMode) {
-			updateEditorBorderColor(host);
-		}
-	};
+	host.defaultEditor.onChange = onEditorInitialCharacter((first) => {
+		const bashMode = first === "!";
+		if (host.isBashMode === bashMode) return;
+		host.isBashMode = bashMode;
+		updateEditorBorderColor(host);
+	});
 
 	// Handle clipboard paste (triggered on Ctrl+V). Images are attached via temporary files,
 	// and plain text is the fallback.

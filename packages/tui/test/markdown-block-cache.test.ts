@@ -4,8 +4,8 @@ import { Marked, type Token } from "marked";
 import { Markdown, type MarkdownTheme } from "../src/components/text/markdown.ts";
 import { BlockTokenCache } from "../src/components/text/markdown-block-cache.ts";
 import { createMarkdownParser, lexMarkdownBlocks } from "../src/markdown-parser.ts";
-import { ensureLatexLoaded } from "../src/render/latex.lazy.ts";
-import { RenderContext, setRenderingContext } from "../src/render/render-context.ts";
+import { ensureLatexLoaded, getRenderLatex } from "../src/render/latex.lazy.ts";
+import { bindRenderContext, cachedComponentLines, RenderContext, setRenderingContext } from "../src/render/render-context.ts";
 
 /** Identity theme: assertions are about layout and structure, never color. */
 const identity = (text: string): string => text;
@@ -65,6 +65,53 @@ test("the first rendered document uses CJK emphasis and only double tildes for s
 	doc.setText("**重点。**接着 ~单~ 和 ~~双~~");
 	assert.equal(doc.render(80)[0].trim(), "重点。接着 ~单~ 和 双");
 	assert.ok(createMarkdownParser([]) instanceof Marked);
+});
+
+test("plain chat skips lexing after transforms but keeps styling and Markdown boundaries", (t) => {
+	const lex = t.mock.method(BlockTokenCache.prototype, "lex");
+	let value = "hello:\t世界。";
+	const style = { color: (s: string) => `{${s}}` };
+	const doc = new Markdown("**raw**", 1, 0, theme, style, { transform: () => value, renderLatex: false });
+	assert.equal(doc.render(32)[0].trim(), "{hello:   世界。}");
+	assert.equal(lex.mock.callCount(), 0);
+	for (value of [
+		"- item", "12) list", "# title", "    code", "a\nb", "a@b.io", "WWW.site.org", "https://x.io", "`x`", "$x$", "**重点。**尾",
+	]) {
+		const before = lex.mock.callCount();
+		const lines = doc.render(32);
+		assert.equal(lex.mock.callCount(), before + 1, value);
+		assert.deepEqual(lines, new Markdown(value, 1, 0, theme, style, options).render(32));
+	}
+	value = "back to plain";
+	assert.equal(doc.render(32)[0].trim(), "{back to plain}");
+});
+
+test("plain paragraphs and isolated fences preserve code, spacing and streaming boundaries without Marked", (t) => {
+	const lex = t.mock.method(BlockTokenCache.prototype, "lex");
+	const calls: [string | undefined, string][] = [];
+	const doc = new Markdown("", 0, 0, {
+		...theme,
+		highlightCode(code, lang) {
+			calls.push([lang, code]);
+			return code.split("\n");
+		},
+	}, { color: (s) => `[${s}]` });
+	const prefix = "示例\n\n~~~c++\n<x>\n\n**literal**\n~~~\n\n```js\n\tlet a;\n";
+	for (const end of ["", "`", "``", "```", "```\n\nDone"]) {
+		doc.setText(prefix + end);
+		const lines = doc.render(40).map((line) => line.trimEnd());
+		const expected = ["[示例]", "", "```c++", "  <x>", "", "  **literal**", "```", "", "```js", "     let a;", "```"];
+		if (end.endsWith("Done")) expected.push("", "[Done]");
+		assert.deepEqual(lines, expected);
+	}
+	assert.deepEqual(calls, [["c++", "<x>\n\n**literal**"], ["js", "   let a;"]]);
+	assert.equal(lex.mock.callCount(), 0);
+	for (const value of ["```ts\n'```'\n```", "````\na\n````", "~~~\r\nx\r\n~~~", "```\nx\n```\n\n**bold**"]) {
+		const before = lex.mock.callCount();
+		doc.setText(value);
+		doc.render(40);
+		assert.equal(lex.mock.callCount(), before + 1, value);
+	}
 });
 
 test("block-only lexing preserves Marked's raw blocks and fence metadata without parsing inline styles", () => {
@@ -151,6 +198,29 @@ test("blank lines inside code and comments never restart Markdown parsing", () =
 	}
 });
 
+test("only complete math loads the renderer and requests a single retained repaint", async () => {
+	let renders = 0;
+	let suffix = "";
+	const doc = Object.assign(new Markdown("prose", 0, 0, theme, undefined, {
+		transform: (text) => text + suffix,
+	}), { requestRender: () => renders++ });
+	const ctx = new RenderContext();
+	bindRenderContext(doc, ctx);
+	for (suffix of ["", " `$x^2$`", " $x^2"]) doc.render(80);
+	new Markdown("$x^2$", 0, 0, theme, undefined, options).render(80);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(getRenderLatex(), undefined);
+	suffix = " $x^2$ and $y^2$\n\n$$z^2$$";
+	const raw = cachedComponentLines(ctx, doc, 80);
+	assert.equal(raw[0].trim(), "prose $x^2$ and $y^2$");
+	await ensureLatexLoaded();
+	assert.equal(renders, 1);
+	const lines = cachedComponentLines(ctx, doc, 80);
+	assert.equal(lines[0].trim(), "prose x² and y²");
+	assert.equal(lines.at(-1)?.trim(), "z²");
+	bindRenderContext(doc, undefined);
+});
+
 test("display math can enter and leave a stream that already contains inline math", async () => {
 	await ensureLatexLoaded();
 	const prefix = "inline $x^2$\n\nnext paragraph\n\n";
@@ -161,6 +231,30 @@ test("display math can enter and leave a stream that already contains inline mat
 		assert.deepEqual(lines, new Markdown(prefix + suffix, 0, 0, theme).render(40));
 		assert.equal(lines[0].trim(), "inline x²");
 		if (suffix.endsWith("$$") || suffix.endsWith("\\]")) assert.equal(lines.at(-1)?.trim(), "x²");
+	}
+});
+
+test("a styled stream can enter and leave inline and display math after a transform", async () => {
+	await ensureLatexLoaded();
+	let suffix = "next";
+	const doc = new Markdown("**start**", 0, 0, theme, undefined, { transform: (s) => `${s}\n\n${suffix}` });
+	for (suffix of ["next", "\\(x^2\\)", "$x^2$", "$$x^2$$", "next"]) {
+		const lines = doc.render(40);
+		assert.equal(lines[0].trim(), "start");
+		assert.equal(lines.at(-1)?.trim(), suffix === "next" ? "next" : "x²");
+	}
+});
+
+test("the shared tokenizer does not retain the last document or its link targets", () => {
+	const parser = createMarkdownParser([]);
+	const cache = new BlockTokenCache();
+	for (const source of ["**start**", "[link]\n\n[link]: /target", "**new**"]) {
+		const tokens = cache.lex(source, parser);
+		const lexer = parser.defaults.tokenizer!.lexer;
+		assert.equal(lexer.tokens.length, 0);
+		assert.equal(Object.keys(lexer.tokens.links).length, 0);
+		assert.equal(lexer.inlineQueue.length, 0);
+		assert.deepEqual(tokens, createMarkdownParser([]).lexer(source));
 	}
 });
 
@@ -207,6 +301,16 @@ test("wraps follow the transformed text, live styles, background and content wid
 		color++;
 		heading += "x";
 	}
+});
+
+test("growing lists keep source markers, task prefixes and themed bullet widths", () => {
+	const bullets = { ...theme, listBullet: (marker: string) => `字${marker}` };
+	const doc = new Markdown("3) **one** two", 0, 0, bullets, undefined, { preserveOrderedListMarkers: true });
+	assert.deepEqual(doc.render(9).map((line) => line.trimEnd()), ["字3) one", "   two"]);
+	doc.setText("3) **one** two\n6) six");
+	assert.deepEqual(doc.render(9).map((line) => line.trimEnd()), ["字3) one", "   two", "字6) six"]);
+	doc.setText("+ [x] one two");
+	assert.deepEqual(doc.render(11).map((line) => line.trimEnd()), ["字+ [x] one", "      two"]);
 });
 
 test("highlighting is shared within a generation and drops blocks no longer in the message", () => {

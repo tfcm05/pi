@@ -84,7 +84,11 @@ function themedLines(mermaid: LovelyMermaid, art: MermaidArt, theme: MermaidThem
 
 /** Create a transformer that replaces top-level Mermaid code blocks with Unicode terminal diagrams. */
 export function createMermaidMarkdownTransformer(options: MermaidTransformerOptions): MarkdownTransformer {
+	let waiting = false;
 	return (markdown, context) => {
+		// Skip the second block lexer entirely for ordinary Markdown. Only a fenced
+		// code block can carry a language; Marked still decides which blocks qualify.
+		if (!/mermaid/i.test(markdown) || (!markdown.includes("```") && !markdown.includes("~~~"))) return markdown;
 		const mode = options.getMode();
 		// Diagrams render in user and assistant text and in model-written summaries, not in thinking or other surfaces.
 		if (
@@ -97,14 +101,19 @@ export function createMermaidMarkdownTransformer(options: MermaidTransformerOpti
 			return markdown;
 		}
 
+		const blocks = lexMarkdownBlocks(markdown);
+		if (!blocks.some(isMermaid)) return markdown;
 		const mermaid = lovelyMermaid;
 		if (!mermaid) {
-			void ensureLovelyMermaidLoaded().then(() => options.onReady?.());
+			if (!waiting) {
+				waiting = true;
+				void ensureLovelyMermaidLoaded().then(() => options.onReady?.());
+			}
 			return markdown;
 		}
 
 		// The Markdown component parses inline styles after all extension transforms have run.
-		return lexMarkdownBlocks(markdown)
+		return blocks
 			.map((token) => {
 				if (!isMermaid(token)) return token.raw;
 				const art = mermaid.render(token.text);

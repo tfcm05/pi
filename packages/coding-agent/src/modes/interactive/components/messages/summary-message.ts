@@ -14,6 +14,28 @@ export interface SummaryMessageContent {
 	summary: string;
 }
 
+/** Keep locale initialization off the startup path for summaries outside the viewport. */
+export class CompactionSummaryContent implements SummaryMessageContent {
+	readonly tag = "compaction";
+	readonly messageType = "summary";
+	readonly summary: string;
+	private readonly tokensBefore: number;
+	private formatted?: string;
+
+	constructor(tokensBefore: number, summary: string) {
+		this.tokensBefore = tokensBefore;
+		this.summary = summary;
+	}
+
+	get body(): string {
+		return this.summary;
+	}
+
+	get headline(): string {
+		return this.formatted ??= `Compacted from ${this.tokensBefore.toLocaleString()} tokens`;
+	}
+}
+
 export class SummaryMessageComponent extends CollapsibleMessageComponent {
 	constructor(
 		content: SummaryMessageContent,
@@ -24,7 +46,9 @@ export class SummaryMessageComponent extends CollapsibleMessageComponent {
 		timestamp?: string,
 	) {
 		super(
-			{ tag: content.tag, headline: content.headline, body: content.summary, messageType: "summary" },
+			content instanceof CompactionSummaryContent
+				? content
+				: { tag: content.tag, headline: content.headline, body: content.summary, messageType: "summary" },
 			markdownTheme,
 			outputPad,
 			markdownTransformers,

@@ -13,8 +13,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { getKeybindings, setKeybindings, stripTerminalSequences } from "pi-tui";
 import { SessionSelectorComponent } from "../src/modes/interactive/components/selectors/session-selector.ts";
-import { filterAndSortSessions } from "../src/modes/interactive/components/selectors/session-selector-search.ts";
+import {
+	filterAndSortSessions,
+	parseSearchQuery,
+} from "../src/modes/interactive/components/selectors/session-selector-search.ts";
 import {
 	buildSessionInfosWithConcurrency,
 	getDefaultSessionDir,
@@ -23,6 +27,7 @@ import {
 import { findMostRecentSession, SessionManager, sessionIndexPath, type SessionInfo } from "../src/persistence/session-manager.ts";
 import { readSessionHeader, SessionHeaderScanLimitError } from "../src/persistence/session-store.ts";
 import { KeybindingsManager } from "../src/settings/keybindings.ts";
+import { initTheme } from "../src/ui-kit/theme/theme.ts";
 import { ENV_AGENT_DIR } from "../src/utils/storage/config.ts";
 
 function directory(t: TestContext): string {
@@ -292,4 +297,116 @@ test("threaded progress links aliased parents by subtree activity", { skip: proc
 	assert.equal(list.getSelectedSessionPath(), sessions[1].path);
 	list.setSortMode("recent");
 	assert.equal(list.getSelectedSessionPath(), leaf.getSessionFile());
+});
+
+function session(path: string, overrides: Partial<SessionInfo> = {}): SessionInfo {
+	return {
+		path,
+		id: path,
+		cwd: "",
+		created: new Date(0),
+		modified: new Date(0),
+		firstMessage: path,
+		allMessagesText: "",
+		messageCount: 1,
+		...overrides,
+	};
+}
+
+test("recent searches skip transcripts for fuzzy hits; ranked searches still prefer exact hits", () => {
+	let reads = 0;
+	const fuzzy = {
+		...session("a", { name: "Example" }),
+		get allMessagesText() {
+			reads++;
+			return "";
+		},
+	};
+	const exact = session("b", { name: "Example", allMessagesText: "EXMP" });
+	const title = session("c", { name: "exmp" });
+	const cwd = session("d", { cwd: "/example" });
+	const items = [fuzzy, cwd, exact, title];
+	assert.deepEqual(filterAndSortSessions(items, "exmp", "recent").map((s) => s.id), ["a", "d", "b", "c"]);
+	assert.equal(reads, 0);
+	assert.deepEqual(filterAndSortSessions(items, "exmp", "threaded", "named"), [title, exact, fuzzy]);
+	assert.deepEqual(filterAndSortSessions(items, '"exmp"', "relevance"), [title, exact]);
+	assert.deepEqual(filterAndSortSessions(items, "re:^exmp$", "relevance"), [title, exact]);
+	assert.deepEqual(filterAndSortSessions(items, "re:[", "recent"), []);
+});
+
+test("message search handles prefix edits, different fields, normalized phrases and replaced bodies", () => {
+	const entry = session("id", { cwd: "one\t two", allMessagesText: "ax abcx   foo\nBAR" });
+	const items = [entry];
+	for (const q of ["a", "ab", "abc", "ABCX", "ax", '"foo"', '"foo bar" "one two"', 'id"foo bar"']) {
+		assert.deepEqual(filterAndSortSessions(items, q, "relevance"), items, q);
+	}
+	for (const q of ["abcd", "abcde", '"id ax"', '"foo bar" "one']) {
+		assert.deepEqual(filterAndSortSessions(items, q, "recent"), [], q);
+	}
+	assert.deepEqual(parseSearchQuery('"a" b"').tokens, [
+		{ kind: "fuzzy", value: '"a"' },
+		{ kind: "fuzzy", value: 'b"' },
+	]);
+	entry.allMessagesText = "abcde";
+	assert.deepEqual(filterAndSortSessions(items, "abcde", "recent"), items);
+	assert.deepEqual(filterAndSortSessions(items, '"foo bar"', "recent"), []);
+	entry.allMessagesText = "changed";
+	assert.deepEqual(filterAndSortSessions(items, "abcde", "recent"), []);
+});
+
+function sessionList(t: TestContext, current?: string) {
+	initTheme("dark");
+	const previous = getKeybindings();
+	t.after(() => setKeybindings(previous));
+	const keybindings = new KeybindingsManager({
+		"tui.select.down": "j",
+		"app.session.delete": "d",
+		"tui.select.confirm": "y",
+	});
+	setKeybindings(keybindings);
+	const noop = () => {};
+	const load = async () => [];
+	return new SessionSelectorComponent(load, load, noop, noop, noop, noop, { keybindings }, current).getSessionList();
+}
+
+test("threaded rows show subtree order, keep user selection and remove prefixes in flat mode", (t) => {
+	const list = sessionList(t);
+	const items = [
+		session("root"),
+		session("left", { parentSessionPath: "root" }),
+		session("right", { parentSessionPath: "root" }),
+		session("leaf", { parentSessionPath: "right", modified: new Date(100) }),
+	];
+	list.setSessions(items, false);
+	const screen = () => stripTerminalSequences(list.render(80).join("\n"));
+	assert.match(screen(), /root.*├─ right.*│  └─ leaf.*└─ left/s);
+	list.handleInput("j");
+	list.setSessions([session("new", { modified: new Date(200) }), ...items], false);
+	assert.equal(list.getSelectedSessionPath(), "right");
+	list.setSortMode("recent");
+	assert.doesNotMatch(screen(), /[├└│]/);
+	assert.deepEqual(items.map((s) => s.id), ["root", "left", "right", "leaf"]);
+});
+
+test("deletion rechecks an alias retargeted to the active session", { skip: process.platform === "win32" }, (t) => {
+	const dir = directory(t);
+	const current = join(dir, "active");
+	const other = join(dir, "other");
+	const alias = join(dir, "alias");
+	writeFileSync(current, "");
+	writeFileSync(other, "");
+	symlinkSync(other, alias);
+	const list = sessionList(t, current);
+	list.setSessions([session(alias)], false);
+	const errors: string[] = [];
+	list.onError = (message) => errors.push(message);
+	list.onDeleteSession = () => assert.fail("must not delete the active session");
+	list.render(120);
+	list.handleInput("d");
+	assert.deepEqual(errors, []);
+	rmSync(alias);
+	symlinkSync(current, alias);
+	list.handleInput("y");
+	list.handleInput("d");
+	assert.deepEqual(errors, Array(2).fill("Cannot delete the currently active session"));
 });

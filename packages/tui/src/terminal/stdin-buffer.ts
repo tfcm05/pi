@@ -39,179 +39,29 @@
  */
 
 import { EventEmitter } from "events";
+import { appendPaste, BRACKETED_PASTE_START } from "../input/bracketed-paste.ts";
 
 const ESC = "\x1b";
 const DEFAULT_SEQUENCE_TIMEOUT_MS = 50;
 const DEFAULT_ESCAPE_TIMEOUT_MS = 10;
-const BRACKETED_PASTE_START = "\x1b[200~";
-const BRACKETED_PASTE_END = "\x1b[201~";
 // Color and program-status OSC replies, XTVersion, and Kitty graphics replies.
 // Until their header is complete, the input may be batched legacy Alt keystrokes.
 const TERMINAL_REPLY_HEADER_PATTERN = /^\x1b(?:\](?:1[01];|4;\d{1,3};|7501;\?)|P>\||_G(?:[a-z]=\d+,)*[a-z]=\d+;)/;
+const MAX_FIXED_REPLY_HEADER_LENGTH = "\x1b]4;999;".length;
+// Only recognized replies honor CAN/SUB and abort on a new escape. Only OSC accepts BEL.
+const OSC_REPLY_BOUNDARY = /[\x07\x18\x1a\x1b]/;
+const REPLY_BOUNDARY = /[\x18\x1a\x1b]/;
 
-function isControlString(data: string): boolean {
-	return data.startsWith(`${ESC}]`) || data.startsWith(`${ESC}P`) || data.startsWith(`${ESC}_`);
+function isControlString(kind: string): boolean {
+	return kind === "]" || kind === "P" || kind === "_";
 }
 
-/**
- * Check if a string is a complete escape sequence or needs more data
- */
-function isCompleteSequence(data: string): "complete" | "incomplete" | "not-escape" {
-	if (!data.startsWith(ESC)) {
-		return "not-escape";
-	}
+// If a chunk cannot change the parse, append it without indexing (and thus
+// potentially flattening) the growing string. Fixed-size sequences need no filter.
+type PartialSequence = { text: string; boundary?: RegExp; reply?: boolean };
 
-	if (data.length === 1) {
-		return "incomplete";
-	}
-
-	const afterEsc = data.slice(1);
-
-	// CSI sequences: ESC [
-	if (afterEsc.startsWith("[")) {
-		// Check for old-style mouse sequence: ESC[M + 3 bytes
-		if (afterEsc.startsWith("[M")) {
-			// Old-style mouse needs ESC[M + 3 bytes = 6 total
-			return data.length >= 6 ? "complete" : "incomplete";
-		}
-		return isCompleteCsiSequence(data);
-	}
-
-	// OSC sequences: ESC ]
-	if (afterEsc.startsWith("]")) {
-		return isCompleteOscSequence(data);
-	}
-
-	// DCS sequences: ESC P ... ESC \ (includes XTVersion responses)
-	if (afterEsc.startsWith("P")) {
-		return isCompleteDcsSequence(data);
-	}
-
-	// APC sequences: ESC _ ... ESC \ (includes Kitty graphics responses)
-	if (afterEsc.startsWith("_")) {
-		return isCompleteApcSequence(data);
-	}
-
-	// SS3 sequences: ESC O
-	if (afterEsc.startsWith("O")) {
-		// ESC O followed by a single character
-		return afterEsc.length >= 2 ? "complete" : "incomplete";
-	}
-
-	// Meta key sequences: ESC followed by a single character
-	if (afterEsc.length === 1) {
-		return "complete";
-	}
-
-	// Unknown escape sequence - treat as complete
-	return "complete";
-}
-
-/**
- * Check if CSI sequence is complete
- * CSI sequences: ESC [ ... followed by a final byte (0x40-0x7E)
- */
-function isCompleteCsiSequence(data: string): "complete" | "incomplete" {
-	if (!data.startsWith(`${ESC}[`)) {
-		return "complete";
-	}
-
-	// Need at least ESC [ and one more character
-	if (data.length < 3) {
-		return "incomplete";
-	}
-
-	const payload = data.slice(2);
-
-	// CSI sequences end with a byte in the range 0x40-0x7E (@-~)
-	// This includes all letters and several special characters
-	const lastChar = payload[payload.length - 1];
-	const lastCharCode = lastChar.charCodeAt(0);
-
-	if (lastCharCode >= 0x40 && lastCharCode <= 0x7e) {
-		// Special handling for SGR mouse sequences
-		// Format: ESC[<B;X;Ym or ESC[<B;X;YM
-		if (payload.startsWith("<")) {
-			// Must have format: <digits;digits;digits[Mm]
-			const mouseMatch = /^<\d+;\d+;\d+[Mm]$/.test(payload);
-			if (mouseMatch) {
-				return "complete";
-			}
-			// If it ends with M or m but doesn't match the pattern, still incomplete
-			if (lastChar === "M" || lastChar === "m") {
-				// Check if we have the right structure
-				const parts = payload.slice(1, -1).split(";");
-				if (parts.length === 3 && parts.every((p) => /^\d+$/.test(p))) {
-					return "complete";
-				}
-			}
-
-			return "incomplete";
-		}
-
-		return "complete";
-	}
-
-	return "incomplete";
-}
-
-/**
- * Check if OSC sequence is complete
- * OSC sequences: ESC ] ... ST (where ST is ESC \ or BEL)
- */
-function isCompleteOscSequence(data: string): "complete" | "incomplete" {
-	if (!data.startsWith(`${ESC}]`)) {
-		return "complete";
-	}
-
-	// OSC sequences end with ST (ESC \) or BEL (\x07)
-	if (data.endsWith(`${ESC}\\`) || data.endsWith("\x07")) {
-		return "complete";
-	}
-
-	return "incomplete";
-}
-
-/**
- * Check if DCS (Device Control String) sequence is complete
- * DCS sequences: ESC P ... ST (where ST is ESC \)
- * Used for XTVersion responses like ESC P >| ... ESC \
- */
-function isCompleteDcsSequence(data: string): "complete" | "incomplete" {
-	if (!data.startsWith(`${ESC}P`)) {
-		return "complete";
-	}
-
-	// DCS sequences end with ST (ESC \)
-	if (data.endsWith(`${ESC}\\`)) {
-		return "complete";
-	}
-
-	return "incomplete";
-}
-
-/**
- * Check if APC (Application Program Command) sequence is complete
- * APC sequences: ESC _ ... ST (where ST is ESC \)
- * Used for Kitty graphics responses like ESC _ G ... ESC \
- */
-function isCompleteApcSequence(data: string): "complete" | "incomplete" {
-	if (!data.startsWith(`${ESC}_`)) {
-		return "complete";
-	}
-
-	// APC sequences end with ST (ESC \)
-	if (data.endsWith(`${ESC}\\`)) {
-		return "complete";
-	}
-
-	return "incomplete";
-}
-
-/**
- * Split accumulated buffer into complete sequences
- */
 function parseUnmodifiedKittyPrintableCodepoint(sequence: string): number | undefined {
+	if (sequence.length < 4 || !sequence.endsWith("u")) return undefined;
 	const match = sequence.match(/^\x1b\[(\d+)(?::\d*)?(?::\d+)?u$/);
 	if (!match) return undefined;
 
@@ -219,84 +69,79 @@ function parseUnmodifiedKittyPrintableCodepoint(sequence: string): number | unde
 	return codepoint >= 32 ? codepoint : undefined;
 }
 
-function extractCompleteSequences(buffer: string): { sequences: string[]; remainder: string } {
-	const sequences: string[] = [];
+/** Collect complete events before dispatch so listeners can inspect or flush the remaining input. */
+function extractCompleteSequences(buffer: string, sequences: string[], scanned: number): PartialSequence | undefined {
 	let pos = 0;
-
 	while (pos < buffer.length) {
-		const remaining = buffer.slice(pos);
-
-		// Try to extract a sequence starting at this position
-		if (remaining.startsWith(ESC)) {
-			const terminalReply = isControlString(remaining) && TERMINAL_REPLY_HEADER_PATTERN.test(remaining);
-			// Find the end of this escape sequence
-			let seqEnd = 1;
-			while (seqEnd <= remaining.length) {
-				if (terminalReply && seqEnd > 2) {
-					const char = remaining[seqEnd - 1];
-					if (char === "\x18" || char === "\x1a") {
-						// CAN and SUB cancel the string, not subsequent keyboard input.
-						pos += seqEnd;
-						break;
-					}
-					if (char === ESC && seqEnd < remaining.length && remaining[seqEnd] !== "\\") {
-						// A new escape sequence aborts an unterminated reply. Keep a
-						// trailing ESC buffered until we can distinguish it from ST.
-						pos += seqEnd - 1;
-						break;
-					}
-				}
-				const candidate = remaining.slice(0, seqEnd);
-				const status = isCompleteSequence(candidate);
-
-				if (status === "complete") {
-					// WezTerm with enable_kitty_keyboard sends the Escape key press as a
-					// raw '\x1b' byte (simple text path in encode_kitty, ignoring
-					// DISAMBIGUATE_ESCAPE_CODES) and the release as a full Kitty CSI-u
-					// sequence. These arrive concatenated as '\x1b\x1b[27;...u'.
-					// The buffer would normally treat '\x1b\x1b' as a complete meta-key
-					// sequence (ESC + single char), leaving '[27;...u' to be typed as
-					// plain text. If the character immediately following '\x1b\x1b'
-					// would begin a new escape sequence, emit only the first ESC and
-					// restart from the second.
-					if (candidate === "\x1b\x1b") {
-						const nextChar = remaining[seqEnd];
-						if (
-							nextChar === "[" || // CSI
-							nextChar === "]" || // OSC
-							nextChar === "O" || // SS3
-							nextChar === "P" || // DCS
-							nextChar === "_" // APC
-						) {
-							sequences.push(ESC);
-							pos += 1;
-							break;
-						}
-					}
-					sequences.push(candidate);
-					pos += seqEnd;
-					break;
-				} else if (status === "incomplete") {
-					seqEnd++;
-				} else {
-					// Should not happen when starting with ESC
-					sequences.push(candidate);
-					pos += seqEnd;
-					break;
-				}
-			}
-
-			if (seqEnd > remaining.length) {
-				return { sequences, remainder: remaining };
-			}
-		} else {
-			// Not an escape sequence - take a single character
-			sequences.push(remaining[0]!);
-			pos++;
+		if (buffer[pos] !== ESC) {
+			sequences.push(buffer[pos++]);
+			continue;
 		}
-	}
 
-	return { sequences, remainder: "" };
+		const kind = buffer[pos + 1];
+		let end = pos + 2;
+		if (kind === "[") {
+			if (buffer[end] === "M") {
+				end += 4; // X10 mouse: ESC [ M and three bytes
+			} else {
+				const payload = end;
+				end = Math.max(end, scanned);
+				while (end < buffer.length) {
+					const code = buffer.charCodeAt(end);
+					if (code >= 0x40 && code <= 0x7e) break;
+					end++;
+				}
+				if (end >= buffer.length) return { text: buffer.slice(pos), boundary: /[@-~]/ };
+				end++;
+				// A malformed SGR report stays buffered until timeout, even if more keys follow.
+				if (buffer[payload] === "<" && !/^<\d+;\d+;\d+[Mm]$/.test(buffer.slice(payload, end))) {
+					return { text: buffer.slice(pos), boundary: /~/ }; // Only a paste start can interrupt it.
+				}
+			}
+		} else if (isControlString(kind)) {
+			const text = buffer.slice(pos);
+			const reply = TERMINAL_REPLY_HEADER_PATTERN.test(text);
+			const osc = kind === "]";
+			const boundary = osc ? OSC_REPLY_BOUNDARY : REPLY_BOUNDARY;
+			const terminator = osc ? /\x07|\x1b\\/ : /\x1b\\/;
+			// Revisit the last byte in case ST (ESC followed by backslash) was split.
+			end = Math.max(end, scanned - 1);
+			const offset = buffer.slice(end).search(reply ? boundary : terminator);
+			if (offset < 0) {
+				if (reply) return { text, reply, boundary };
+				// Only Kitty can still complete a longer header, at its first semicolon.
+				if (text.length < MAX_FIXED_REPLY_HEADER_LENGTH) return { text };
+				if (kind === "_" && !text.includes(";")) return { text, boundary: /[;\x1b\\~]/ };
+				// Include the final byte of a split ST or paste start.
+				return { text, boundary: osc ? /[\x07\x1b\\~]/ : /[\x1b\\~]/ };
+			}
+			end += offset;
+			if (buffer[end] === "\x07") {
+				end++;
+			} else if (buffer[end] !== ESC) {
+				pos = end + 1; // CAN/SUB cancel only the reply.
+				continue;
+			} else if (end + 1 === buffer.length) {
+				return { text, reply }; // Wait to distinguish ST from another escape.
+			} else if (buffer[end + 1] === "\\") {
+				end += 2;
+			} else {
+				pos = end;
+				continue;
+			}
+		} else if (kind === "O") {
+			end++; // SS3
+		} else if (kind === ESC) {
+			// WezTerm can batch a raw Escape press with a Kitty release sequence.
+			const next = buffer[end];
+			if (next === "[" || next === "O" || isControlString(next)) end--;
+		}
+
+		if (end > buffer.length) return { text: buffer.slice(pos) };
+		sequences.push(buffer.slice(pos, end));
+		pos = end;
+	}
+	return undefined;
 }
 
 export type StdinBufferOptions = {
@@ -324,12 +169,11 @@ export type StdinBufferEventMap = {
  * Handles partial escape sequences that arrive across multiple chunks.
  */
 export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
-	private buffer: string = "";
+	private buffer?: PartialSequence;
 	private timeout: ReturnType<typeof setTimeout> | null = null;
 	private readonly timeoutMs: number;
 	private readonly escapeTimeoutMs: number;
-	private pasteMode: boolean = false;
-	private pasteBuffer: string = "";
+	private pasteBuffer?: string[];
 	private pendingKittyPrintableCodepoint: number | undefined;
 
 	constructor(options: StdinBufferOptions = {}) {
@@ -339,160 +183,106 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 	}
 
 	public process(data: string | Buffer): void {
-		// Clear any pending timeout
-		if (this.timeout) {
-			clearTimeout(this.timeout);
-			this.timeout = null;
-		}
-
-		// Handle high-byte conversion (for compatibility with parseKeypress)
-		// If buffer has single byte > 127, convert to ESC + (byte - 128)
+		// Preserve parseKeypress's legacy high-bit Meta encoding for single bytes.
 		let str: string;
-		if (Buffer.isBuffer(data)) {
-			if (data.length === 1 && data[0]! > 127) {
-				const byte = data[0]! - 128;
-				str = `\x1b${String.fromCharCode(byte)}`;
-			} else {
-				str = data.toString();
+		if (typeof data === "string") str = data;
+		else str = data.length === 1 && data[0] > 127 ? ESC + String.fromCharCode(data[0] - 128) : data.toString();
+
+		while (true) {
+			this.cancelTimeout();
+			if (!str && !this.buffer) {
+				this.emitDataSequence("");
+				return;
 			}
-		} else {
-			str = data;
-		}
+			if (!this.buffer && !this.pasteBuffer && !str.includes(ESC)) {
+				for (let i = 0; i < str.length; i++) this.emitDataSequence(str[i]);
+				return;
+			}
+			if (this.buffer?.boundary && !this.buffer.boundary.test(str)) {
+				this.buffer.text += str;
+				break;
+			}
 
-		if (str.length === 0 && this.buffer.length === 0) {
-			this.emitDataSequence("");
-			return;
-		}
-
-		this.buffer += str;
-
-		if (this.pasteMode) {
-			this.pasteBuffer += this.buffer;
-			this.buffer = "";
-
-			const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
-			if (endIndex !== -1) {
-				const pastedContent = this.pasteBuffer.slice(0, endIndex);
-				const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
-
-				this.pasteMode = false;
-				this.pasteBuffer = "";
-				this.pendingKittyPrintableCodepoint = undefined;
-
-				this.emit("paste", pastedContent);
-
-				if (remaining.length > 0) {
-					this.process(remaining);
+			if (!this.pasteBuffer) {
+				// Only variable-length sequences have a scanned prefix. Short introducers
+				// and batches still visible to data listeners before a paste start at zero.
+				const scanned = this.buffer?.boundary || this.buffer?.reply ? this.buffer.text.length : 0;
+				if (this.buffer) str = this.buffer.text + str;
+				// A paste can interrupt unfinished input or start in the previous chunk.
+				const start = str.indexOf(BRACKETED_PASTE_START, scanned - BRACKETED_PASTE_START.length + 1);
+				if (start !== 0) {
+					const sequences: string[] = [];
+					const keys = start < 0 ? str : str.slice(0, start);
+					const tail = extractCompleteSequences(keys, sequences, scanned);
+					// Before a paste, listeners can inspect or clear the entire pending batch.
+					this.buffer = start < 0 ? tail : { text: str };
+					for (const sequence of sequences) this.emitDataSequence(sequence);
+					if (start < 0) break;
+					str = this.buffer?.text ?? "";
 				}
+				this.buffer = undefined;
+				this.pendingKittyPrintableCodepoint = undefined;
+				str = str.slice(start + BRACKETED_PASTE_START.length);
+				this.pasteBuffer = [];
 			}
-			return;
+
+			const paste = appendPaste(this.pasteBuffer, str);
+			if (!paste) return;
+			this.pasteBuffer = undefined;
+			this.pendingKittyPrintableCodepoint = undefined;
+			this.emit("paste", paste.text);
+			if (!paste.remaining) return;
+			str = paste.remaining;
 		}
 
-		const startIndex = this.buffer.indexOf(BRACKETED_PASTE_START);
-		if (startIndex !== -1) {
-			if (startIndex > 0) {
-				const beforePaste = this.buffer.slice(0, startIndex);
-				const result = extractCompleteSequences(beforePaste);
-				for (const sequence of result.sequences) {
+		// A recognized reply must wait for its terminator; a delayed OSC BEL is not Ctrl+G.
+		if (!this.buffer || this.buffer.reply) return;
+		const timeoutMs = this.buffer.text === ESC ? this.escapeTimeoutMs : this.timeoutMs;
+		this.timeout = setTimeout(() => {
+			for (const sequence of this.flush()) {
+				if (sequence.length > 2 && isControlString(sequence[1])) {
+					// Recover the Alt key, then reparse any batched keys following it.
+					this.emitDataSequence(sequence.slice(0, 2));
+					this.process(sequence.slice(2));
+				} else {
 					this.emitDataSequence(sequence);
 				}
 			}
-
-			this.pendingKittyPrintableCodepoint = undefined;
-			this.buffer = this.buffer.slice(startIndex + BRACKETED_PASTE_START.length);
-			this.pasteMode = true;
-			this.pasteBuffer = this.buffer;
-			this.buffer = "";
-
-			const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
-			if (endIndex !== -1) {
-				const pastedContent = this.pasteBuffer.slice(0, endIndex);
-				const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
-
-				this.pasteMode = false;
-				this.pasteBuffer = "";
-				this.pendingKittyPrintableCodepoint = undefined;
-
-				this.emit("paste", pastedContent);
-
-				if (remaining.length > 0) {
-					this.process(remaining);
-				}
-			}
-			return;
-		}
-
-		const result = extractCompleteSequences(this.buffer);
-		this.buffer = result.remainder;
-
-		for (const sequence of result.sequences) {
-			this.emitDataSequence(sequence);
-		}
-
-		if (this.buffer.length > 0) {
-			// Only a recognizable reply header establishes a delimited string.
-			// Flushing it would turn a delayed tail into text and an OSC's BEL
-			// terminator into Ctrl+G (the external editor shortcut). Other input,
-			// including Alt+] followed by text, must retain bounded recovery.
-			if (TERMINAL_REPLY_HEADER_PATTERN.test(this.buffer)) return;
-			const timeoutMs = this.buffer === ESC ? this.escapeTimeoutMs : this.timeoutMs;
-			this.timeout = setTimeout(() => {
-				const flushed = this.flush();
-
-				for (const sequence of flushed) {
-					if (sequence.length > 2 && isControlString(sequence)) {
-						// Recover the Alt key and reparse its tail so batched text,
-						// Enter, and control keys are not swallowed as one event.
-						this.emitDataSequence(sequence.slice(0, 2));
-						this.process(sequence.slice(2));
-					} else {
-						this.emitDataSequence(sequence);
-					}
-				}
-			}, timeoutMs);
-		}
+		}, timeoutMs);
 	}
 
 	private emitDataSequence(sequence: string): void {
-		const rawCodepoint = sequence.length === 1 ? sequence.codePointAt(0) : undefined;
-		if (rawCodepoint !== undefined && rawCodepoint === this.pendingKittyPrintableCodepoint) {
+		if (sequence.length === 1 && sequence.charCodeAt(0) === this.pendingKittyPrintableCodepoint) {
 			this.pendingKittyPrintableCodepoint = undefined;
 			return;
 		}
-
 		this.pendingKittyPrintableCodepoint = parseUnmodifiedKittyPrintableCodepoint(sequence);
 		this.emit("data", sequence);
 	}
 
+	private cancelTimeout(): void {
+		if (this.timeout) clearTimeout(this.timeout);
+		this.timeout = null;
+	}
+
 	flush(): string[] {
-		if (this.timeout) {
-			clearTimeout(this.timeout);
-			this.timeout = null;
-		}
-
-		if (this.buffer.length === 0) {
-			return [];
-		}
-
-		const sequences = [this.buffer];
-		this.buffer = "";
+		this.cancelTimeout();
+		if (!this.buffer) return [];
+		const { text } = this.buffer;
+		this.buffer = undefined;
 		this.pendingKittyPrintableCodepoint = undefined;
-		return sequences;
+		return [text];
 	}
 
 	clear(): void {
-		if (this.timeout) {
-			clearTimeout(this.timeout);
-			this.timeout = null;
-		}
-		this.buffer = "";
-		this.pasteMode = false;
-		this.pasteBuffer = "";
+		this.cancelTimeout();
+		this.buffer = undefined;
+		this.pasteBuffer = undefined;
 		this.pendingKittyPrintableCodepoint = undefined;
 	}
 
 	getBuffer(): string {
-		return this.buffer;
+		return this.buffer?.text ?? "";
 	}
 
 	destroy(): void {

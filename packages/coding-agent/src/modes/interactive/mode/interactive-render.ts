@@ -4,10 +4,8 @@
  */
 
 import type { AgentMessage } from "pi-agent-core";
-import { isRetryableAssistantError } from "pi-ai";
-import type { AssistantMessage, Message } from "pi-ai";
-import { Spacer, TuiAltScreen } from "pi-tui";
-import type { Component } from "pi-tui";
+import { type AssistantMessage, contentText, isRetryableAssistantError } from "pi-ai";
+import { type Component, Spacer, TranscriptContainer, TuiAltScreen } from "pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/index.ts";
 import { CACHE_TTL_MS } from "../../../models/observability/cache-stats.ts";
 import type { CacheMiss } from "../../../models/observability/cache-stats.ts";
@@ -25,27 +23,15 @@ import type { ToolStatus } from "../../../utils/tools-manager.ts";
 import { formatTokens } from "../components/chrome/footer.ts";
 import { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
 import { BashExecutionComponent } from "../components/messages/bash-execution.ts";
-import { SummaryMessageComponent } from "../components/messages/summary-message.ts";
+import { CompactionSummaryContent, SummaryMessageComponent } from "../components/messages/summary-message.ts";
 import { CustomEntryComponent } from "../components/messages/custom-entry.ts";
 import { CustomMessageComponent } from "../components/messages/custom-message.ts";
 import { SkillInvocationMessageComponent } from "../components/messages/skill-invocation-message.ts";
 import { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
 import { UserMessageComponent } from "../components/messages/user-message.ts";
 import { ThemedText } from "../components/render/themed-text.ts";
-import {
-	formatResumeCommand,
-	isCompactionCostNotice,
-	isCustomSessionEntry,
-	isUsageSessionEntry,
-} from "./interactive-shared.ts";
-import type {
-	CompactionCostNotice,
-	RenderSessionItem,
-} from "./interactive-shared.ts";
-import {
-	invalidateActiveFooter,
-	updateEditorBorderColor,
-} from "./interactive-status.ts";
+import { type CompactionCostNotice, formatResumeCommand } from "./interactive-shared.ts";
+import { invalidateActiveFooter, updateEditorBorderColor } from "./interactive-status.ts";
 import * as uiHelpers from "./interactive-ui-helpers.ts";
 import type { InteractiveRenderHost } from "./interactive-host.ts";
 import { calibrateRowMeans, virtualAboveRows } from "../view/transcript-virtual-above.ts";
@@ -116,8 +102,6 @@ export function renderCurrentSessionState(host: InteractiveRenderHost): void {
 	host.compactionQueuedMessages = [];
 	host.streamingComponent = undefined;
 	host.streamingMessage = undefined;
-	freezePendingToolTimers(host);
-	host.pendingTools.clear();
 	renderInitialMessages(host);
 }
 
@@ -152,16 +136,6 @@ export function addToolToChat(host: InteractiveRenderHost, name: string, id: str
 
 export function getMarkdownTransformers(host: InteractiveRenderHost): MarkdownTransformer[] {
 	return [host.mermaidMarkdownTransformer, ...host.session.extensionRunner.getMarkdownTransformers()];
-}
-
-/** Extract text content from a user message */
-export function getUserMessageText(host: InteractiveRenderHost, message: Message): string {
-	if (message.role !== "user") return "";
-	const textBlocks =
-		typeof message.content === "string"
-			? [{ type: "text", text: message.content }]
-			: message.content.filter((c: { type: string }) => c.type === "text");
-	return textBlocks.map((c) => (c as { text: string }).text).join("");
 }
 
 /** Show a managed-tool status update in the chat. */
@@ -238,77 +212,51 @@ export function addMessageToChat(host: InteractiveRenderHost, message: AgentMess
 			}
 			break;
 		}
-		case "compactionSummary": {
-			host.chatContainer.addChild(new Spacer(1));
-			const component = new SummaryMessageComponent(
-				{
-					tag: "compaction",
-					headline: `Compacted from ${message.tokensBefore.toLocaleString()} tokens`,
-					summary: message.summary,
-				},
-				host.getMarkdownThemeWithSettings(),
-				host.outputPad,
-				getMarkdownTransformers(host),
-			);
-			component.setExpanded(host.toolOutputExpanded);
-			host.chatContainer.addChild(component);
-			break;
-		}
+		case "compactionSummary":
 		case "branchSummary": {
 			host.chatContainer.addChild(new Spacer(1));
 			const component = new SummaryMessageComponent(
-				{ tag: "branch", headline: "Branch Summary", summary: message.summary },
+				message.role === "compactionSummary"
+					? new CompactionSummaryContent(message.tokensBefore, message.summary)
+					: { tag: "branch", headline: "Branch Summary", summary: message.summary },
 				host.getMarkdownThemeWithSettings(),
 				host.outputPad,
 				getMarkdownTransformers(host),
 			);
-			component.setExpanded(host.toolOutputExpanded);
+			if (host.toolOutputExpanded) component.setExpanded(true);
 			host.chatContainer.addChild(component);
 			break;
 		}
 		case "system":
 			break;
 		case "user": {
-			const textContent = getUserMessageText(host, message);
-			if (textContent) {
-				if (host.chatContainer.children.length > 0) {
-					host.chatContainer.addChild(new Spacer(1));
-				}
-				const skillBlock = parseSkillBlock(textContent);
-				if (skillBlock) {
-					// Render skill block (collapsible)
-					const component = new SkillInvocationMessageComponent(
-						skillBlock,
-						host.getMarkdownThemeWithSettings(),
-						host.outputPad,
-						getMarkdownTransformers(host),
-					);
-					component.setExpanded(host.toolOutputExpanded);
-					host.chatContainer.addChild(component);
-					// Render user message separately if present
-					if (skillBlock.userMessage) {
-						host.chatContainer.addChild(new Spacer(1));
-						const userComponent = new UserMessageComponent(
-							skillBlock.userMessage,
-							host.getMarkdownThemeWithSettings(),
-							host.outputPad,
-							getMarkdownTransformers(host),
-						);
-						host.chatContainer.addChild(userComponent);
-					}
-				} else {
-					const userComponent = new UserMessageComponent(
-						textContent,
-						host.getMarkdownThemeWithSettings(),
-						host.outputPad,
-						getMarkdownTransformers(host),
-					);
-					host.chatContainer.addChild(userComponent);
-				}
-				if (options?.populateHistory) {
-					host.editor.addToHistory?.(textContent);
-				}
+			const textContent = contentText(message.content, "");
+			if (!textContent) break;
+			if (host.chatContainer.children.length > 0) host.chatContainer.addChild(new Spacer(1));
+			const skill = parseSkillBlock(textContent);
+			if (skill) {
+				const component = new SkillInvocationMessageComponent(
+					skill,
+					host.getMarkdownThemeWithSettings(),
+					host.outputPad,
+					getMarkdownTransformers(host),
+				);
+				if (host.toolOutputExpanded) component.setExpanded(true);
+				host.chatContainer.addChild(component);
 			}
+			const prompt = skill ? skill.userMessage : textContent;
+			if (prompt) {
+				if (skill) host.chatContainer.addChild(new Spacer(1));
+				host.chatContainer.addChild(
+					new UserMessageComponent(
+						prompt,
+						host.getMarkdownThemeWithSettings(),
+						host.outputPad,
+						getMarkdownTransformers(host),
+					),
+				);
+			}
+			if (options?.populateHistory) host.editor.addToHistory?.(textContent);
 			break;
 		}
 		case "assistant": {
@@ -333,116 +281,68 @@ export function addMessageToChat(host: InteractiveRenderHost, message: AgentMess
 	}
 }
 
-export function renderSessionItems(
+export function getToolFailureMessage(host: InteractiveRenderHost, message: AssistantMessage): string | undefined {
+	if (message.stopReason === "error") return message.errorMessage || "Error";
+	if (message.stopReason !== "aborted") return undefined;
+	const attempts = host.session.retryAttempt;
+	return attempts > 0 ? `Aborted after ${attempts} retry attempt${attempts > 1 ? "s" : ""}` : "Operation aborted";
+}
+
+/** Render a context window in file order, keeping derived notices next to the messages that paid for them. */
+export function renderSessionEntries(
 	host: InteractiveRenderHost,
-	items: readonly RenderSessionItem[],
+	entries: readonly SessionEntry[],
 	options: { updateFooter?: boolean; populateHistory?: boolean; prepend?: boolean } = {},
 ): void {
-	// A history page must not stop live timers or route new results to old rows.
-	const renderedPendingTools = options.prepend ? new Map<string, ToolExecutionComponent>() : host.pendingTools;
+	// A prepended history page must not reset selection, freeze live timers or claim new results.
+	const pending = options.prepend ? new Map<string, ToolExecutionComponent>() : host.pendingTools;
 	if (!options.prepend) {
+		if (host.renderer instanceof TuiAltScreen) host.renderer.resetTextSelection();
+		if (entries.length > 0) clearWelcomeBlock(host);
 		freezePendingToolTimers(host);
-		renderedPendingTools.clear();
+		pending.clear();
 	}
-	// Cache misses are not persisted, unlike successful cache-warming usage.
-	// Re-derive them and inject them after the assistant messages that paid for them.
 	const cacheMisses = host.settingsManager.getNotices().cacheMisses
 		? host.sessionManager.collectCachedCacheMisses(host.session.modelRuntime)
-		: new Map<AssistantMessage, CacheMiss>();
-
+		: undefined;
 	if (options.updateFooter) {
 		invalidateActiveFooter(host);
 		updateEditorBorderColor(host);
 	}
 
-	for (const item of items) {
-		if (isCustomSessionEntry(item)) {
-			addCustomEntryToChat(host, item);
+	for (const entry of entries) {
+		if (entry.type === "custom") {
+			addCustomEntryToChat(host, entry);
 			continue;
 		}
-		if (isUsageSessionEntry(item)) {
-			addCacheWarmingUsage(host, item);
+		if (entry.type === "usage") {
+			if (entry.kind === "cache_warm") addCacheWarmingUsage(host, entry);
 			continue;
-		}
-		if (isCompactionCostNotice(item)) {
-			addCompactionCostNotice(host, item);
-			continue;
-		}
-
-		const message = item;
-		// Assistant messages need special handling for tool calls
-		if (message.role === "assistant") {
-			addMessageToChat(host, message);
-			// Render tool call components
-			for (const content of message.content) {
-				if (content.type === "toolCall") {
-					const component = addToolToChat(host, content.name, content.id, content.arguments);
-
-					if (message.stopReason === "aborted" || message.stopReason === "error") {
-						let errorMessage: string;
-						if (message.stopReason === "aborted") {
-							const retryAttempt = host.session.retryAttempt;
-							errorMessage =
-								retryAttempt > 0
-									? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
-									: "Operation aborted";
-						} else {
-							errorMessage = message.errorMessage || "Error";
-						}
-						component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
-					} else {
-						renderedPendingTools.set(content.id, component);
-					}
-				}
-			}
-			if (message.stopReason !== "aborted" && message.stopReason !== "error") {
-				const miss = cacheMisses.get(message);
-				if (miss) addCacheMissNotice(host, miss);
-			}
-		} else if (message.role === "toolResult") {
-			// Match tool results to pending tool components
-			const component = renderedPendingTools.get(message.toolCallId);
-			if (component) {
-				component.updateResult(message);
-				renderedPendingTools.delete(message.toolCallId);
-			}
-		} else {
-			// All other messages use standard rendering
-			addMessageToChat(host, message, options);
-		}
-	}
-
-	host.ui.requestRender();
-}
-
-/**
- * Render session entries to chat. Used for initial load and rebuild after compaction.
- * @param entries Compaction-aware session entries to render
- * @param options.updateFooter Update footer state
- * @param options.populateHistory Add user messages to editor history
- */
-export function entriesToRenderItems(host: InteractiveRenderHost, entries: readonly SessionEntry[]): RenderSessionItem[] {
-	return entries.flatMap((entry): RenderSessionItem[] => {
-		if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
-			return [entry];
 		}
 		const messages = sessionEntryToContextMessages(entry);
-		if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage && messages.length > 0) {
-			return [...messages, { type: "compaction_cost", kind: entry.type, usage: entry.usage }];
+		for (const message of messages) {
+			if (message.role === "toolResult") {
+				pending.get(message.toolCallId)?.updateResult(message);
+				pending.delete(message.toolCallId);
+				continue;
+			}
+			addMessageToChat(host, message, options);
+			if (message.role !== "assistant") continue;
+			const failure = getToolFailureMessage(host, message);
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				const component = addToolToChat(host, block.name, block.id, block.arguments);
+				if (failure) component.updateResult({ content: [{ type: "text", text: failure }], isError: true });
+				else pending.set(block.id, component);
+			}
+			const miss = !failure && cacheMisses?.get(message);
+			if (miss) addCacheMissNotice(host, miss);
 		}
-		return messages;
-	});
-}
-
-export function renderSessionEntries(
-	host: InteractiveRenderHost,
-	entries: SessionEntry[],
-	options: { updateFooter?: boolean; populateHistory?: boolean } = {},
-): void {
-	// Selection coordinates point into the transcript being replaced.
-	if (host.renderer instanceof TuiAltScreen) host.renderer.resetTextSelection();
-	if (entries.length > 0) clearWelcomeBlock(host);
-	renderSessionItems(host, entriesToRenderItems(host, entries), options);
+		if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage && messages.length) {
+			addCompactionCostNotice(host, { kind: entry.type, usage: entry.usage });
+		}
+	}
+	host.ui.requestRender();
 }
 
 /** Results have no standalone row. Extend a page back to the call, across sibling results and metadata. */
@@ -467,6 +367,7 @@ function contextPageStart(entries: readonly SessionEntry[], end: number, size: n
 export function syncContextUiState(host: InteractiveRenderHost, entries: SessionEntry[], mountedFromStart: boolean): void {
 	host.contextUiEntries = entries;
 	host.contextUiStart = mountedFromStart ? 0 : contextPageStart(entries, entries.length, 48);
+	host.contextUiMeasuredWidth = 0;
 	syncTranscriptVirtualAbove(host);
 }
 
@@ -484,48 +385,33 @@ export function mountContextUiWindow(host: InteractiveRenderHost, options: { upd
 }
 
 function syncTranscriptVirtualAbove(host: InteractiveRenderHost): void {
-	host.transcriptVirtualAbove =
-		host.contextUiStart <= 0
-			? 0
-			: virtualAboveRows(host.contextUiEntries, host.contextUiStart, host.contextUiRowMeans);
+	host.transcriptVirtualAbove = virtualAboveRows(host.contextUiEntries, host.contextUiStart, host.contextUiRowMeans);
 }
 
-/** Only an unmounted prefix needs a scrollbar estimate. Mount and prepend already publish it. */
+/** Calibrate only from measured rows. An estimate must never force offscreen messages to render. */
 export function recalibrateTranscriptFromLayout(host: InteractiveRenderHost): void {
-	if (host.contextUiStart <= 0 || host.contextUiStart >= host.contextUiEntries.length) {
-		host.transcriptVirtualAbove = 0;
-		return;
-	}
+	if (host.contextUiStart <= 0 || !(host.chatContainer instanceof TranscriptContainer)) return;
+	const index = host.chatContainer.transcriptIndex;
+	if (!index.allMeasured()) return;
 	const terminalWidth = Math.max(1, host.ui.terminal.columns);
 	const contentWidth = host.transcriptScrollView?.getContentWidth(terminalWidth) ?? terminalWidth;
 	if (contentWidth === host.contextUiMeasuredWidth) return;
+	const rows = index.totalHeight() - index.prefix(2); // exclude the hint and spacer
+	if (rows <= 0) return;
 	const mounted = host.contextUiEntries.slice(host.contextUiStart);
-	const hint = host.chatContainer.children.length >= 2 ? 2 : 0;
-	let rows = 0;
-	for (let i = hint; i < host.chatContainer.children.length; i++) {
-		const child = host.chatContainer.children[i];
-		if (!child) break;
-		rows += child.render(contentWidth).length;
-	}
-	if (rows <= 0) {
-		syncTranscriptVirtualAbove(host);
-		return;
-	}
 	host.contextUiRowMeans = calibrateRowMeans(host.contextUiRowMeans, mounted, rows);
 	host.contextUiMeasuredWidth = contentWidth;
 	syncTranscriptVirtualAbove(host);
 }
+
 export function onTranscriptScroll(host: InteractiveRenderHost, scrollTop: number): void {
-	if (host.transcriptScrollView?.isScrollbarDragging) return;
-	if (scrollTop > 8) return;
-	void loadOlderContextUi(host);
+	if (scrollTop <= 8 && !host.transcriptScrollView?.isScrollbarDragging) loadOlderContextUi(host);
 }
 
 /** Prepend once the thumb is released at the top, after drag suppressed the scroll listener. */
 export function onTranscriptScrollbarDragEnd(host: InteractiveRenderHost): void {
 	const scrollTop = host.transcriptScrollView?.scrollTop;
-	if (scrollTop === undefined || scrollTop > 8) return;
-	void loadOlderContextUi(host);
+	if (scrollTop !== undefined) onTranscriptScroll(host, scrollTop);
 }
 
 /**
@@ -548,17 +434,29 @@ export function loadOlderContextUi(host: InteractiveRenderHost): void {
 		const { chatContainer } = host;
 		const hint = chatContainer.children.slice(0, 2);
 		const existing = chatContainer.children.slice(2);
+		const terminalWidth = Math.max(1, host.ui.terminal.columns);
+		const contentWidth = sv?.getContentWidth(terminalWidth) ?? terminalWidth;
+		const index = chatContainer instanceof TranscriptContainer ? chatContainer.transcriptIndex : undefined;
+		index?.beginLayout(contentWidth);
+		const heights = index && existing.map((_, i) => index.isMeasuredAt(i + 2) ? index.heightAt(i + 2) : undefined);
 		chatContainer.clear();
-		renderSessionItems(host, entriesToRenderItems(host, prefixEntries), { prepend: true });
+		renderSessionEntries(host, prefixEntries, { prepend: true });
 		const prefixCount = chatContainer.children.length;
 		const hintCount = host.contextUiStart > 0 ? hint.length : 0;
 		for (let i = 0; i < hintCount; i++) chatContainer.insertChild(i, hint[i]);
-		for (const child of existing) chatContainer.addChild(child);
-
-		const terminalWidth = Math.max(1, host.ui.terminal.columns);
-		const contentWidth = sv?.getContentWidth(terminalWidth) ?? terminalWidth;
+		// Preserve the measured suffix and record the heights used for scrollTo. Treating
+		// them as fresh estimates would apply the prepend offset again on the next frame.
 		let entryRows = 0;
-		for (let i = 0; i < prefixCount; i++) entryRows += chatContainer.children[hintCount + i].render(contentWidth).length;
+		for (let i = 0; i < hintCount + prefixCount; i++) {
+			const height = chatContainer.children[i].render(contentWidth).length;
+			index?.setHeight(i, height);
+			if (i >= hintCount) entryRows += height;
+		}
+		for (const [i, child] of existing.entries()) {
+			chatContainer.addChild(child);
+			const height = heights?.[i];
+			if (height !== undefined) index?.setHeight(hintCount + prefixCount + i, height);
+		}
 		if (entryRows > 0) {
 			host.contextUiRowMeans = calibrateRowMeans(host.contextUiRowMeans, prefixEntries, entryRows);
 		}

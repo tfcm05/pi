@@ -135,8 +135,14 @@ export class SettingsList implements Component {
 		// Calculate visible range with scrolling
 		const { startIndex, endIndex } = this.getVisibleRange(displayItems);
 
-		// Calculate max label width for alignment
-		const maxLabelWidth = Math.min(36, Math.max(...this.items.map((item) => visibleWidth(item.label))));
+		let maxLabelWidth = 0;
+		for (const item of this.items) {
+			maxLabelWidth = Math.max(maxLabelWidth, visibleWidth(item.label));
+			if (maxLabelWidth >= 36) {
+				maxLabelWidth = 36;
+				break;
+			}
+		}
 
 		// Render visible items
 		for (let i = startIndex; i < endIndex; i++) {
@@ -253,8 +259,10 @@ export class SettingsList implements Component {
 		} else if (kb.matches(data, "tui.select.cancel")) {
 			this.onCancel();
 		} else if (this.searchEnabled && this.searchInput) {
+			const previous = this.searchInput.getValue();
 			this.searchInput.handleInput(data);
-			this.applyFilter(this.searchInput.getValue());
+			const query = this.searchInput.getValue();
+			if (query !== previous) this.applyFilter(query);
 		}
 	}
 

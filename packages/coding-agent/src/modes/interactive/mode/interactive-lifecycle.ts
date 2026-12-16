@@ -30,6 +30,7 @@ import type { InteractiveLifecycleHost } from "./interactive-host.ts";
 
 
 export function stop(host: InteractiveLifecycleHost, fullscreenExitOutput = host.settingsManager.getFullscreenExitOutput()): void {
+	stopThemeWatcher();
 	host.streamingContentCoalescer.cancel();
 	dropStreamingOutputPaints(host);
 	clearEditorSlotDialogs(host);
@@ -68,7 +69,6 @@ export async function handleFatalRuntimeError(host: InteractiveLifecycleHost, pr
 		host.chatContainer.addChild(new ThemedText(() => theme.fg("warning", extensionHint), host.outputPad, 0));
 	}
 	recordCrash(host, "fatal_error", error);
-	stopThemeWatcher();
 	stop(host, "transcript");
 	host.markTerminalRestored?.();
 	process.exit(1);
@@ -122,54 +122,29 @@ export function handleCtrlD(host: InteractiveLifecycleHost): void {
 	void shutdown(host);
 }
 
-/**
- * Gracefully shutdown the agent.
- * Stops the TUI before emitting shutdown events so extension UI cleanup cannot
- * repaint the final frame while the process is exiting.
- */
+/** Finish the current request, restoring the terminal and disposing the session exactly once. */
 export async function shutdown(host: InteractiveLifecycleHost, options?: { fromSignal?: boolean }): Promise<void> {
 	if (!beginShutdown(host)) return;
-	// Keep signal handlers registered until terminal cleanup has completed.
-	// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
-	// dispatch and re-sends the signal if only its own listeners remain.
+	// A signal can mean the terminal is already dead. Run session_shutdown before
+	// any restore writes that might fail with EIO. Keep signal handlers until stop().
+	const fromSignal = options?.fromSignal;
+	if (fromSignal) await host.runtimeHost.dispose();
 
-	if (options?.fromSignal) {
-		// Signal-triggered shutdown (SIGTERM/SIGHUP). Emit extension cleanup
-		// (session_shutdown) BEFORE touching the terminal. Extension teardown
-		// such as removing sockets does not write to the tty, so it must not be
-		// skipped if a later terminal-restore write fails on a dead or stalled
-		// terminal. If the terminal is gone, the restore writes below emit EIO,
-		// which the stdout/stderr error handler turns into emergencyTerminalExit;
-		// the render loop is already idle, so host cannot hot-spin.
-		await host.runtimeHost.dispose();
-		host.themeController.disableAutoSync();
-		await host.ui.terminal.drainInput(1000);
-		stop(host);
-		host.markTerminalRestored?.();
-		process.exit(0);
-	}
-
-	// Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
-	// TUI before emitting shutdown events so extension UI cleanup cannot repaint
-	// the final frame while the process is exiting.
-	// Drain any in-flight Kitty key release events before stopping.
-	// This prevents escape sequences from leaking to the parent shell over slow SSH.
 	host.themeController.disableAutoSync();
+	// Drain Kitty key releases before returning control to the shell.
 	await host.ui.terminal.drainInput(1000);
-	// The user ended host, so the terminal must not bring it back. Signal shutdowns above keep the command.
-	host.programResume?.clear();
-
+	if (!fromSignal) host.programResume?.clear();
 	stop(host);
-	// Key handlers start this function without awaiting it; the interactive loop waits
-	// on this mark so a daemon worker cannot swap stdio before the restore write lands.
-	host.markTerminalRestored?.();
-	await host.runtimeHost.dispose();
 
-	const resumeCommand = formatResumeCommand(host.sessionManager);
-	if (resumeCommand) {
-		process.stdout.write(`${chalk.dim("To resume host session:")} ${resumeCommand}\n`);
+	if (!fromSignal) {
+		// On interactive quit, stop painting before extensions tear down their UI.
+		await host.runtimeHost.dispose();
+		const resumeCommand = formatResumeCommand(host.sessionManager);
+		if (resumeCommand) process.stdout.write(`${chalk.dim("To resume host session:")} ${resumeCommand}\n`);
 	}
 
+	// The daemon can swap stdio or retire the worker as soon as the loop returns.
+	host.markTerminalRestored?.();
 	process.exit(0);
 }
 

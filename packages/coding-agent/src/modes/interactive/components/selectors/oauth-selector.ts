@@ -1,17 +1,9 @@
 import type { ApiKeyAuth, AuthCheck, OAuthAuth } from "pi-ai";
-import {
-	centeredVisibleRange,
-	clampIndex,
-	Container,
-	type Focusable,
-	fuzzyFilter,
-	getKeybindings,
-	Input,
-	Spacer,
-	Text,
-} from "pi-tui";
+import { clampIndex, fuzzyFilter, getKeybindings, Spacer, Text } from "pi-tui";
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
+import { handleSearchInput, SearchSelector } from "./search-input.ts";
+import { SelectorRows } from "./selector-rows.ts";
 
 export type AuthSelectorProvider = {
 	id: string;
@@ -57,20 +49,8 @@ export function formatAuthSelectorProviderStatus(provider: AuthSelectorProvider)
 /**
  * Component that renders an auth provider selector
  */
-export class OAuthSelectorComponent extends Container implements Focusable {
-	private searchInput: Input;
-
-	// Focusable implementation - propagate to search input for IME cursor positioning
-	private _focused = false;
-	get focused(): boolean {
-		return this._focused;
-	}
-	set focused(value: boolean) {
-		this._focused = value;
-		this.searchInput.focused = value;
-	}
-
-	private listContainer: Container;
+export class OAuthSelectorComponent extends SearchSelector {
+	private readonly rows = new SelectorRows(8, "clip");
 	private allProviders: AuthSelectorProvider[];
 	private filteredProviders: AuthSelectorProvider[];
 	private selectedIndex: number = 0;
@@ -86,12 +66,12 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 		onCancel: () => void,
 		initialSearchInput?: string,
 	) {
-		super();
+		super(initialSearchInput);
 
 		this.mode = mode;
 		this.allProviders = providers;
 		this.filteredProviders = providers;
-		this.showAuthTypeLabels = new Set(providers.map((provider) => provider.authType)).size > 1;
+		this.showAuthTypeLabels = providers.some((provider) => provider.authType !== providers[0].authType);
 		this.onSelectCallback = onSelect;
 		this.onCancelCallback = onCancel;
 
@@ -104,22 +84,11 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 		this.addChild(new Text(theme.fg("accent", theme.bold(title)), 1, 0, { overflow: "clip" }));
 		this.addChild(new Spacer(1));
 
-		this.searchInput = new Input();
-		if (initialSearchInput) {
-			this.searchInput.setValue(initialSearchInput);
-		}
-		this.searchInput.onSubmit = () => {
-			const selectedProvider = this.filteredProviders[this.selectedIndex];
-			if (selectedProvider) {
-				this.onSelectCallback(selectedProvider.id, selectedProvider.authType);
-			}
-		};
+		this.searchInput.onSubmit = () => this.selectProvider();
 		this.addChild(this.searchInput);
 		this.addChild(new Spacer(1));
 
-		// Create list container
-		this.listContainer = new Container();
-		this.addChild(this.listContainer);
+		this.addChild(this.rows);
 
 		this.addChild(new Spacer(1));
 
@@ -143,79 +112,45 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 	}
 
 	private updateList(): void {
-		this.listContainer.clear();
-
-		const maxVisible = 8;
-		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredProviders.length, maxVisible);
-
-		for (let i = startIndex; i < endIndex; i++) {
-			const provider = this.filteredProviders[i];
-			if (!provider) continue;
-
-			const isSelected = i === this.selectedIndex;
-
+		const footer: string[] = [];
+		if (this.filteredProviders.length === 0) {
+			const message = this.allProviders.length
+				? "No matching providers"
+				: this.mode === "login"
+					? "No providers available"
+					: "No providers logged in. Use /login first.";
+			footer.push(theme.fg("muted", `  ${message}`));
+		}
+		this.rows.update(this.filteredProviders, this.selectedIndex, footer, (provider, isSelected) => {
 			const statusIndicator = formatAuthSelectorProviderStatus(provider);
 			const authTypeLabel = this.showAuthTypeLabels
 				? theme.fg("muted", ` [${formatAuthSelectorProviderType(provider.authType, provider.subscription)}]`)
 				: "";
-			let line = "";
-			if (isSelected) {
-				const prefix = theme.fg("accent", "→ ");
-				const text = theme.fg("accent", provider.name);
-				line = prefix + text + authTypeLabel + statusIndicator;
-			} else {
-				const text = `  ${theme.fg("text", provider.name)}`;
-				line = text + authTypeLabel + statusIndicator;
-			}
+			const name = isSelected
+				? theme.fg("accent", "→ ") + theme.fg("accent", provider.name)
+				: `  ${theme.fg("text", provider.name)}`;
+			return name + authTypeLabel + statusIndicator;
+		});
+	}
 
-			this.listContainer.addChild(new Text(line, 1, 0, { overflow: "clip" }));
-		}
-
-		if (startIndex > 0 || endIndex < this.filteredProviders.length) {
-			const scrollInfo = theme.fg("muted", `  (${this.selectedIndex + 1}/${this.filteredProviders.length})`);
-			this.listContainer.addChild(new Text(scrollInfo, 1, 0, { overflow: "clip" }));
-		}
-
-		// Show "no providers" if empty
-		if (this.filteredProviders.length === 0) {
-			const message =
-				this.allProviders.length === 0
-					? this.mode === "login"
-						? "No providers available"
-						: "No providers logged in. Use /login first."
-					: "No matching providers";
-			this.listContainer.addChild(new Text(theme.fg("muted", `  ${message}`), 1, 0, { overflow: "clip" }));
-		}
+	private selectProvider(): void {
+		const provider = this.filteredProviders[this.selectedIndex];
+		if (provider) this.onSelectCallback(provider.id, provider.authType);
 	}
 
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
-		// Up arrow
-		if (kb.matches(keyData, "tui.select.up")) {
-			if (this.filteredProviders.length === 0) return;
-			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
+		const up = kb.matches(keyData, "tui.select.up");
+		if (up || kb.matches(keyData, "tui.select.down")) {
+			const index = clampIndex(this.selectedIndex + (up ? -1 : 1), this.filteredProviders.length);
+			if (index === this.selectedIndex) return;
+			this.selectedIndex = index;
 			this.updateList();
-		}
-		// Down arrow
-		else if (kb.matches(keyData, "tui.select.down")) {
-			if (this.filteredProviders.length === 0) return;
-			this.selectedIndex = Math.min(this.filteredProviders.length - 1, this.selectedIndex + 1);
-			this.updateList();
-		}
-		// Enter
-		else if (kb.matches(keyData, "tui.select.confirm")) {
-			const selectedProvider = this.filteredProviders[this.selectedIndex];
-			if (selectedProvider) {
-				this.onSelectCallback(selectedProvider.id, selectedProvider.authType);
-			}
-		}
-		// Escape or Ctrl+C
-		else if (kb.matches(keyData, "tui.select.cancel")) {
+		} else if (kb.matches(keyData, "tui.select.confirm")) {
+			this.selectProvider();
+		} else if (kb.matches(keyData, "tui.select.cancel")) {
 			this.onCancelCallback();
-		}
-		// Pass everything else to search input
-		else {
-			this.searchInput.handleInput(keyData);
+		} else if (handleSearchInput(this.searchInput, keyData)) {
 			this.filterProviders(this.searchInput.getValue());
 		}
 	}

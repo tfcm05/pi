@@ -26,6 +26,7 @@ import {
 	addMessageToChat,
 	addToolToChat,
 	getMarkdownTransformers,
+	getToolFailureMessage,
 	maybeShowCacheMissNotice,
 	maybeShowInstallChangeWarning,
 	maybeShowThinkingDropNotice,
@@ -192,32 +193,19 @@ export async function handleEvent(host: InteractiveEventHost, event: AgentSessio
 			if (host.streamingComponent && event.message.role === "assistant") {
 				host.streamingMessage = event.message;
 				host.streamingContentCoalescer.cancel();
-				let errorMessage: string | undefined;
-				if (host.streamingMessage.stopReason === "aborted") {
-					const retryAttempt = host.session.retryAttempt;
-					errorMessage =
-						retryAttempt > 0
-							? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
-							: "Operation aborted";
-					host.streamingMessage.errorMessage = errorMessage;
-				}
-				host.streamingComponent.updateContent(host.streamingMessage, false);
+				const errorMessage = getToolFailureMessage(host, event.message);
+				if (event.message.stopReason === "aborted") event.message.errorMessage = errorMessage;
+				host.streamingComponent.updateContent(event.message, false);
 
-				if (host.streamingMessage.stopReason === "aborted" || host.streamingMessage.stopReason === "error") {
-					if (!errorMessage) {
-						errorMessage = host.streamingMessage.errorMessage || "Error";
-					}
-					for (const [, component] of host.pendingTools.entries()) {
-						component.updateResult({
-							content: [{ type: "text", text: errorMessage }],
-							isError: true,
-						});
+				if (errorMessage) {
+					for (const component of host.pendingTools.values()) {
+						component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
 					}
 					host.pendingTools.clear();
 					maybeWarnInstallChanged(host, host.streamingMessage);
 				} else {
 					// Args are now complete - trigger diff computation for edit tools
-					for (const [, component] of host.pendingTools.entries()) {
+					for (const component of host.pendingTools.values()) {
 						component.setArgsComplete();
 					}
 					maybeShowThinkingDropNotice(host, host.streamingMessage);

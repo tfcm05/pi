@@ -10,7 +10,6 @@ const PRIMARY_COLUMN_GAP = 2;
 const MIN_DESCRIPTION_WIDTH = 10;
 
 const normalizeToSingleLine = (text: string): string => text.replace(/[\r\n]+/g, " ").trim();
-const clamp = (value: number, min: number, max: number): number => Math.max(min, Math.min(value, max));
 
 export interface SelectItem {
 	value: string;
@@ -62,7 +61,8 @@ export class SelectList implements Component {
 	}
 
 	setFilter(filter: string): void {
-		this.filteredItems = this.items.filter((item) => item.value.toLowerCase().startsWith(filter.toLowerCase()));
+		const prefix = filter.toLowerCase();
+		this.filteredItems = this.items.filter((item) => item.value.toLowerCase().startsWith(prefix));
 		// Reset selection when filter changes
 		this.selectedIndex = 0;
 		this.invalidate();
@@ -86,8 +86,7 @@ export class SelectList implements Component {
 			return lines;
 		}
 
-		const primaryColumnWidth = this.getPrimaryColumnWidth();
-
+		let primaryColumnWidth: number | undefined;
 		// Calculate visible range with scrolling
 		const { startIndex, endIndex } = this.getVisibleRange();
 
@@ -97,8 +96,9 @@ export class SelectList implements Component {
 			if (!item) continue;
 
 			const isSelected = i === this.selectedIndex;
-			const descriptionSingleLine = item.description ? normalizeToSingleLine(item.description) : undefined;
-			lines.push(this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth));
+			const description = width > 40 && item.description ? normalizeToSingleLine(item.description) : undefined;
+			if (description) primaryColumnWidth ??= this.getPrimaryColumnWidth();
+			lines.push(this.renderItem(item, isSelected, width, description, primaryColumnWidth ?? 0));
 		}
 
 		// Add scroll indicators if needed
@@ -188,7 +188,7 @@ export class SelectList implements Component {
 		const prefix = isSelected ? "→ " : "  ";
 		const prefixWidth = visibleWidth(prefix);
 
-		if (descriptionSingleLine && width > 40) {
+		if (descriptionSingleLine) {
 			const effectivePrimaryColumnWidth = Math.max(1, Math.min(primaryColumnWidth, width - prefixWidth - 4));
 			const maxPrimaryWidth = Math.max(1, effectivePrimaryColumnWidth - PRIMARY_COLUMN_GAP);
 			const truncatedValue = this.truncatePrimary(item, isSelected, maxPrimaryWidth, effectivePrimaryColumnWidth);
@@ -218,24 +218,19 @@ export class SelectList implements Component {
 	}
 
 	private getPrimaryColumnWidth(): number {
-		const { min, max } = this.getPrimaryColumnBounds();
-		const widestPrimary = this.filteredItems.reduce((widest, item) => {
-			return Math.max(widest, visibleWidth(this.getDisplayValue(item)) + PRIMARY_COLUMN_GAP);
-		}, 0);
-
-		return clamp(widestPrimary, min, max);
-	}
-
-	private getPrimaryColumnBounds(): { min: number; max: number } {
 		const rawMin =
 			this.layout.minPrimaryColumnWidth ?? this.layout.maxPrimaryColumnWidth ?? DEFAULT_PRIMARY_COLUMN_WIDTH;
 		const rawMax =
 			this.layout.maxPrimaryColumnWidth ?? this.layout.minPrimaryColumnWidth ?? DEFAULT_PRIMARY_COLUMN_WIDTH;
 
-		return {
-			min: Math.max(1, Math.min(rawMin, rawMax)),
-			max: Math.max(1, Math.max(rawMin, rawMax)),
-		};
+		const max = Math.max(1, rawMin, rawMax);
+		let widest = Math.max(1, Math.min(rawMin, rawMax));
+		if (widest === max) return max;
+		for (const item of this.filteredItems) {
+			widest = Math.max(widest, visibleWidth(this.getDisplayValue(item)) + PRIMARY_COLUMN_GAP);
+			if (widest >= max) return max;
+		}
+		return widest;
 	}
 
 	private truncatePrimary(item: SelectItem, isSelected: boolean, maxWidth: number, columnWidth: number): string {
@@ -248,7 +243,7 @@ export class SelectList implements Component {
 					item,
 					isSelected,
 				})
-			: truncateToWidth(displayValue, maxWidth, "");
+			: displayValue;
 
 		return truncateToWidth(truncatedValue, maxWidth, "");
 	}

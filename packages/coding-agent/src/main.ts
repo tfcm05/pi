@@ -816,8 +816,7 @@ export async function main(args: string[], options?: MainOptions) {
 		const { runRpcMode } = await import("./modes/rpc/rpc-mode.ts");
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
-		const { InteractiveMode } = await import("./modes/interactive/mode/interactive-mode.ts");
-		const controller = await import("./modes/interactive/mode/interactive-controller.ts");
+		const { InteractiveMode, stopInteractiveMode } = await import("./modes/interactive/mode/interactive-mode.ts");
 		const interactiveMode = new InteractiveMode(runtime, {
 			migratedProviders,
 			startupDiagnostics,
@@ -838,8 +837,7 @@ export async function main(args: string[], options?: MainOptions) {
 			// Give the TUI's stdin handler a brief chance to consume terminal query replies
 			// (Kitty keyboard protocol, device attributes, cell size) before restoring the terminal.
 			await new Promise((resolve) => setTimeout(resolve, 150));
-			controller.stop(interactiveMode);
-			stopThemeWatcher();
+			stopInteractiveMode(interactiveMode);
 			printTimings();
 			if (process.stdout.writableLength > 0) {
 				await new Promise<void>((resolve) => process.stdout.once("drain", resolve));

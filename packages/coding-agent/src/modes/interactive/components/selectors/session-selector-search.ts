@@ -19,23 +19,17 @@ export interface MatchResult {
 	score: number;
 }
 
-function normalizeWhitespaceLower(text: string): string {
-	return text.toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-/**
- * Match tiers, best first. Each token is scored by the best field it matches; tiers dominate
- * fuzzy scores so an exact hit anywhere beats a scattered subsequence in a short field.
- */
-const TIER_NAME = 0; // query text appears in the session name
-const TIER_TEXT = 1; // query text appears in the session id, messages, or cwd
-const TIER_FUZZY = 2; // query characters appear scattered in the session name or cwd
-const TIER_WEIGHT = 1_000_000;
+// An exact hit in any field outranks a scattered match in a short field.
+const TIER_NAME = 0;
+const TIER_TEXT = 1_000_000;
+const TIER_FUZZY = 2_000_000;
 
 interface LowercaseCache {
 	source: string;
 	lower: string;
 	normalized?: string;
+	prefix: string;
+	offset: number;
 }
 
 /**
@@ -44,71 +38,33 @@ interface LowercaseCache {
  */
 const messageTextCache = new WeakMap<SessionInfo, LowercaseCache>();
 
-function getMessageText(session: SessionInfo): LowercaseCache {
-	let cached = messageTextCache.get(session);
-	if (!cached || cached.source !== session.allMessagesText) {
-		cached = { source: session.allMessagesText, lower: session.allMessagesText.toLowerCase() };
+function messageIncludes(
+	session: SessionInfo,
+	cached: LowercaseCache | undefined,
+	value: string,
+	normalizeSpaces: boolean,
+): boolean {
+	const source = session.allMessagesText;
+	if (!cached || cached.source !== source) {
+		cached = { source, lower: source.toLowerCase(), prefix: "", offset: 0 };
 		messageTextCache.set(session, cached);
 	}
-	return cached;
-}
-
-function getNormalizedMessageText(session: SessionInfo): string {
-	const cached = getMessageText(session);
-	cached.normalized ??= cached.lower.replace(/\s+/g, " ").trim();
-	return cached.normalized;
-}
-
-function tierScore(tier: number, score = 0): number {
-	return tier * TIER_WEIGHT + score;
-}
-
-/** Exact (case-insensitive) text match. Messages and ids are only matched exactly: scattered matches in them are noise. */
-function matchLiteralToken(session: SessionInfo, value: string): number | undefined {
-	const name = session.name?.toLowerCase() ?? "";
-	if (name.includes(value)) return tierScore(TIER_NAME, fuzzyMatch(value, name).score);
-	if (session.id.toLowerCase().includes(value)) return tierScore(TIER_TEXT);
-	if (getMessageText(session).lower.includes(value)) return tierScore(TIER_TEXT);
-	if (session.cwd.toLowerCase().includes(value)) return tierScore(TIER_TEXT);
-	return undefined;
-}
-
-function matchFuzzyToken(session: SessionInfo, value: string): number | undefined {
-	const literal = matchLiteralToken(session, value.toLowerCase());
-	if (literal !== undefined) return literal;
-
-	let best: number | undefined;
-	for (const field of [session.name ?? "", session.cwd]) {
-		const m = fuzzyMatch(value, field);
-		if (m.matches && (best === undefined || m.score < best)) best = m.score;
+	if (normalizeSpaces) {
+		cached.normalized ??= cached.lower.replace(/\s+/g, " ").trim();
+		return cached.normalized.includes(value);
 	}
-	return best === undefined ? undefined : tierScore(TIER_FUZZY, best);
-}
 
-function matchPhraseToken(session: SessionInfo, phrase: string): number | undefined {
-	const name = normalizeWhitespaceLower(session.name ?? "");
-	if (name.includes(phrase)) return tierScore(TIER_NAME, fuzzyMatch(phrase, name).score);
-	if (session.id.toLowerCase().includes(phrase)) return tierScore(TIER_TEXT);
-	if (getNormalizedMessageText(session).includes(phrase)) return tierScore(TIER_TEXT);
-	if (normalizeWhitespaceLower(session.cwd).includes(phrase)) return tierScore(TIER_TEXT);
-	return undefined;
-}
-
-function matchRegex(session: SessionInfo, regex: RegExp): number | undefined {
-	if (session.name && regex.test(session.name)) return tierScore(TIER_NAME);
-	if (regex.test(session.id) || regex.test(session.allMessagesText) || regex.test(session.cwd)) {
-		return tierScore(TIER_TEXT);
-	}
-	return undefined;
+	// Progress snapshots repeat a token. Extending it cannot match before the
+	// first prefix hit, or anywhere in a message that lacked the prefix.
+	const start = value.startsWith(cached.prefix) ? cached.offset : 0;
+	if (start < 0) return false;
+	cached.prefix = value;
+	cached.offset = cached.lower.indexOf(value, start);
+	return cached.offset >= 0;
 }
 
 export function hasSessionName(session: SessionInfo): boolean {
 	return Boolean(session.name?.trim());
-}
-
-function matchesNameFilter(session: SessionInfo, filter: NameFilter): boolean {
-	if (filter === "all") return true;
-	return hasSessionName(session);
 }
 
 export function parseSearchQuery(query: string): ParsedSearchQuery {
@@ -131,92 +87,99 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
 		}
 	}
 
-	// Token mode with quote support.
-	// Example: foo "node cve" bar
-	const tokens: { kind: "fuzzy" | "phrase"; value: string }[] = [];
-	let buf = "";
-	let inQuote = false;
-	let hadUnclosedQuote = false;
-
-	const flush = (kind: "fuzzy" | "phrase"): void => {
-		const v = buf.trim();
-		buf = "";
-		if (!v) return;
-		tokens.push({ kind, value: v });
-	};
-
-	for (let i = 0; i < trimmed.length; i++) {
-		const ch = trimmed[i]!;
-		if (ch === '"') {
-			if (inQuote) {
-				flush("phrase");
-				inQuote = false;
-			} else {
-				flush("fuzzy");
-				inQuote = true;
-			}
-			continue;
+	// Unbalanced quotes are literal characters in plain whitespace tokens.
+	const parts = trimmed.split('"');
+	const fields = parts.length % 2 === 0 ? [trimmed] : parts;
+	const tokens: ParsedSearchQuery["tokens"] = [];
+	for (let i = 0; i < fields.length; i++) {
+		if (i % 2) {
+			const value = fields[i].trim();
+			if (value) tokens.push({ kind: "phrase", value });
+		} else {
+			for (const value of fields[i].match(/\S+/g) ?? []) tokens.push({ kind: "fuzzy", value });
 		}
-
-		if (!inQuote && /\s/.test(ch)) {
-			flush("fuzzy");
-			continue;
-		}
-
-		buf += ch;
 	}
-
-	if (inQuote) {
-		hadUnclosedQuote = true;
-	}
-
-	// If quotes were unbalanced, fall back to plain whitespace tokenization.
-	if (hadUnclosedQuote) {
-		return {
-			mode: "tokens",
-			tokens: trimmed
-				.split(/\s+/)
-				.map((t) => t.trim())
-				.filter((t) => t.length > 0)
-				.map((t) => ({ kind: "fuzzy" as const, value: t })),
-			regex: null,
-		};
-	}
-
-	flush(inQuote ? "phrase" : "fuzzy");
-
 	return { mode: "tokens", tokens, regex: null };
 }
 
-/**
- * Each field is matched separately, so a token never matches across field boundaries.
- * Different tokens may match different fields.
- */
-export function matchSession(session: SessionInfo, parsed: ParsedSearchQuery): MatchResult {
+function fuzzyScore(value: string, text: string): number {
+	// Even a swapped letters/digits match needs the first character somewhere.
+	if (!text.includes(value[0]!)) return Infinity;
+	const match = fuzzyMatch(value, text);
+	return match.matches ? match.score : Infinity;
+}
+
+/** Prepare once per search. Tokens can match different fields but never span fields. */
+function createMatcher(parsed: ParsedSearchQuery, ranked: boolean): (session: SessionInfo) => number | undefined {
 	if (parsed.mode === "regex") {
-		if (!parsed.regex) {
-			return { matches: false, score: 0 };
-		}
-		const score = matchRegex(session, parsed.regex);
-		return score === undefined ? { matches: false, score: 0 } : { matches: true, score };
+		const { regex } = parsed;
+		return (session) => {
+			if (!regex) return undefined;
+			if (session.name && regex.test(session.name)) return TIER_NAME;
+			return regex.test(session.id) || regex.test(session.allMessagesText) || regex.test(session.cwd)
+				? TIER_TEXT
+				: undefined;
+		};
 	}
 
-	let totalScore = 0;
+	const tokens = parsed.tokens.map((token) => {
+		const phrase = token.kind === "phrase";
+		const lower = token.value.toLowerCase();
+		const value = phrase ? lower.replace(/\s+/g, " ").trim() : lower;
+		const directories = new Map<string, number | "exact">();
+		return { value, phrase, normalizeSpaces: phrase && value.includes(" "), directories };
+	});
+	return (session) => {
+		let score = 0;
+		const name = session.name?.toLowerCase() ?? "";
+		for (const { value, phrase, normalizeSpaces, directories } of tokens) {
+			if (phrase && !value) continue;
+			// A single-word phrase needs normalized name positions for scoring, but
+			// collapsing whitespace cannot change its presence in the other fields.
+			const title = normalizeSpaces || (phrase && ranked) ? name.replace(/\s+/g, " ").trim() : name;
+			if (title.includes(value)) {
+				if (ranked) score += fuzzyMatch(value, title).score;
+				continue;
+			}
+			// A previous hit often still matches as the user types. Check just that
+			// position before looking at the other fields or scanning the transcript.
+			const cached = messageTextCache.get(session);
+			const stillMatches =
+				!normalizeSpaces && cached && cached.offset >= 0 &&
+				cached.lower.startsWith(value, cached.offset) && cached.source === session.allMessagesText;
+			if (stillMatches || session.id.toLowerCase().includes(value)) {
+				score += TIER_TEXT;
+				continue;
+			}
 
-	for (const token of parsed.tokens) {
-		let score: number | undefined;
-		if (token.kind === "phrase") {
-			const phrase = normalizeWhitespaceLower(token.value);
-			if (!phrase) continue;
-			score = matchPhraseToken(session, phrase);
-		} else {
-			score = matchFuzzyToken(session, token.value);
+			// Most sessions share the same directory. Cache just this token's result
+			// for the duration of the query, including misses.
+			let directory = directories.get(session.cwd);
+			if (directory === undefined) {
+				const cwd = session.cwd.toLowerCase();
+				const text = normalizeSpaces ? cwd.replace(/\s+/g, " ") : cwd;
+				directory = text.includes(value) ? "exact" : phrase ? Infinity : fuzzyScore(value, cwd);
+				directories.set(session.cwd, directory);
+			}
+			// Only ranked searches need to check for an exact hit in a long message
+			// when a scattered match in a short field already qualifies.
+			if (!ranked && (directory !== Infinity || (!phrase && fuzzyScore(value, name) !== Infinity))) continue;
+			if (directory === "exact" || messageIncludes(session, cached, value, normalizeSpaces)) {
+				score += TIER_TEXT;
+				continue;
+			}
+			if (phrase || !ranked) return undefined;
+			const best = Math.min(directory, fuzzyScore(value, name));
+			if (best === Infinity) return undefined;
+			score += TIER_FUZZY + best;
 		}
-		if (score === undefined) return { matches: false, score: 0 };
-		totalScore += score;
-	}
+		return score;
+	};
+}
 
-	return { matches: true, score: totalScore };
+export function matchSession(session: SessionInfo, parsed: ParsedSearchQuery): MatchResult {
+	const score = createMatcher(parsed, true)(session);
+	return score === undefined ? { matches: false, score: 0 } : { matches: true, score };
 }
 
 export function filterAndSortSessions(
@@ -225,36 +188,20 @@ export function filterAndSortSessions(
 	sortMode: SortMode,
 	nameFilter: NameFilter = "all",
 ): SessionInfo[] {
-	const nameFiltered =
-		nameFilter === "all" ? sessions : sessions.filter((session) => matchesNameFilter(session, nameFilter));
-	const trimmed = query.trim();
-	if (!trimmed) return nameFiltered;
-
+	if (!query.trim()) return nameFilter === "all" ? sessions : sessions.filter(hasSessionName);
 	const parsed = parseSearchQuery(query);
 	if (parsed.error) return [];
-
-	// Recent mode: filter only, keep incoming order.
+	const match = createMatcher(parsed, sortMode !== "recent");
 	if (sortMode === "recent") {
-		const filtered: SessionInfo[] = [];
-		for (const s of nameFiltered) {
-			const res = matchSession(s, parsed);
-			if (res.matches) filtered.push(s);
-		}
-		return filtered;
+		return sessions.filter((session) => (nameFilter === "all" || hasSessionName(session)) && match(session) !== undefined);
 	}
 
-	// Relevance mode: sort by score, tie-break by modified desc.
 	const scored: { session: SessionInfo; score: number }[] = [];
-	for (const s of nameFiltered) {
-		const res = matchSession(s, parsed);
-		if (!res.matches) continue;
-		scored.push({ session: s, score: res.score });
+	for (const session of sessions) {
+		if (nameFilter === "named" && !hasSessionName(session)) continue;
+		const score = match(session);
+		if (score !== undefined) scored.push({ session, score });
 	}
-
-	scored.sort((a, b) => {
-		if (a.score !== b.score) return a.score - b.score;
-		return b.session.modified.getTime() - a.session.modified.getTime();
-	});
-
-	return scored.map((r) => r.session);
+	scored.sort((a, b) => a.score - b.score || b.session.modified.getTime() - a.session.modified.getTime());
+	return scored.map((item) => item.session);
 }

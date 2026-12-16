@@ -41,10 +41,19 @@ export function truncateToVisualLines(
 	};
 }
 
+/** Shared only by successive snapshots of one running command. */
+export interface PreviewMeasurements {
+	width?: number;
+	rows?: Map<string, number>;
+}
+
 export interface VisualLinePreviewOptions {
 	/** Pre-styled text, or plain output with a separate line-local color function. */
 	text: string;
 	styleLine?: (line: string) => string;
+	measurements?: PreviewMeasurements;
+	/** A separator that scrolls off with the output rather than taking an extra row. */
+	leadingBlank?: boolean;
 	paddingX?: number;
 	maxVisualLines: number;
 	/** Which visual lines to keep. The hint goes before kept end lines and after kept start lines. */
@@ -69,7 +78,7 @@ export class VisualLinePreview implements Component {
 
 	render(width: number): string[] {
 		if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
-		const { maxVisualLines, keep, formatHint, styleLine, paddingX = 0 } = this.options;
+		const { maxVisualLines, keep, formatHint, styleLine, measurements, paddingX = 0 } = this.options;
 		let { text } = this.options;
 		let hidden = 0;
 		if (styleLine) {
@@ -79,6 +88,10 @@ export class VisualLinePreview implements Component {
 			const start = keep === "start" ? 0 : Math.max(0, source.length - maxVisualLines);
 			const end = start + maxVisualLines;
 			const cells = width - 2 * paddingX;
+			// Rolling snapshots drop old lines as well as appending new ones. Re-key
+			// from the current text so sliced keys never pin older snapshots.
+			const previous = measurements?.width === cells ? measurements.rows : undefined;
+			let measured: Map<string, number> | undefined;
 			for (let i = 0; i < source.length; i++) {
 				const line = source[i];
 				const visible = i >= start && i < end;
@@ -95,11 +108,23 @@ export class VisualLinePreview implements Component {
 				} else if (!visible) {
 					// Count short lines without styling. Let Text handle uncertain widths and word breaks.
 					const fits = line.length * 2 <= cells || (line.length <= cells && !/[^\x20-\x7e]/.test(line));
-					hidden += fits ? 1 : new Text(styleLine(line), paddingX, 0).render(width).length;
+					if (fits) {
+						hidden++;
+						continue;
+					}
+					const count =
+						previous?.get(line) ?? measured?.get(line) ?? new Text(styleLine(line), paddingX, 0).render(width).length;
+					if (measurements) (measured ??= new Map()).set(line, count);
+					hidden += count;
 				}
+			}
+			if (measurements) {
+				measurements.width = cells;
+				measurements.rows = measured;
 			}
 			text = source.slice(start, end).map(styleLine).join("\n");
 		}
+		if (this.options.leadingBlank) text = `\n${text}`;
 		const { visualLines, skippedCount } = truncateToVisualLines(text, maxVisualLines, width, paddingX, keep);
 		hidden += skippedCount;
 		if (hidden > 0 && formatHint) {

@@ -20,51 +20,34 @@ export interface WordNavigationOptions {
 export function findWordBackward(text: string, cursor: number, options?: WordNavigationOptions): number {
 	if (cursor <= 0) return 0;
 
-	const textBeforeCursor = text.slice(0, cursor);
-	const segmentFn = options?.segment;
-	const isAtomic = options?.isAtomicSegment;
-	const segments = [...(segmentFn ? segmentFn(textBeforeCursor) : getWordSegmenter().segment(textBeforeCursor))];
-	let newCursor = cursor;
-
-	// Skip trailing whitespace
-	while (
-		segments.length > 0 &&
-		!isAtomic?.(segments[segments.length - 1]?.segment || "") &&
-		isWhitespaceChar(segments[segments.length - 1]?.segment || "")
-	) {
-		newCursor -= segments.pop()?.segment.length || 0;
-	}
-
-	if (segments.length === 0) return newCursor;
-
-	const last = segments[segments.length - 1]!;
-
-	if (isAtomic?.(last.segment)) {
-		// Skip one atomic segment.
-		newCursor -= last.segment.length;
-	} else if (last.isWordLike) {
-		// Skip inside one word-like segment, preserving ASCII punctuation boundaries.
-		const segment = last.segment;
-		const matches = [...segment.matchAll(new RegExp(PUNCTUATION_REGEX, "g"))];
-		if (matches.length <= 0) {
-			newCursor -= segment.length;
+	const before = text.slice(0, cursor);
+	const segments = options?.segment?.(before) ?? getWordSegmenter().segment(before);
+	// Native segments can seek from the end. Only custom iterables need a reverse buffer.
+	const parts = "containing" in segments ? segments as Intl.Segments : Array.from(segments);
+	let position = cursor;
+	let punctuation = false;
+	while (position > 0) {
+		const part = Array.isArray(parts) ? parts.pop() : parts.containing(position - 1);
+		if (!part) break;
+		const { segment, isWordLike } = part;
+		const start = position - segment.length;
+		if (options?.isAtomicSegment?.(segment)) return punctuation ? position : start;
+		if (isWhitespaceChar(segment)) {
+			if (punctuation) break;
+		} else if (isWordLike) {
+			if (punctuation) break;
+			if (!PUNCTUATION_REGEX.test(segment)) return start;
+			// ICU may include punctuation inside a word (e.g. a.b or don't).
+			for (let i = segment.length - 1; i >= 0; i--) {
+				if (PUNCTUATION_REGEX.test(segment[i])) return start + i + 1;
+			}
+			return start;
 		} else {
-			const lastMatch = matches[matches.length - 1]!;
-			newCursor -= segment.length - (lastMatch.index + lastMatch[0].length);
+			punctuation = true;
 		}
-	} else {
-		// Skip non-word non-whitespace run (punctuation)
-		while (
-			segments.length > 0 &&
-			!isAtomic?.(segments[segments.length - 1]?.segment || "") &&
-			!segments[segments.length - 1]?.isWordLike &&
-			!isWhitespaceChar(segments[segments.length - 1]?.segment || "")
-		) {
-			newCursor -= segments.pop()?.segment.length || 0;
-		}
+		position = start;
 	}
-
-	return newCursor;
+	return position;
 }
 
 /**
@@ -76,40 +59,21 @@ export function findWordBackward(text: string, cursor: number, options?: WordNav
 export function findWordForward(text: string, cursor: number, options?: WordNavigationOptions): number {
 	if (cursor >= text.length) return text.length;
 
-	const textAfterCursor = text.slice(cursor);
-	const segmentFn = options?.segment;
-	const isAtomic = options?.isAtomicSegment;
-	const segments = segmentFn ? segmentFn(textAfterCursor) : getWordSegmenter().segment(textAfterCursor);
-	const iterator = segments[Symbol.iterator]();
-	let next = iterator.next();
-	let newCursor = cursor;
-
-	// Skip leading whitespace
-	while (!next.done && !isAtomic?.(next.value.segment) && isWhitespaceChar(next.value.segment)) {
-		newCursor += next.value.segment.length;
-		next = iterator.next();
-	}
-
-	if (next.done) return newCursor;
-
-	if (isAtomic?.(next.value.segment)) {
-		// Skip one atomic segment.
-		newCursor += next.value.segment.length;
-	} else if (next.value.isWordLike) {
-		// Skip inside one word-like segment, preserving ASCII punctuation boundaries.
-		newCursor += PUNCTUATION_REGEX.exec(next.value.segment)?.index ?? next.value.segment.length;
-	} else {
-		// Skip non-word non-whitespace run (punctuation)
-		while (
-			!next.done &&
-			!isAtomic?.(next.value.segment) &&
-			!next.value.isWordLike &&
-			!isWhitespaceChar(next.value.segment)
-		) {
-			newCursor += next.value.segment.length;
-			next = iterator.next();
+	const after = text.slice(cursor);
+	const segments = options?.segment?.(after) ?? getWordSegmenter().segment(after);
+	let position = cursor;
+	let punctuation = false;
+	for (const { segment, isWordLike } of segments) {
+		if (options?.isAtomicSegment?.(segment)) return punctuation ? position : position + segment.length;
+		if (isWhitespaceChar(segment)) {
+			if (punctuation) break;
+		} else if (isWordLike) {
+			if (punctuation) break;
+			return position + (PUNCTUATION_REGEX.exec(segment)?.index ?? segment.length);
+		} else {
+			punctuation = true;
 		}
+		position += segment.length;
 	}
-
-	return newCursor;
+	return position;
 }

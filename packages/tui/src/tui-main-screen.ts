@@ -195,7 +195,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	private deleteChangedKittyImages(firstChanged: number, lastChanged: number): string {
-		if (firstChanged < 0 || lastChanged < firstChanged) return "";
+		if (!this.previousKittyImageIds.size || firstChanged < 0 || lastChanged < firstChanged) return "";
 
 		const ids = new Set<number>();
 		const maxLine = Math.min(lastChanged, this.previousLines.length - 1);
@@ -224,10 +224,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			return targetScreenRow - currentScreenRow;
 		};
 
-		this.renderContext.beginFrame();
-		const top = Math.max(0, prevViewportTop - 64);
-		const bottom = prevViewportTop + height + 64;
-		this.renderContext.setRenderWindow(top, bottom);
+		this.renderContext.beginFrame({ top: Math.max(0, prevViewportTop - 64), bottom: prevViewportTop + height + 64 });
 		const previousRendering = getRenderingContext();
 		setRenderingContext(this.renderContext);
 		let rendered: string[];
@@ -235,7 +232,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			rendered = this.render(width);
 		} finally {
 			setRenderingContext(previousRendering);
-			this.renderContext.endFrame({ top, bottom });
+			this.renderContext.endFrame();
 		}
 
 		// Reuse terminal-ready scrollback only while the underlying rows still match.
@@ -244,19 +241,27 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const limit = overlays ? 0 : Math.min(this.reusableRows, rendered.length - height);
 		let prefix = 0;
 		while (prefix < limit && rendered[prefix] === this.previousRawLines[prefix]) prefix++;
-		let tail = this.resolveFakeCursors(prefix ? rendered.slice(prefix) : rendered);
-		// The raw snapshot must not alias the lines mutated by cursor extraction and line resets.
-		const rawLines = prefix ? this.previousRawLines.slice(0, prefix).concat(tail) : tail.slice();
+		const rawTail = this.resolveFakeCursors(prefix ? rendered.slice(prefix) : rendered);
+		// Cursor extraction and resets mutate their input, never the raw snapshot.
+		let tail = rawTail.slice();
 		if (overlays) tail = this.compositeOverlays(tail, width, height);
 		const cursorPos = this.extractCursorPosition(tail, height);
 		if (cursorPos) cursorPos.row += prefix;
 		tail = this.applyLineResets(tail);
-		const newLines = prefix ? this.previousLines.slice(0, prefix).concat(tail) : tail;
+		const newLines = prefix ? this.previousLines.slice(0, prefix + tail.length) : tail;
+		if (prefix) {
+			for (let i = 0; i < tail.length; i++) newLines[prefix + i] = tail[i];
+		}
 		const kittyIds = collectKittyImageIds(this.previousKittyImageIds.size ? newLines : tail);
 		const saveFrame = (): void => {
 			this.previousLines = newLines;
-			this.previousRawLines = rawLines;
-			this.reusableRows = overlays ? 0 : Math.max(0, rawLines.length - height);
+			if (prefix) {
+				this.previousRawLines.length = prefix + rawTail.length;
+				for (let i = 0; i < rawTail.length; i++) this.previousRawLines[prefix + i] = rawTail[i];
+			} else {
+				this.previousRawLines = rawTail;
+			}
+			this.reusableRows = overlays ? 0 : Math.max(0, this.previousRawLines.length - height);
 			this.previousKittyImageIds = kittyIds;
 			this.previousWidth = width;
 			this.previousHeight = height;
@@ -465,11 +470,22 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		output.append(appendStart ? "\r\n" : "\r"); // Move to column 0
 
-		// Only render changed lines (firstChanged to lastChanged), not all lines to end
-		// This reduces flicker when only a single line changes (e.g., spinner animation)
+		// Jump over unchanged rows between sparse edits. Newlines still own scrolling,
+		// and image updates must repaint their entire reserved region.
 		const renderEnd = Math.min(lastChanged, newLines.length - 1);
+		const sparse =
+			newLines.length === this.previousLines.length &&
+			renderEnd <= prevViewportBottom &&
+			!this.previousKittyImageIds.size &&
+			!kittyIds.size;
 		for (let i = firstChanged; i <= renderEnd; i++) {
-			if (i > firstChanged) output.append("\r\n");
+			if (i > firstChanged) {
+				const next = i;
+				if (sparse) {
+					while (i < renderEnd && newLines[i] === this.previousLines[i] && !isImageLine(newLines[i])) i++;
+				}
+				output.append(i === next ? "\r\n" : `\r\x1b[${i - next + 1}B`);
+			}
 			const line = newLines[i];
 			const isImage = isImageLine(line);
 			const imageReservedRows = isImage ? this.getKittyImageReservedRows(newLines, i, renderEnd) : 1;

@@ -9,109 +9,71 @@ export interface FuzzyMatch {
 	score: number;
 }
 
-function scorePositions(textLower: string, positions: readonly number[]): number {
+const WORD_BOUNDARY = /[\s\-_./:]/;
+const WORD_BONUS = 10;
+const POSITION_COST = 0.1;
+
+// A negative start chooses each character greedily. Otherwise the caller
+// found a contiguous occurrence. Keep the scoring order identical for ties.
+function scorePositions(query: string, text: string, start: number): number {
 	let score = 0;
-	let lastMatchIndex = -1;
-	let consecutiveMatches = 0;
-
-	for (const i of positions) {
-		// Reward consecutive matches
-		if (lastMatchIndex === i - 1) {
-			consecutiveMatches++;
-			score -= consecutiveMatches * 5;
+	let previous = -1;
+	let consecutive = 0;
+	for (let k = 0; k < query.length; k++) {
+		const i = start < 0 ? text.indexOf(query[k]!, previous + 1) : start + k;
+		if (i < 0) return Infinity;
+		if (i === previous + 1) {
+			score -= ++consecutive * 5;
 		} else {
-			consecutiveMatches = 0;
-			// Penalize gaps
-			if (lastMatchIndex >= 0) {
-				score += (i - lastMatchIndex - 1) * 2;
-			}
+			consecutive = 0;
+			if (previous >= 0) score += (i - previous - 1) * 2;
 		}
-
-		// Reward word boundary matches
-		if (i === 0 || /[\s\-_./:]/.test(textLower[i - 1]!)) {
-			score -= 10;
-		}
-
-		// Slight penalty for later matches
-		score += i * 0.1;
-
-		lastMatchIndex = i;
+		if (i === 0 || WORD_BOUNDARY.test(text[i - 1]!)) score -= WORD_BONUS;
+		score += i * POSITION_COST;
+		previous = i;
 	}
-
 	return score;
 }
 
-function matchQuery(normalizedQuery: string, textLower: string): FuzzyMatch {
-	if (normalizedQuery.length === 0) {
-		return { matches: true, score: 0 };
+function matchQuery(query: string, text: string): number {
+	if (!query) return 0;
+	// Reject an impossible final character before scoring a long matching prefix.
+	const last = query.length - 1;
+	if (last >= text.length || (last > 0 && !text.includes(query[last]!, last))) return Infinity;
+	let best = scorePositions(query, text, -1);
+	if (best === Infinity) return best;
+	if (query.length === text.length) return best - 100;
+
+	// Greedy can scatter "opus" over "openrouter ... claude-opus". Contiguous
+	// matches have identical internal boundaries and later starts cost more,
+	// so only the first occurrence and the first word start can improve the score.
+	const first = text.indexOf(query);
+	if (first <= 0) return best; // No contiguous match, or greedy already matched the prefix.
+	for (let i = first; i !== -1; i = text.indexOf(query, i + 1)) {
+		// A later word start can only recover one boundary bonus.
+		if ((i - first) * query.length * POSITION_COST > WORD_BONUS) break;
+		const boundary = WORD_BOUNDARY.test(text[i - 1]!);
+		if (i === first || boundary) best = Math.min(best, scorePositions(query, text, i));
+		if (boundary) break;
 	}
+	return best;
+}
 
-	if (normalizedQuery.length > textLower.length) {
-		return { matches: false, score: 0 };
-	}
+function swappedQuery(query: string): string {
+	const parts = /^([a-z]+)(\d+)$/.exec(query) ?? /^(\d+)([a-z]+)$/.exec(query);
+	return parts ? parts[2]! + parts[1]! : "";
+}
 
-	// Greedy alignment: each query character at its first occurrence after the previous one.
-	const positions: number[] = [];
-	let lastMatchIndex = -1;
-	for (let queryIndex = 0; queryIndex < normalizedQuery.length; queryIndex++) {
-		const i = textLower.indexOf(normalizedQuery[queryIndex]!, lastMatchIndex + 1);
-		if (i === -1) {
-			return { matches: false, score: 0 };
-		}
-		positions.push(i);
-		lastMatchIndex = i;
-	}
-
-	let score = scorePositions(textLower, positions);
-
-	// The greedy alignment can scatter the query over an earlier, unrelated part of the text,
-	// e.g. "opus" in "openrouter openrouter/anthropic/claude-opus" takes o, p, u from "openrouter".
-	// Also score every contiguous occurrence and keep the best alignment.
-	for (
-		let start = textLower.indexOf(normalizedQuery);
-		start !== -1;
-		start = textLower.indexOf(normalizedQuery, start + 1)
-	) {
-		for (let k = 0; k < positions.length; k++) {
-			positions[k] = start + k;
-		}
-		score = Math.min(score, scorePositions(textLower, positions));
-	}
-
-	if (normalizedQuery === textLower) {
-		score -= 100;
-	}
-
-	return { matches: true, score };
+function scoreToken(query: string, text: string, swapped?: string): number {
+	const score = matchQuery(query, text);
+	if (score !== Infinity) return score;
+	const alternate = swapped ?? swappedQuery(query);
+	return alternate ? matchQuery(alternate, text) + 5 : Infinity;
 }
 
 export function fuzzyMatch(query: string, text: string): FuzzyMatch {
-	const queryLower = query.toLowerCase();
-	const textLower = text.toLowerCase();
-
-	const primaryMatch = matchQuery(queryLower, textLower);
-	if (primaryMatch.matches) {
-		return primaryMatch;
-	}
-
-	const alphaNumericMatch = queryLower.match(/^(?<letters>[a-z]+)(?<digits>[0-9]+)$/);
-	const numericAlphaMatch = queryLower.match(/^(?<digits>[0-9]+)(?<letters>[a-z]+)$/);
-	const swappedQuery = alphaNumericMatch
-		? `${alphaNumericMatch.groups?.digits ?? ""}${alphaNumericMatch.groups?.letters ?? ""}`
-		: numericAlphaMatch
-			? `${numericAlphaMatch.groups?.letters ?? ""}${numericAlphaMatch.groups?.digits ?? ""}`
-			: "";
-
-	if (!swappedQuery) {
-		return primaryMatch;
-	}
-
-	const swappedMatch = matchQuery(swappedQuery, textLower);
-	if (!swappedMatch.matches) {
-		return primaryMatch;
-	}
-
-	return { matches: true, score: swappedMatch.score + 5 };
+	const score = scoreToken(query.toLowerCase(), text.toLowerCase());
+	return score === Infinity ? { matches: false, score: 0 } : { matches: true, score };
 }
 
 /**
@@ -119,41 +81,22 @@ export function fuzzyMatch(query: string, text: string): FuzzyMatch {
  * Supports whitespace- and slash-separated tokens: all tokens must match.
  */
 export function fuzzyFilter<T>(items: T[], query: string, getText: (item: T) => string): T[] {
-	if (!query.trim()) {
-		return items;
-	}
-
-	const tokens = query
-		.trim()
-		.split(/[\s/]+/)
-		.filter((t) => t.length > 0);
-
-	if (tokens.length === 0) {
-		return items;
-	}
-
-	const results: { item: T; totalScore: number }[] = [];
-
+	const words = query.match(/[^\s/]+/g);
+	if (!words) return items;
+	const tokens = words.map((word) => {
+		const value = word.toLowerCase();
+		return { value, swapped: swappedQuery(value) };
+	});
+	const results: { item: T; score: number }[] = [];
 	for (const item of items) {
-		const text = getText(item);
-		let totalScore = 0;
-		let allMatch = true;
-
+		const text = getText(item).toLowerCase();
+		let score = 0;
 		for (const token of tokens) {
-			const match = fuzzyMatch(token, text);
-			if (match.matches) {
-				totalScore += match.score;
-			} else {
-				allMatch = false;
-				break;
-			}
+			score += scoreToken(token.value, text, token.swapped);
+			if (score === Infinity) break;
 		}
-
-		if (allMatch) {
-			results.push({ item, totalScore });
-		}
+		if (score !== Infinity) results.push({ item, score });
 	}
-
-	results.sort((a, b) => a.totalScore - b.totalScore);
+	results.sort((a, b) => a.score - b.score);
 	return results.map((r) => r.item);
 }

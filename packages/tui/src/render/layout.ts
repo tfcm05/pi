@@ -5,6 +5,8 @@ import { cachedComponentLines, getRenderingContext, RenderContext, setRenderingC
 import { cropKittyImageLine, getKittyImageMetadata, isImageLine } from "../terminal/terminal-image.ts";
 import {
 	MAX_UNMEASURED_PROBE,
+	measuredSizes,
+	rememberHeight,
 	type TranscriptIndex,
 	transcriptIndexFor,
 	UNMEASURED_FLOW_CHILD_HEIGHT,
@@ -33,6 +35,8 @@ export interface LayoutBox {
 	lineOffset?: number;
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
+	/** Displacement of previously visible rows as estimates above them became exact. */
+	anchorShift?: number;
 	layer: number;
 }
 
@@ -68,12 +72,14 @@ interface LayoutContext {
 
 const FLOW_OVERSCAN_LINES = 64;
 
-interface MeasuredSize {
-	width: number;
-	height: number;
+/** Screen coordinates shared by nested flow containers during a single layout pass. */
+interface FlowWindow {
+	top: number;
+	bottom: number;
+	anchor: number;
+	shift: number;
 }
 
-const measuredSizes = new WeakMap<Component, MeasuredSize>();
 const boxRenderContext = new WeakMap<LayoutBox, RenderContext>();
 
 function isFlowContainer(component: Component): component is Container {
@@ -93,16 +99,6 @@ function transcriptOf(component: Component): TranscriptIndex | undefined {
 	return index;
 }
 
-function rememberHeight(component: Component, width: number, height: number): void {
-	measuredSizes.set(component, { width, height });
-	transcriptIndexFor(component)?.setMeasuredComponent(component, width, height);
-}
-
-function rememberedHeight(component: Component, width: number): number | undefined {
-	const entry = measuredSizes.get(component);
-	return entry && entry.width === width ? entry.height : undefined;
-}
-
 function estimateHeight(component: Component, width: number): number {
 	const indexed = transcriptOf(component);
 	if (indexed) {
@@ -114,7 +110,7 @@ function estimateHeight(component: Component, width: number): number {
 		for (const child of component.children) total += estimateHeight(child, width);
 		return total;
 	}
-	return rememberedHeight(component, width) ?? UNMEASURED_FLOW_CHILD_HEIGHT;
+	return measuredSizes.get(component)?.height ?? UNMEASURED_FLOW_CHILD_HEIGHT;
 }
 
 function isMeasured(component: Component, width: number): boolean {
@@ -129,7 +125,7 @@ function isMeasured(component: Component, width: number): boolean {
 		}
 		return true;
 	}
-	return rememberedHeight(component, width) !== undefined;
+	return measuredSizes.get(component)?.width === width;
 }
 
 function intersect(a: LayoutRect, b: LayoutRect): LayoutRect {
@@ -158,8 +154,7 @@ function layoutFlowContainer(
 	y: number,
 	width: number,
 	clip: LayoutRect,
-	windowTop: number,
-	windowBottom: number,
+	window: FlowWindow,
 ): LayoutBox {
 	const box: LayoutBox = {
 		component: container,
@@ -175,26 +170,36 @@ function layoutFlowContainer(
 	}
 	const indexed = transcriptOf(container);
 	if (indexed) indexed.beginLayout(Math.max(1, Math.floor(width)));
-	const start = indexed ? indexed.rangeForWindow(windowTop, windowBottom)[0] : 0;
-	let contentY = indexed ? indexed.prefix(start) : 0;
+	// The index already locates the first overscan row. Probing another 256 rows above
+	// it would eagerly render most of a restored transcript, including fenced code.
+	const start = indexed && window.top > y ? indexed.indexAt(window.top - y) : 0;
+	let contentY = indexed?.prefix(start) ?? 0;
 	const mouseChildren: Array<{ component: Component; height: number }> = [];
 	for (let index = start; index < container.children.length; index++) {
 		const child = container.children[index]!;
-		// Measured heights replace estimates as we walk, so the window grows in this same pass.
-		if (indexed && contentY >= windowBottom) break;
+		const top = y + contentY;
+		const shift = window.shift;
+		if (indexed && top >= window.bottom + shift) break;
 		let height = indexed ? indexed.heightAt(index) : estimateHeight(child, width);
-		const overlap = indexed
-			? indexed.overlapAt(index)
-			: isMeasured(child, width)
-				? height
-				: Math.max(height, MAX_UNMEASURED_PROBE);
-		if (contentY < windowBottom && contentY + overlap > windowTop) {
+		const measured = indexed ? indexed.isMeasuredAt(index) : isMeasured(child, width);
+		const overlap = measured ? height : Math.max(height, MAX_UNMEASURED_PROBE);
+		if (top < window.bottom + shift && top + overlap > window.top) {
 			const childBox = isFlowContainer(child)
-				? layoutFlowContainer(context, child, x, y + contentY, width, clip, windowTop - contentY, windowBottom - contentY)
-				: layoutComponent(context, child, x, y + contentY, width, undefined, clip);
+				? layoutFlowContainer(context, child, x, top, width, clip, window)
+				: layoutComponent(context, child, x, top, width, undefined, clip);
+			// Move the remaining window by the change above the anchor, counting nested
+			// changes only once. Clamp the offset if the anchored message itself shrank.
+			const offset = window.anchor + shift - top;
+			if (!measured && offset > 0) {
+				if (offset >= height) window.shift = shift + childBox.rect.height - height;
+				else if (indexed && offset >= childBox.rect.height) {
+					window.shift = shift + Math.max(0, childBox.rect.height - 1) - offset;
+				}
+			}
+			if (indexed && (!measured || height !== childBox.rect.height)) indexed.setHeight(index, childBox.rect.height);
 			height = childBox.rect.height;
-			indexed?.setHeight(index, height);
-			if (contentY + height > windowTop) box.children.push(withParent(childBox, box));
+			if (indexed && !childBox.lines) rememberHeight(child, width, height);
+			if (top + height > window.top) box.children.push(withParent(childBox, box));
 		}
 		contentY += height;
 		if (!indexed) mouseChildren.push({ component: child, height });
@@ -247,6 +252,8 @@ function readFlowLine(ctx: RenderContext | undefined, component: Component, widt
 	}
 	const lines = cachedComponentLines(ctx, component, safeWidth);
 	rememberHeight(component, safeWidth, lines.length);
+	// Unlike layoutFlowContainer, an offscreen read has no enclosing pass to update the index.
+	transcriptIndexFor(component)?.setMeasuredComponent(component, safeWidth, lines.length);
 	return lines[row] ?? "";
 }
 
@@ -263,14 +270,10 @@ function withParent(box: LayoutBox, parent: LayoutBox): LayoutBox {
 	return box;
 }
 
-function translateBox(box: LayoutBox, deltaY: number): void {
+function updateClips(box: LayoutBox, parentClip: LayoutRect, deltaY: number): void {
 	box.rect.y += deltaY;
-	for (const child of box.children) translateBox(child, deltaY);
-}
-
-function updateClips(box: LayoutBox, parentClip: LayoutRect): void {
 	box.clip = intersect(parentClip, box.rect);
-	for (const child of box.children) updateClips(child, box.clip);
+	for (const child of box.children) updateClips(child, box.clip, deltaY);
 }
 
 function layoutComponent(
@@ -292,10 +295,12 @@ function layoutComponent(
 			const cursorLine = lines.findIndex((line) => line.includes(CURSOR_MARKER));
 			if (cursorLine >= allocatedHeight) lineOffset = cursorLine - allocatedHeight + 1;
 		}
+		const rect = { x, y, width: safeWidth, height: allocatedHeight };
 		return {
 			component,
-			rect: { x, y, width: safeWidth, height: allocatedHeight },
-			clip: intersect(clip, { x, y, width: safeWidth, height: allocatedHeight }),
+			rect,
+			// Unconstrained rows belong to scroll content; its final pass clips them once.
+			clip: height === undefined ? clip : intersect(clip, rect),
 			children: [],
 			lines,
 			lineOffset,
@@ -306,46 +311,46 @@ function layoutComponent(
 	if (node.type === "scroll") {
 		const contentWidth = node.state.getContentWidth(safeWidth);
 		const viewportHeight = height === undefined ? undefined : Math.max(0, Math.floor(height));
+		const scrollView = node.state as ScrollView;
+		// On entering search, resolve remaining estimates once so the full document
+		// uses the same scroll anchor as the windowed view.
 		const flowChild =
-			isFlowContainer(node.component) && viewportHeight !== undefined && !context.fullScrollContent
+			isFlowContainer(node.component) &&
+			viewportHeight !== undefined &&
+			(!context.fullScrollContent || (scrollView.followEnd && !isMeasured(node.component, contentWidth)))
 				? node.component
 				: undefined;
-		const scrollView = node.state as ScrollView;
+		let anchorShift = 0;
 		let childBox: LayoutBox;
 		if (flowChild && viewportHeight !== undefined) {
 			node.state.updateLayout(estimateHeight(flowChild, contentWidth), viewportHeight, context.requestRender);
-			let overscan = FLOW_OVERSCAN_LINES;
-			let windowTop: number;
-			do {
+			const margin = Math.max(FLOW_OVERSCAN_LINES, viewportHeight);
+			let overscan = context.fullScrollContent ? Infinity : margin;
+			for (let scale = 1; ; scale *= 2) {
 				const scrollTop = node.state.scrollTop;
-				windowTop = Math.max(0, scrollTop - overscan);
-				// When following output, keep the start windowed but don't cut off the tail
-				// at the old estimate as measured messages grow during reflow.
-				const windowBottom = scrollView.isFollowingEnd
-					? Infinity
-					: scrollTop + viewportHeight + FLOW_OVERSCAN_LINES;
-				childBox = layoutFlowContainer(
-					context,
-					flowChild,
-					x,
-					y - scrollTop,
-					contentWidth,
-					clip,
-					windowTop,
-					windowBottom,
-				);
+				const windowTop = Math.max(0, scrollTop - overscan);
+				const window: FlowWindow = {
+					top: y - scrollTop + windowTop,
+					bottom: scrollView.isFollowingEnd ? Infinity : y + viewportHeight + overscan,
+					anchor: scrollView.followEnd && !scrollView.isScrollbarDragging ? y : -Infinity,
+					shift: 0,
+				};
+				childBox = layoutFlowContainer(context, flowChild, x, y - scrollTop, contentWidth, clip, window);
+				anchorShift += window.shift;
+				if (window.shift && !scrollView.isFollowingEnd) node.shiftAnchor?.(window.shift);
 				node.state.updateLayout(childBox.rect.height, viewportHeight, context.requestRender);
-				// Collapsed rows can expose content above this window. Expand upwards only
-				// if needed; reaching row zero always terminates the search.
-				overscan *= 2;
-			} while (windowTop > 0 && node.state.scrollTop < windowTop);
+				// Keep a measured page above the viewport. Grow only the missing part
+				// exponentially so runs of collapsed rows still take logarithmic retries.
+				const missing = windowTop + margin - node.state.scrollTop;
+				if (windowTop === 0 || missing <= 0) break;
+				overscan = margin + missing * scale;
+			}
 		} else {
 			childBox = layoutComponent(context, node.component, x, y - node.state.scrollTop, contentWidth, undefined, clip);
 			node.state.updateLayout(childBox.rect.height, viewportHeight ?? childBox.rect.height, context.requestRender);
 		}
 		const scrollTop = node.state.scrollTop;
 		const deltaY = y - scrollTop - childBox.rect.y;
-		if (deltaY !== 0) translateBox(childBox, deltaY);
 		const contentHeight = safeHeight(childBox.rect.height);
 		const resolvedViewportHeight = viewportHeight ?? contentHeight;
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
@@ -357,6 +362,7 @@ function layoutComponent(
 			clip: childClip,
 			children: [childBox],
 			scrollView,
+			anchorShift,
 			// Search needs the full document. Windowed flow reads rows directly from the layout tree.
 			scrollContentLines: context.fullScrollContent
 				? renderCached(context, node.component, contentWidth)
@@ -367,7 +373,7 @@ function layoutComponent(
 		};
 		boxRenderContext.set(box, context.retained);
 		childBox.parent = box;
-		updateClips(childBox, childClip);
+		updateClips(childBox, childClip, deltaY);
 		return box;
 	}
 
@@ -562,7 +568,8 @@ function paintBox(box: LayoutBox, screen: string[], paint: PaintedRows, previous
 			const sourceLine = box.lines[offset + row - box.rect.y];
 			if (sourceLine === undefined) continue;
 			let line = sourceLine.replace(OSC133_ZONE_PREFIX, "");
-			const imageMetadata = getKittyImageMetadata(line);
+			const image = isImageLine(line);
+			const imageMetadata = image && getKittyImageMetadata(line);
 			if (imageMetadata) {
 				const clipBottom = Math.min(screen.length, box.clip.y + box.clip.height);
 				const visibleRows = Math.min(imageMetadata.rows, clipBottom - row);
@@ -570,9 +577,9 @@ function paintBox(box: LayoutBox, screen: string[], paint: PaintedRows, previous
 			}
 			// An untouched full row needs no composition. An always-visible scrollbar
 			// reserves one column, so reuse that clipped and padded row at the same width.
-			if (box.rect.x === 0 && box.rect.width >= totalWidth && (isImageLine(line) || !screen[row])) {
+			if (box.rect.x === 0 && box.rect.width >= totalWidth && (image || !screen[row])) {
 				screen[row] = line;
-			} else if (box.rect.x === 0 && box.rect.width === totalWidth - 1 && !screen[row] && !isImageLine(line)) {
+			} else if (box.rect.x === 0 && box.rect.width === totalWidth - 1 && !screen[row] && !image) {
 				const padded =
 					paint.gutter.get(line) ?? previous?.gutter.get(line) ?? compositeTuiLine("", line, 0, box.rect.width, totalWidth);
 				paint.gutter.set(line, padded);
@@ -710,8 +717,7 @@ export function realignScrollViewContent(
 	if (!box || !child) return;
 	const delta = previousScrollTop - scrollView.scrollTop;
 	if (delta === 0) return;
-	translateBox(child, delta);
-	updateClips(child, box.clip);
+	updateClips(child, box.clip, delta);
 }
 
 export function getScrollViewsAt(frame: LayoutFrame, x: number, y: number): ScrollView[] {

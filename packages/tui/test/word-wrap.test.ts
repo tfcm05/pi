@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { graphemeAt, segmentWithMarkers, wordWrapLine } from "../src/components/input/text-layout.ts";
 import { getGraphemeSegmenter, graphemeWidth, visibleWidth } from "../src/text/width.ts";
-import { wrapTextWithAnsi, wrapTextWithWidths } from "../src/text/wrap.ts";
+import { type CachedWrap, wrapCachedText, wrapTextWithAnsi, wrapTextWithWidths } from "../src/text/wrap.ts";
 
 test("short and multi-codepoint emoji keep their cell widths alongside text", () => {
 	const short = ["\u231a", "\u{1f431}", "\u2764\ufe0f"];
@@ -20,6 +20,18 @@ test("ASCII cursor lookups still respect Unicode prefixes, combining marks and r
 		assert.deepEqual(graphemeAt(text, "last"), segments.containing(text.length - 1));
 	}
 	assert.equal(graphemeAt("a[paste #1]b", 5, new Set([1]))?.segment, "[paste #1]");
+});
+
+test("point lookups agree with full segmentation around valid and literal paste markers", () => {
+	const ids = new Set([1, 3]);
+	for (const text of ["a[paste #1]b[paste #2][paste #3]", "中[paste #1]\u0301", "\u0600[paste #1]"]) {
+		const parts = [...segmentWithMarkers(text, getGraphemeSegmenter(), ids)];
+		for (let i = 0; i < text.length; i++) {
+			const expected = parts.find((p) => p.index <= i && i < p.index + p.segment.length);
+			assert.deepEqual(graphemeAt(text, i, ids), expected);
+		}
+		assert.deepEqual(graphemeAt(text, "last", ids), parts.at(-1));
+	}
 });
 
 test("a grapheme wider than maxWidth gets a line of its own instead of recursing", () => {
@@ -82,4 +94,35 @@ test("long styled words preserve resets, graphemes and widths after a trimmed sp
 	const lines = ["one", "abcd", "efge\u0301"].map((s) => `\x1b[4m${s}\x1b[24m`);
 	assert.deepEqual(wrapTextWithWidths(source, 4), { lines, widths: [3, 4, 4] });
 	assert.deepEqual(wrapTextWithAnsi("x".repeat(8192), 64), Array(128).fill("x".repeat(64)));
+});
+
+test("append-only wrapping agrees with full layout at every UTF-16 boundary", () => {
+	for (const width of [1, 2, 4, 9, 16]) {
+		for (const text of [
+			"one two    three four  five\n\nlongwordwithoutspaces  abc  ",
+			"中文内容 abc e\u0301 \u{1f469}\u200d\u{1f4bb}  最后 \u{1f1e8}\u{1f1f3}",
+			// Completing the variation selector changes the preceding space into part of a word.
+			"中中\u00a0 \u{e0100}",
+			"one two three four \x1b[31mfive\x1b[0m\r\nnext\tline",
+		]) {
+			let cached: CachedWrap | undefined;
+			for (let i = 1; i <= text.length; i++) {
+				const prefix = text.slice(0, i);
+				cached = wrapCachedText(prefix, width, 1000, cached);
+				const { lines, widths } = cached;
+				assert.deepEqual({ lines, widths }, wrapTextWithWidths(prefix, width), `${width}: ${prefix}`);
+			}
+		}
+	}
+});
+
+test("only a matching prefix at the same width can resume a soft row", () => {
+	const first = wrapCachedText("one two", 5, 7);
+	const text = "one two three four";
+	const cached = wrapCachedText(text, 5, text.length, first);
+	assert.ok(cached.rows > 0);
+	for (const [source, width] of [[`${text} five`, 8], ["new two three four", 5], ["one", 5]] as const) {
+		const { lines, widths } = wrapCachedText(source, width, source.length, cached);
+		assert.deepEqual({ lines, widths }, wrapTextWithWidths(source, width));
+	}
 });

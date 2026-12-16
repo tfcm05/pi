@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { fauxProvider } from "pi-ai";
-import { getKeybindings, setKeybindings, stripTerminalSequences } from "pi-tui";
+import { getKeybindings, setKeybindings, stripTerminalSequences, Text, type TUI } from "pi-tui";
 import {
 	findExactModelReferenceMatch,
 	resolveModelReference,
 	resolveModelScopeFromModels,
 } from "../src/models/catalog/model-resolver.ts";
+import type { ModelRuntime } from "../src/models/routing/model-runtime.ts";
+import { ModelSelectorComponent } from "../src/modes/interactive/components/selectors/model-selector.ts";
 import { ScopedModelsSelectorComponent } from "../src/modes/interactive/components/selectors/scoped-models-selector.ts";
+import { SelectorRows } from "../src/modes/interactive/components/selectors/selector-rows.ts";
 import { KeybindingsManager } from "../src/settings/keybindings.ts";
 import { initTheme } from "../src/ui-kit/theme/theme.ts";
 
@@ -115,4 +119,111 @@ test("filtered reorder keeps a valid cursor; refresh and bulk edits preserve una
 	selector.handleInput("x");
 	selector.handleInput("a");
 	assert.deepEqual(changes.slice(-2), [["a/red", "b/blue"], null]);
+});
+
+test("model search keeps the row on cursor motion but reapplies external queries and scope changes", (t) => {
+	initTheme("dark");
+	const previous = getKeybindings();
+	t.after(() => setKeybindings(previous));
+	setKeybindings(
+		new KeybindingsManager({ "tui.select.down": "j", "tui.editor.cursorLeft": "h", "app.models.save": "s" }),
+	);
+	const first = model("a", "red-1");
+	const second = model("a", "red-2");
+	const preferred = model("b", "blue");
+	const catalog = Object.freeze([first, second, preferred]);
+	const runtime: Pick<ModelRuntime, "getAvailableSnapshot" | "getModel" | "refresh" | "getError"> = {
+		getAvailableSnapshot: () => catalog,
+		getModel: (provider, id) => catalog.find((m) => m.provider === provider && m.id === id),
+		refresh: async () => ({ errors: new Map(), aborted: false }),
+		getError: () => undefined,
+	};
+	const saved: string[] = [];
+	const selector = new ModelSelectorComponent(
+		{ requestRender() {} } as TUI,
+		undefined,
+		runtime as ModelRuntime,
+		[{ model: first }, { model: second }],
+		() => assert.fail("unexpected selection"),
+		() => assert.fail("unexpected cancellation"),
+		undefined,
+		(selected) => saved.push(selected.id),
+		preferred,
+	);
+	t.after(() => selector.dispose());
+	const screen = () => stripTerminalSequences(selector.render(120).join("\n"));
+	selector.focused = true;
+	assert.equal(selector.getSearchInput().focused, true);
+	for (const key of ["r", "e", "d", "j", "h"]) selector.handleInput(key);
+	assert.match(screen(), /Model Name: red-2/);
+	selector.handleInput("x");
+	assert.equal(selector.getSearchInput().getValue(), "rexd");
+	assert.match(screen(), /No matching models/);
+	selector.getSearchInput().setValue("red");
+	selector.handleInput("h");
+	assert.match(screen(), /Model Name: red-1/);
+	selector.getSearchInput().setValue("def");
+	selector.handleInput("h");
+	assert.match(screen(), /No matching models/);
+	selector.handleInput("\t");
+	assert.match(screen(), /Model Name: blue/);
+	selector.handleInput("s");
+	assert.deepEqual(saved, ["blue"]);
+});
+
+test("catalog refresh reapplies the search and keeps stable order for collating-equivalent providers", async (t) => {
+	initTheme("dark");
+	const first = model("é", "row-1");
+	const second = model("e\u0301", "row-2");
+	const third = model("é", "row-3");
+	let catalog = [first];
+	const runtime: Pick<ModelRuntime, "getAvailableSnapshot" | "refresh" | "getError"> = {
+		getAvailableSnapshot: () => catalog,
+		refresh: async () => ({ errors: new Map(), aborted: false }),
+		getError: () => undefined,
+	};
+	const selector = new ModelSelectorComponent(
+		{ requestRender() {} } as TUI,
+		undefined,
+		runtime as ModelRuntime,
+		[],
+		() => assert.fail("unexpected selection"),
+		() => assert.fail("unexpected cancellation"),
+		"new",
+	);
+	t.after(() => selector.dispose());
+	const screen = () => stripTerminalSequences(selector.render(120).join("\n"));
+	assert.match(screen(), /No matching models/);
+	first.name = "New title";
+	catalog = [first, second, third];
+	await setImmediate();
+	assert.match(screen(), /Model Name: New title/);
+	assert.doesNotMatch(screen(), /row-2/);
+	selector.getSearchInput().setValue("");
+	selector.handleInput("\x1b[D");
+	assert.match(screen(), /row-1.*row-2.*row-3/s);
+});
+
+test("selector rows reuse only unchanged styled lines and reflow on resize", (t) => {
+	initTheme("dark");
+	const render = t.mock.method(Text.prototype, "render");
+	for (const overflow of ["wrap", "clip"] as const) {
+		const rows = new SelectorRows(4, overflow);
+		const items = ["first", "second", "third", "fourth", "fifth", "sixth"];
+		const format = (item: string, selected: boolean) => `${selected ? ">" : " "}${item} 很长的名称`;
+		rows.update(items, 2, [null, "status"], format);
+		rows.render(48);
+		render.mock.resetCalls();
+		rows.update(items, 3, [null, "status"], format);
+		rows.invalidate();
+		const wide = rows.render(48);
+		// Old and new selection, entering row, scroll indicator. The second row and status didn't change.
+		assert.equal(render.mock.callCount(), 4);
+		assert.match(stripTerminalSequences(wide.join("\n")), /second.*third.*>fourth.*fifth.*\(4\/6\).*status/s);
+		const narrow = rows.render(9);
+		assert.equal(narrow.length > wide.length, overflow === "wrap");
+		assert.deepEqual(rows.render(48), wide);
+		rows.update([], 0, ["empty"], format);
+		assert.deepEqual(rows.render(48).map((line) => line.trim()), ["empty"]);
+	}
 });

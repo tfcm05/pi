@@ -380,6 +380,29 @@ test("removing the launch directory does not retire the worker or break a relati
 	}
 });
 
+test("terminal cleanup allows settled timers but retires a worker with a late unref'ed timer", async () => {
+	for (const mode of ["clean", "leak"]) {
+		const dir = testDir(`terminal-cleanup-${mode}`);
+		const env = { PI_DAEMON: "1", PI_DAEMON_MAX: "1" };
+		try {
+			const start = await runStub(dir, ["daemon", "start"], { env });
+			assert.equal(start.code, 0, start.stderr);
+			const probe = async () => {
+				await waitForDaemon(dir);
+				const result = await runStub(dir, ["terminal-cleanup", mode], { env });
+				assert.equal(result.code, 0, result.stderr);
+				assert.match(result.stdout, /^\d+\n$/);
+				return result.stdout;
+			};
+			const first = await probe();
+			if (mode === "clean") assert.equal(await probe(), first, "settled timers must not retire the worker");
+			else assert.notEqual(await probe(), first, "a late timer must not reach the next client");
+		} finally {
+			await stopDaemon(dir);
+		}
+	}
+});
+
 test("file extensions reuse only a matching worker without leaked listeners or timers", async () => {
 	const dir = testDir("extension-isolation");
 	const project = join(dir, "other");

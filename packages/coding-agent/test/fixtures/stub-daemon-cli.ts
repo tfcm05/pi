@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { appendFileSync } from "node:fs";
+import { PassThrough } from "node:stream";
+import { extensionHostState } from "../../src/core/extensions/host/registrations.ts";
 import { isTruthyEnvFlag } from "../../src/utils/process/env.ts";
 import { runDaemonWorker, runWithCapturedExit } from "../../src/cli/daemon-server.ts";
 
@@ -15,6 +17,19 @@ async function runCli(args: string[]): Promise<void> {
 	const marker = process.env.PI_TEST_MARKER;
 	if (marker) {
 		appendFileSync(marker, "ran\n");
+	}
+	if (args[0] === "terminal-cleanup") {
+		extensionHostState.onFileLoad?.();
+		await new Promise<void>((resolve) => process.stdout.write(`${process.pid}\n`, () => resolve()));
+		// Like a TTY, flushing these streams need not wait for a filesystem callback.
+		for (const name of ["stdout", "stderr"]) {
+			Object.defineProperty(process, name, { configurable: true, value: new PassThrough() });
+		}
+		const guard = setTimeout(() => {}, 60_000).unref();
+		await new Promise<void>((resolve) => setTimeout(resolve, 1));
+		clearTimeout(guard);
+		if (args[1] === "leak") setImmediate(() => setTimeout(() => {}, 60_000).unref());
+		return;
 	}
 	if (process.env.PI_TEST_WAIT_SIGNAL === "1") {
 		process.stdout.write("ready\n");

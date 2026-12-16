@@ -1,17 +1,13 @@
-import { componentParent } from "./component-tree.ts";
+import { componentParent, invalidatedAt, invalidateSubtree, treeRevision } from "./component-tree.ts";
 import type { Component } from "../tui.ts";
 
 interface CacheEntry {
 	width: number;
 	lines: string[];
 	generation: number;
+	revision: number;
 }
 
-interface Placement {
-	component: Component;
-	y: number;
-	height: number;
-}
 const seenGeneration = new WeakMap<Component, number>();
 /** Status-bar style components that must re-read live state every paint. */
 const alwaysDirty = new WeakSet<Component>();
@@ -29,12 +25,11 @@ export function bindRenderContext(root: Component, context: RenderContext | unde
 	else boundContexts.delete(root);
 }
 
-function contextFor(component: Component): RenderContext | undefined {
-	let current: Component | undefined = component;
-	while (current) {
-		const ctx = boundContexts.get(current);
+function contextFor(component: Component, since = Infinity): RenderContext | undefined {
+	for (let node: Component | undefined = component; node; node = componentParent(node)) {
+		if (since < treeRevision && (invalidatedAt.get(node) ?? 0) > since) return undefined;
+		const ctx = boundContexts.get(node);
 		if (ctx) return ctx;
-		current = componentParent(current);
 	}
 	return undefined;
 }
@@ -53,19 +48,29 @@ export function markComponentDirty(component: Component): void {
 	contextFor(component)?.markDirty(component);
 }
 
-/** Moving a viewport changes its ancestors' composites, not the content inside it. */
-export function markViewportDirty(component: Component): void {
+/** Async content can finish between frames. Only wake the root if it is still attached. */
+export function requestComponentRender(component: Component): void {
+	for (let node: Component | undefined = component; node; node = componentParent(node)) {
+		if (!boundContexts.has(node)) continue;
+		if ("requestRender" in node && typeof node.requestRender === "function") node.requestRender();
+		return;
+	}
+}
+
+/** Scroll and structural edits change composites, not the content of surviving children. */
+export function markCompositeDirty(component: Component): void {
 	contextFor(component)?.markDirty(component, false);
 }
 
 /**
- * Opt a component out of retained-line caching. Use for status bars that re-read live
+ * Opt a component out of cross-frame caching. Use for status bars that re-read live
  * session/provider state every paint (model, context %, git branch, extension statuses).
  * Manual invalidate on every mutation path is too easy to miss; bare requestRender then
  * keeps painting stale cached lines.
  */
 export function markAlwaysDirty(component: Component): void {
 	alwaysDirty.add(component);
+	markComponentDirty(component);
 }
 
 /**
@@ -76,37 +81,26 @@ export class RenderContext {
 	generation = 0;
 	hits = 0;
 	misses = 0;
-	/** When true, the caller already trimmed the cache for this frame. */
-	ended = false;
-	/** Set by expectFreshFrame: the next frame skips cache lookups. */
+	/** Discard previous frames, but share measurements within the fresh paint. */
 	freshFrame = false;
 	private cache = new Map<Component, CacheEntry[]>();
 	private touched = new Set<Component>();
 	private dirty = new WeakSet<Component>();
 	/** alwaysDirty components touched this frame; endFrame re-dirties them for the next paint. */
 	private volatile = new Set<Component>();
-	private placements: Placement[] = [];
-	private placeY = 0;
 	private origin = 0;
 	/** Content-row window for this frame; main screen sets it so transcripts can skip offscreen work. */
 	private window: { top: number; bottom: number } | undefined;
 	/** Last main-screen render per transcript. Share its existing lines, not a copy of the entire screen. */
 	readonly transcripts = new WeakMap<Component, CacheEntry & { children: Array<{ component: Component; height: number }> }>();
 
-	beginFrame(): void {
+	beginFrame(window?: { top: number; bottom: number }): void {
+		if (this.freshFrame) this.cache.clear();
+		this.window = window;
 		this.touched.clear();
-		this.volatile.clear();
-		this.placements = [];
-		this.placeY = 0;
 		this.origin = 0;
 		this.hits = 0;
 		this.misses = 0;
-		this.ended = false;
-		this.window = undefined;
-	}
-
-	setRenderWindow(top: number, bottom: number): void {
-		this.window = { top: Math.max(0, Math.floor(top)), bottom: Math.max(0, Math.floor(bottom)) };
 	}
 
 	getRenderWindow(): { top: number; bottom: number } | undefined {
@@ -134,15 +128,13 @@ export class RenderContext {
 			this.dirty.add(node);
 			this.cache.delete(node);
 		}
-		if (!subtree) return;
-		// Descendants keep their own entries, and a container re-render reuses them, so a
-		// subtree invalidation has to drop them too. The cache only holds the last frame's
-		// window, so this walks a few dozen entries instead of the whole transcript.
-		for (const cached of this.cache.keys()) {
-			let ancestor = componentParent(cached);
-			while (ancestor && ancestor !== component) ancestor = componentParent(ancestor);
-			if (ancestor === component) this.cache.delete(cached);
-		}
+		// Checking ancestors on reuse keeps a batch of invalidations linear in tree depth.
+		// Scanning the growing cache for every child made full reflows quadratic.
+		if (subtree) invalidateSubtree(component);
+	}
+
+	isCurrent(component: Component, entry: CacheEntry): boolean {
+		return entry.generation === this.generation && contextFor(component, entry.revision) === this;
 	}
 
 	/** True when a global generation bump happened since this component was last prepared. */
@@ -156,36 +148,28 @@ export class RenderContext {
 	}
 
 	lookup(component: Component, width: number): string[] | undefined {
-		if (alwaysDirty.has(component)) {
-			this.volatile.add(component);
-			return undefined;
-		}
-		const found = this.cache
-			.get(component)
-			?.find((entry) => entry.width === width && entry.generation === this.generation);
-		if (!found) return undefined;
-		this.touched.add(component);
+		const found = this.cache.get(component)?.find((entry) => entry.width === width);
+		if (!found || !this.isCurrent(component, found)) return undefined;
+		if (!this.window) this.touched.add(component);
 		this.hits++;
 		return found.lines;
 	}
 
 	store(component: Component, width: number, lines: string[]): void {
 		if (alwaysDirty.has(component)) {
+			// Offscreen reads outside a frame have no endFrame to evict live state.
+			if (rendering !== this) return;
 			this.volatile.add(component);
-			return;
 		}
-		this.touched.add(component);
+		if (!this.window) this.touched.add(component);
 		this.dirty.delete(component);
 		this.misses++;
-		const next = (this.cache.get(component) ?? []).filter((entry) => entry.width !== width);
-		next.push({ width, lines, generation: this.generation });
-		if (next.length > 2) next.shift();
-		this.cache.set(component, next);
-	}
-
-	noteLeaf(component: Component, height: number): void {
-		this.placements.push({ component, y: this.placeY, height });
-		this.placeY += height;
+		// Keep at most one other width, never a stale subtree or generation.
+		const previous = this.cache.get(component)?.find(
+			(entry) => entry.width !== width && this.isCurrent(component, entry),
+		);
+		const next = { width, lines, generation: this.generation, revision: treeRevision };
+		this.cache.set(component, previous ? [next, previous] : [next]);
 	}
 
 	placementOrigin(): number {
@@ -196,24 +180,17 @@ export class RenderContext {
 		this.origin = y;
 	}
 
-	/** Record where a component landed in this frame so endFrame can keep the viewport window. */
+	/** Only the main screen needs to trim by row. Don't retain a placement per message. */
 	place(component: Component, y: number, height: number): void {
-		if (height <= 0) return;
-		this.placements.push({ component, y, height });
+		const window = this.window;
+		if (window && height > 0 && y < window.bottom && y + height > window.top) this.touched.add(component);
 	}
 
-	endFrame(window?: { top: number; bottom: number }): void {
-		const keep = window
-			? new Set(
-					this.placements
-						.filter((placement) => placement.y < window.bottom && placement.y + placement.height > window.top)
-						.map((placement) => placement.component),
-				)
-			: this.touched;
+	endFrame(): void {
 		for (const component of this.cache.keys()) {
-			if (!keep.has(component)) this.cache.delete(component);
+			if (!this.touched.has(component)) this.cache.delete(component);
 		}
-		this.ended = true;
+		this.touched.clear();
 		this.freshFrame = false;
 		// Drop ancestor composites that embedded alwaysDirty leaves this frame.
 		for (const component of this.volatile) this.markDirty(component);
@@ -222,7 +199,7 @@ export class RenderContext {
 }
 
 function verifyCachedLines(component: Component, width: number, cached: string[]): void {
-	if (!verifyRetained || Math.random() >= 0.01) return;
+	if (!verifyRetained || Math.random() >= 0.01 || alwaysDirty.has(component)) return;
 	const fresh = component.render(width);
 	if (fresh.length !== cached.length || fresh.some((line, index) => line !== cached[index])) {
 		const name = component.constructor?.name || "Component";
@@ -234,17 +211,14 @@ function verifyCachedLines(component: Component, width: number, cached: string[]
 export function cachedComponentLines(ctx: RenderContext | undefined, component: Component, width: number): string[] {
 	const safeWidth = Math.max(1, Math.floor(width));
 	if (!ctx) return component.render(safeWidth);
-	// Orphan subtrees (no path to a bound TUI root) cannot markDirty into the retained
-	// context. Extension ui.custom factories often wrap an unlinked Container+SelectList;
-	// caching those leaves freezes selection after handleInput. Always re-render orphans.
-	if (!contextFor(component)) {
-		return component.render(safeWidth);
-	}
-	const hit = ctx.freshFrame ? undefined : ctx.lookup(component, safeWidth);
+	const hit = ctx.lookup(component, safeWidth);
 	if (hit) {
 		verifyCachedLines(component, safeWidth, hit);
 		return hit;
 	}
+	// An orphan (e.g. an unlinked extension menu) or a component mounted in another
+	// TUI cannot invalidate this cache. A hit has already verified the path to this root.
+	if (contextFor(component) !== ctx) return component.render(safeWidth);
 	if (ctx.generationChanged(component)) component.invalidate();
 	const lines = component.render(safeWidth);
 	ctx.store(component, safeWidth, lines);

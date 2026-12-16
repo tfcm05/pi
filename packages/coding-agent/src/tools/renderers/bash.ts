@@ -8,9 +8,9 @@
 
 import { Container, Spacer, Text } from "pi-tui/dist/runtime.js";
 import { keyHint } from "../../ui-kit/keybinding-hints.ts";
-import { VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
+import { type PreviewMeasurements, VisualLinePreview } from "../../ui-kit/visual-truncate.ts";
 import { theme } from "../../ui-kit/theme/theme-access.ts";
-import type { ToolDefinition, ToolRenderResultOptions } from "../tool-protocol.ts";
+import type { ToolRenderers, ToolRenderResultOptions } from "../tool-protocol.ts";
 import type { BashToolDetails } from "./tool-details.ts";
 import { getTextOutput, invalidArgText, renderToolText, startToolTimer, str, toolTimerText } from "./render-utils.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
@@ -28,7 +28,7 @@ function formatShellCall(value: unknown, prompt: string): string {
 }
 
 function rebuildBashResultRenderComponent(
-	component: Container,
+	component: Container & { measurements?: PreviewMeasurements },
 	result: {
 		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 		details?: BashToolDetails;
@@ -40,6 +40,11 @@ function rebuildBashResultRenderComponent(
 	component.clear();
 
 	let output = getTextOutput(result, showImages).trim();
+	if (!options.isPartial || options.expanded || !output || output.length > DEFAULT_MAX_BYTES) {
+		component.measurements = undefined;
+	} else {
+		component.measurements ??= {};
+	}
 	const truncation = result.details?.truncation;
 	const fullOutputPath = result.details?.fullOutputPath;
 	const fullOutputError = result.details?.fullOutputError;
@@ -62,6 +67,7 @@ function rebuildBashResultRenderComponent(
 				new VisualLinePreview({
 					text: output,
 					styleLine,
+					measurements: component.measurements,
 					maxVisualLines: BASH_PREVIEW_LINES,
 					keep: "end",
 					formatHint: (hidden) =>
@@ -95,7 +101,7 @@ function rebuildBashResultRenderComponent(
 }
 
 /** Shell renderers. The prompt is the only caller-specific part. */
-export function createShellRenderers(prompt: string): Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> {
+export function createShellRenderers(prompt: string): Pick<ToolRenderers, "renderCall" | "renderResult"> {
 	return {
 		renderCall(args, _theme, context) {
 			startToolTimer(context);

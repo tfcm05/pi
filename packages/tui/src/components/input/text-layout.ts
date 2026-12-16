@@ -2,7 +2,16 @@
  * Cursor-atomic text segments and word wrapping for the editor: paste markers stay single units, and
  * wrapping works on the same segments the cursor moves over.
  */
-import { cjkBreakRegex, getGraphemeSegmenter, isPrintableAscii, isWhitespaceChar, visibleWidth } from "../../text/width.ts";
+import {
+	cjkBreakRegex,
+	getGraphemeSegmenter,
+	graphemeSegments,
+	graphemeWidth,
+	isPrintableAscii,
+	isWhitespaceChar,
+	measureVisibleWidth,
+	visibleWidth,
+} from "../../text/width.ts";
 
 /** Regex matching paste markers like `[paste #1 +123 lines]` or `[paste #2 1234 chars]`. */
 export const PASTE_MARKER_REGEX = /\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]/g;
@@ -15,20 +24,40 @@ export function isPasteMarker(segment: string): boolean {
 	return segment.length >= 10 && PASTE_MARKER_SINGLE.test(segment);
 }
 
-type PasteIds = Pick<ReadonlySet<number>, "size" | "has">;
+// The editor allocates dense IDs starting at 1. Also accept explicit sets for sparse registries.
+type PasteIds = number | Pick<ReadonlySet<number>, "size" | "has">;
+
+function hasPaste(ids: PasteIds, id: number): boolean {
+	return typeof ids === "number" ? id > 0 && id <= ids : ids.has(id);
+}
 
 /** Look up one grapheme. Callers slice at the cursor to preserve that boundary after edits. */
 export function graphemeAt(text: string, index: number | "last" = 0, validIds?: PasteIds): Intl.SegmentData | undefined {
 	const position = index === "last" ? text.length - 1 : index;
-	if (!text || position >= text.length) return undefined;
+	if (position < 0 || position >= text.length) return undefined;
 	// Printable ASCII neighbors rule out both a Unicode prefix and a trailing combining mark.
-	if (!validIds?.size && text[position] && isPrintableAscii(text.slice(Math.max(0, position - 1), position + 2))) {
-		return { segment: text[position], index: position, input: text };
+	const part = isPrintableAscii(text.slice(Math.max(0, position - 1), position + 2))
+		? { segment: text[position], index: position, input: text }
+		: getGraphemeSegmenter().segment(text).containing(position);
+	if (!validIds || !part || (index === "last" && !part.segment.startsWith("]"))) return part;
+
+	// Only the nearest '[' can belong to a marker containing this grapheme.
+	const start = text.lastIndexOf("[", position);
+	if (start < 0 || !text.startsWith("[paste #", start)) return part;
+	const end = text.indexOf("]", start);
+	if (end < part.index) return part;
+	const segment = text.slice(start, end + 1);
+	const match = PASTE_MARKER_SINGLE.exec(segment);
+	if (!match || !hasPaste(validIds, Number(match[1]))) return part;
+
+	// A Unicode prepend character can absorb '['. In that rare case defer to the full layout.
+	if (start && !isPrintableAscii(text[start - 1]) && graphemeAt(text, start)?.index !== start) {
+		const merged = segmentWithMarkers(text, getGraphemeSegmenter(), validIds);
+		if (!Array.isArray(merged)) return merged.containing(position);
+		if (index === "last") return merged.at(-1);
+		return merged.find((s) => s.index <= position && position < s.index + s.segment.length);
 	}
-	const segments = segmentWithMarkers(text, getGraphemeSegmenter(), validIds);
-	if (!Array.isArray(segments)) return segments.containing(position);
-	if (index === "last") return segments.at(-1);
-	return segments.find((seg) => seg.index <= index && index < seg.index + seg.segment.length);
+	return index === "last" || position <= end ? { segment, index: start, input: text } : undefined;
 }
 
 /**
@@ -43,52 +72,31 @@ export function segmentWithMarkers(
 	baseSegmenter: Intl.Segmenter,
 	validIds?: PasteIds,
 ): Intl.Segments | Intl.SegmentData[] {
-	// Fast path: no paste markers in the text or no valid IDs.
-	if (!validIds?.size || !text.includes("[paste #")) {
-		return baseSegmenter.segment(text);
-	}
+	if (!validIds || !text.includes("[paste #")) return baseSegmenter.segment(text);
+	const markers = Array.from(text.matchAll(PASTE_MARKER_REGEX)).filter((m) => hasPaste(validIds, Number(m[1])));
+	if (!markers.length) return baseSegmenter.segment(text);
 
-	// Find all marker spans with valid IDs.
-	const markers: Array<{ start: number; end: number }> = [];
-	for (const m of text.matchAll(PASTE_MARKER_REGEX)) {
-		const id = Number.parseInt(m[1]!, 10);
-		if (!validIds.has(id)) continue;
-		markers.push({ start: m.index, end: m.index + m[0].length });
-	}
-	if (markers.length === 0) {
-		return baseSegmenter.segment(text);
-	}
-
-	// Build merged segment list.
-	const baseSegments = baseSegmenter.segment(text);
 	const result: Intl.SegmentData[] = [];
-	let markerIdx = 0;
-
-	for (const seg of baseSegments) {
-		// Skip past markers that are entirely before this segment.
-		while (markerIdx < markers.length && markers[markerIdx]!.end <= seg.index) {
-			markerIdx++;
+	if (baseSegmenter === getGraphemeSegmenter() && isPrintableAscii(text)) {
+		// Don't ask ICU for every character inside markers we already know are atomic.
+		let i = 0;
+		for (const marker of markers) {
+			for (; i < marker.index; i++) result.push({ segment: text[i], index: i, input: text });
+			result.push({ segment: marker[0], index: i, input: text });
+			i += marker[0].length;
 		}
-
-		const marker = markerIdx < markers.length ? markers[markerIdx]! : null;
-
-		if (marker && seg.index >= marker.start && seg.index < marker.end) {
-			// This segment falls inside a marker.
-			// If this is the first segment of the marker, emit a merged segment.
-			if (seg.index === marker.start) {
-				const markerText = text.slice(marker.start, marker.end);
-				result.push({
-					segment: markerText,
-					index: marker.start,
-					input: text,
-				});
-			}
-			// Otherwise skip (already merged into the first segment).
-		} else {
-			result.push(seg);
-		}
+		for (; i < text.length; i++) result.push({ segment: text[i], index: i, input: text });
+		return result;
 	}
 
+	// Merge against the original boundaries, including any Unicode marks adjoining the brackets.
+	let i = 0;
+	for (const part of baseSegmenter.segment(text)) {
+		while (i < markers.length && markers[i].index + markers[i][0].length <= part.index) i++;
+		const marker = markers[i];
+		if (!marker || part.index < marker.index) result.push(part);
+		else if (part.index === marker.index) result.push({ segment: marker[0], index: part.index, input: text });
+	}
 	return result;
 }
 
@@ -103,7 +111,11 @@ export interface TextChunk {
 }
 
 /** Wrap at word boundaries when possible. Pre-segmented text may include atomic paste markers. */
-export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Iterable<Intl.SegmentData>): TextChunk[] {
+export function wordWrapLine(
+	line: string,
+	maxWidth: number,
+	preSegmented?: Iterable<Intl.SegmentData | string>,
+): TextChunk[] {
 	if (!line || maxWidth <= 0) return [{ text: "", startIndex: 0, endIndex: 0 }];
 
 	const chunks: TextChunk[] = [];
@@ -123,7 +135,7 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Iter
 	}
 
 	// Only normalized controls and custom segments can differ from the sum of the grapheme widths.
-	if ((preSegmented || line.includes("\x1b") || line.includes("\t")) && visibleWidth(line) <= maxWidth) {
+	if ((preSegmented || line.includes("\x1b") || line.includes("\t")) && measureVisibleWidth(line, maxWidth) <= maxWidth) {
 		return [{ text: line, startIndex: 0, endIndex: line.length }];
 	}
 
@@ -131,9 +143,13 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Iter
 	let wrapOppIndex = -1;
 	let wrapOppWidth = 0;
 	let previous: "start" | "space" | "cjk" | "text" = "start";
-	for (const { segment: grapheme, index: charIndex } of preSegmented ?? getGraphemeSegmenter().segment(line)) {
-		const gWidth = visibleWidth(grapheme);
+	let offset = 0;
+	for (const part of preSegmented ?? graphemeSegments(line)) {
+		const grapheme = typeof part === "string" ? part : part.segment;
+		const charIndex = typeof part === "string" ? offset : part.index;
+		offset = charIndex + grapheme.length;
 		const marker = isPasteMarker(grapheme);
+		const gWidth = grapheme.length === 1 ? graphemeWidth(grapheme) : visibleWidth(grapheme);
 		const isWs = !marker && isWhitespaceChar(grapheme);
 		const isCjk = !marker && cjkBreakRegex.test(grapheme);
 		// Check the boundary before this grapheme so we can consume the segmenter in one pass.

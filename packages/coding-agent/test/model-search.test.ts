@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fuzzyFilter } from "pi-tui";
-import { getDistinctModelName, getModelSelectorSearchText } from "../src/modes/interactive/view/model-search.ts";
+import {
+	getDistinctModelName,
+	getModelSearchText,
+	getModelSelectorSearchText,
+} from "../src/modes/interactive/view/model-search.ts";
 
 // #5916
 test("getDistinctModelName hides names that restate the ID", () => {
@@ -23,6 +27,26 @@ test("getDistinctModelName shows names with words the ID lacks", () => {
 
 test("getDistinctModelName requires single-character words to match a whole ID token", () => {
 	assert.equal(getDistinctModelName({ id: "mistral-small-2603", name: "Mistral Small 4" }), "Mistral Small 4");
+});
+
+test("a refreshed model may reuse the object while changing its name or id", () => {
+	const item = { id: "demo-1", name: "Demo 1" };
+	assert.equal(getDistinctModelName(item), undefined);
+	item.name = "Demo 2";
+	assert.equal(getDistinctModelName(item), "Demo 2");
+	item.id = "demo-2";
+	assert.equal(getDistinctModelName(item), undefined);
+});
+
+test("model command search follows changes to a reused model object", () => {
+	const item = { provider: "local", id: "demo", name: "Alpha" };
+	assert.equal(getModelSearchText(item), "demo local local/demo local demo Alpha");
+	item.name = "Beta";
+	assert.ok(getModelSearchText(item).endsWith(" Beta"));
+	item.id = "other";
+	assert.ok(getModelSearchText(item).includes("local/other"));
+	item.provider = "remote";
+	assert.equal(getModelSearchText(item), "other remote remote/other remote other Beta");
 });
 
 // #11220

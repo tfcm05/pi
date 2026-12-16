@@ -199,7 +199,7 @@ export let hydrateSessionMessages: (
 export let hasProjectedContextEdits: (manager: SessionManager, projection: SessionProjection) => boolean;
 export let getProjectedContextTokens: (
 	manager: SessionManager,
-	estimate: (projection: SessionProjection, branch: SessionEntry[]) => number | null,
+	estimate: (projection: SessionProjection, branch: SessionEntry[], messageCount: number) => number | null,
 ) => number | null;
 export let getSessionMessageCounts: (manager: SessionManager) => Readonly<DerivedStats["counts"]>;
 
@@ -848,9 +848,11 @@ export class SessionManager {
 		getProjectedContextTokens = (manager, estimate) => {
 			const cache = manager.currentProjection();
 			// A temporary streaming tail is not part of the persisted projection.
-			if (cache.value.messages.length !== cache.messageCount) return estimate(cache.value, manager.currentBranch().value);
-			if (cache.contextTokens === undefined) cache.contextTokens = estimate(cache.value, manager.currentBranch().value);
-			return cache.contextTokens;
+			const finalized = cache.value.messages.length === cache.messageCount;
+			if (finalized && cache.contextTokens !== undefined) return cache.contextTokens;
+			const tokens = estimate(cache.value, manager.currentBranch().value, cache.messageCount);
+			if (finalized) cache.contextTokens = tokens;
+			return tokens;
 		};
 		// Ordinary appends carry the flag forward. Edits, compaction and branch moves drop the entire view.
 		hasProjectedContextEdits = (manager, projection) => {

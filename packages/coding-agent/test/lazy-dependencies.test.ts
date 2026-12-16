@@ -35,6 +35,7 @@ test("plain resources and unversioned packages leave optional work off the start
 	assert.deepEqual(parseFrontmatter("\uFEFFplain\r\ntext"), { frontmatter: {}, body: "plain\ntext" });
 	initTheme("dark");
 	assert.deepEqual(new CodeHighlighter().highlight("plain", undefined), [theme.fg("mdCodeBlock", "plain")]);
+	assert.deepEqual(getMarkdownTheme().highlightCode?.("plain"), [theme.fg("mdCodeBlock", "plain")]);
 	const path = join(cwd, "example.ts");
 	assert.equal(applyPatterns([path], ["-example.ts"], cwd).size, 0);
 	for (const id of ["diff", "hosted-git-info", "ignore", "minimatch", "semver", "yaml", "highlight.js/lib/core.js"]) {
@@ -115,7 +116,7 @@ test("first edit produces the same display and patch as a whole-file diff", () =
 	assert.match(renderDiff(edit.diff), /new/);
 });
 
-test("Markdown and tools share the same initial and deferred grammars", async () => {
+test("Markdown and tools share complete grammars on first use without a deferred repaint", () => {
 	initTheme("dark");
 	const markdown = getMarkdownTheme();
 	const code = "const answer = 42;";
@@ -123,34 +124,66 @@ test("Markdown and tools share the same initial and deferred grammars", async ()
 	assert.ok(highlightCode(code, "js")[0].includes(theme.fg("syntaxKeyword", "const")));
 	const renderer = new CodeHighlighter();
 	const sql = "SELECT 1";
-	const plain = renderer.highlight(sql, "sql");
-	assert.deepEqual(plain, [theme.fg("mdCodeBlock", sql)]);
-	assert.equal(renderer.highlight(sql, "sql"), plain);
-	const syntax = loadSyntaxHighlight();
-	const initial = syntax.getHighlightLanguageCount();
-	assert.equal(await syntax.loadAllHighlightLanguages(), true, "initial code needs a repaint");
-	assert.ok(syntax.getHighlightLanguageCount() > initial);
+	const plain = [theme.fg("mdCodeBlock", sql)];
+	assert.deepEqual(highlightCode(sql, "unknown-language"), plain);
 	const highlighted = renderer.highlight(sql, "sql");
 	assert.notDeepEqual(highlighted, plain);
 	assert.deepEqual(markdown.highlightCode?.(sql, "sql"), highlighted);
-	assert.equal(await syntax.loadAllHighlightLanguages(), false, "a warm worker needs no second repaint");
+	assert.deepEqual(highlightCode(code, "JS"), highlightCode(code, "javascript"));
+	assert.equal(renderer.highlight(sql, "sql"), highlighted);
 	assert.equal(setTheme("light").success, true);
 	assert.notEqual(renderer.highlight(sql, "sql"), highlighted);
 	assert.deepEqual(markdown.highlightCode?.(sql, "sql"), renderer.highlight(sql, "sql"));
 });
 
-test("syntax colors follow nested spans and leave escaped source and line boundaries intact", () => {
-	const { renderHighlightedHtml } = loadSyntaxHighlight();
+test("bundled grammars match the complete registry for embedded languages and conflicting aliases", () => {
+	const reference = loadSyntaxHighlight();
+	const bundled = require("../dist/bundle/syntax-highlight.js") as typeof reference;
 	const styles = {
 		keyword: (text: string) => `[${text}]`,
-		title: (text: string) => `{${text}}`,
+		name: (text: string) => `{${text}}`,
+		string: (text: string) => `(${text})`,
+	};
+	const extra = require.resolve("../dist/bundle/highlight-extra.cjs");
+	assert.equal(bundled.highlight("", "../highlight-extra", styles), undefined);
+	for (const name of ["TS", "html", "yaml", "sql", "python"]) {
+		const code = 'const msg = "text";';
+		assert.equal(bundled.highlight(code, name, styles), reference.highlight(code, name, styles));
+	}
+	assert.equal(require.cache[extra], undefined);
+	for (const [name, code] of [
+		["TS", "const node = html`<p>text</p>`;"],
+		["html", '<script>const msg = "text";</script>'],
+		["hbs", "<p>{{title}}</p>"],
+		["c-like", "int a;"],
+		["h", "int a;"],
+		["C++", "class A {};"],
+		["ml", "val x = 1;"],
+		["ocaml", "let x = 2"],
+		["ml", "val x = 1;"],
+		["https", "HTTP/1.1 200 OK\n\n<script>const n = 1;</script>"],
+		["../index", "not a language"],
+	]) {
+		assert.equal(bundled.highlight(code, name, styles), reference.highlight(code, name, styles), name);
+	}
+	assert.ok(require.cache[extra]);
+});
+
+test("syntax colors preserve nested scopes, literal entities and line boundaries", () => {
+	const { highlight } = loadSyntaxHighlight();
+	const styles = {
+		keyword: (text: string) => `[${text}]`,
+		string: (text: string) => `{${text}}`,
+		comment: (text: string) => `!${text}!`,
 		default: (text: string) => `(${text})`,
 	};
-	const html =
-		'<span class="hljs-keyword">if &lt;\n\n&amp;<span class="xml">nested</span>' +
-		"<span class='other hljs-title.class'>A&#x27;B</span>else</span>&lt;span&gt;";
-	assert.equal(renderHighlightedHtml(html, styles), "[if <]\n\n[&][nested]{A'B}[else](<span>)");
-	assert.equal(renderHighlightedHtml("&amp;lt; &#62; &bogus; &quot;"), '&lt; > &bogus; "');
+	assert.equal(
+		highlight('/*start\n\n<&>*/\nconst s = "&lt;";', "js", styles),
+		'!/*start!\n\n!<&>*/!\n[const]( s = ){"&lt;"}(;)',
+	);
+	assert.equal(highlight("const s = `x${a} y`;", "ts", styles), "[const]( s = ){`x}{${a}}{ y`}(;)");
+	const literal = "<span>&amp;lt; &#62; &bogus; &quot; '\n\n</span>";
+	assert.equal(highlight(literal, "xml", {}), literal);
 });
 
 test("extension manager completes without the UI and refreshes sources on session replacement", async (t) => {

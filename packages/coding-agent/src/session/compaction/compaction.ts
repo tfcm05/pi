@@ -107,20 +107,43 @@ export function estimateTokens(message: AgentMessage): number {
 	return estimateMessageTokens(toEstimateMessage(message));
 }
 
+function isLlmTranscript(messages: AgentMessage[]): messages is Message[] {
+	for (const { role } of messages) {
+		if (role !== "user" && role !== "assistant" && role !== "toolResult" && role !== "system") return false;
+	}
+	return true;
+}
+
 /**
  * Estimate context tokens using pi-ai (3.5 chars/token + prefix-timestamp invalidation).
  * Adapts Agent-only roles 1:1 so lastUsageIndex stays aligned with the input array.
  */
 export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
-	// Ordinary transcripts need neither a conversion array nor per-message cache lookups.
-	if (messages.every((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult" || m.role === "system")) {
-		return estimateContextTokensAi(messages);
+	if (isLlmTranscript(messages)) return estimateContextTokensAi(messages);
+
+	// Check timestamps in place, accounting for omitted commands. With a chronological
+	// prefix only the suffix starting at the latest valid reply needs a conversion array.
+	let last = messages.length - 1;
+	while (last > 0 && !getAssistantUsage(messages[last])) last--;
+	if (last > 0) {
+		const timestamp = Number(messages[last].timestamp);
+		let i = 0;
+		while (i < last && toEstimateMessage(messages[i]).timestamp <= timestamp) i++;
+		if (i === last) {
+			const estimate = estimateContextTokensAi(messages.slice(last).map(toEstimateMessage));
+			return { ...estimate, lastUsageIndex: last };
+		}
 	}
+	// Let pi-ai handle missing usage or reordered timestamps across the full transcript.
 	return estimateContextTokensAi(messages.map(toEstimateMessage));
 }
 
 /** After a cut the footer stays unknown until a visible reply reports nonzero usage. */
-export function estimateDisplayedContextTokens(projection: SessionProjection, branch: SessionEntry[]): number | null {
+export function estimateDisplayedContextTokens(
+	projection: SessionProjection,
+	branch: SessionEntry[],
+	messageCount?: number,
+): number | null {
 	if (projection.entries[0]?.sourceEntry.type === "compaction") {
 		// The post-cut suffix is one-to-one with the branch, including metadata and omitted messages.
 		let index = projection.entries.length;
@@ -129,36 +152,46 @@ export function estimateDisplayedContextTokens(projection: SessionProjection, br
 			if (projection.entries[--index].messages.some(getAssistantUsage)) break;
 		}
 	}
-	return estimateProjectedContextTokens(projection, branch).tokens;
+	return estimateProjectedContextTokens(projection, branch, messageCount).tokens;
+}
+
+/**
+ * The footer knows the persisted message count, so it can search from the nearer end.
+ * Other callers may have a streaming tail of unknown length; count from the root then.
+ */
+function findUsageEntryId(entries: ProjectedSessionEntry[], index: number, messageCount?: number): string | undefined {
+	const reverse = messageCount !== undefined && index >= messageCount / 2;
+	let offset = reverse ? messageCount - 1 - index : index;
+	if (offset < 0) return undefined; // Usage belongs to an unpersisted reply.
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[reverse ? entries.length - 1 - i : i];
+		offset -= entry.messages.length;
+		if (offset < 0) return entry.sourceEntry.id;
+	}
+	return undefined;
 }
 
 /** Estimate projected context without trusting usage captured before a later edit or compaction. */
 export function estimateProjectedContextTokens(
 	projection: SessionProjection,
 	branchEntries: SessionEntry[],
+	messageCount?: number,
 ): ContextUsageEstimate {
 	const estimate = estimateContextTokens(projection.messages);
 	if (estimate.lastUsageIndex !== null) {
-		let projectedMessageIndex = 0;
-		let usageEntryId: string | undefined;
-		for (const entry of projection.entries) {
-			const nextMessageIndex = projectedMessageIndex + entry.messages.length;
-			if (estimate.lastUsageIndex < nextMessageIndex) {
-				usageEntryId = entry.sourceEntry.id;
-				break;
-			}
-			projectedMessageIndex = nextMessageIndex;
-		}
-
+		const usageEntryId = findUsageEntryId(projection.entries, estimate.lastUsageIndex, messageCount);
 		// Usage is valid only if we reach its source before a later structural edit.
-		for (let i = branchEntries.length - 1; i >= 0; i--) {
+		for (let i = branchEntries.length - 1; usageEntryId !== undefined && i >= 0; i--) {
 			const entry = branchEntries[i];
 			if (entry.type === "context_edit" || entry.type === "compaction") break;
 			if (entry.id === usageEntryId) return estimate;
 		}
-	} else if (!projection.messages.some((message) => message.role === "system")) {
+	} else {
 		// pi-ai already summed the entire transcript. Only system patches need replay.
-		return estimate;
+		const { messages } = projection;
+		let i = 0;
+		while (i < messages.length && messages[i].role !== "system") i++;
+		if (i === messages.length) return estimate;
 	}
 
 	const currentSystem = getCurrentSystemMessage(projection.messages);

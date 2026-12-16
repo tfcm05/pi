@@ -62,11 +62,10 @@ export function highlightCode(code: string, lang?: string): string[] {
 	const theme = readGlobalTheme<CodeTheme>();
 	if (!theme) throw new Error("Theme not initialized. Call initTheme() first.");
 	// Avoid auto-detecting prose as code or asking highlight.js to log unknown languages.
-	const syntax = lang ? loadSyntaxHighlight() : undefined;
-	if (lang && syntax?.supportsLanguage(lang)) {
+	if (lang) {
 		try {
-			const options = { language: lang, ignoreIllegals: true, theme: getCliHighlightTheme(theme) };
-			return syntax.highlight(code, options).split("\n");
+			const result = loadSyntaxHighlight().highlight(code, lang, getCliHighlightTheme(theme));
+			if (result !== undefined) return result.split("\n");
 		} catch {
 			// Invalid snippets fall back to the same style as plaintext.
 		}
@@ -149,38 +148,17 @@ export function getLanguageFromPath(filePath: string): string | undefined {
 	return extToLang[ext];
 }
 
-/**
- * Highlights code for one owner, such as a tool row, and reuses the last result while the code, the language, the
- * theme and the registered grammars stay the same. Each owner keeps its own highlighter, so cached results live as long
- * as the code they show instead of in a process-wide cache.
- */
+/** Keep only the last highlighted result, scoped to the lifetime of its tool row. */
 export class CodeHighlighter {
-	private last?:
-		| {
-				code: string;
-				lang: string | undefined;
-				theme: CodeTheme | undefined;
-				languageCount: number;
-				lines: readonly string[];
-		  }
-		| undefined;
+	private last?: { code: string; lang: string | undefined; theme: CodeTheme | undefined; lines: readonly string[] };
 
 	/** Like {@link highlightCode}. The result is shared with later calls, so callers must not modify it. */
 	highlight(code: string, lang: string | undefined): readonly string[] {
-		// Renderers cannot tell a theme change from any other redraw, so the highlighter checks what its result depends on.
-		const currentTheme = readGlobalTheme<CodeTheme>();
-		const languageCount = lang ? loadSyntaxHighlight().getHighlightLanguageCount() : 0;
+		const theme = readGlobalTheme<CodeTheme>();
 		const last = this.last;
-		if (
-			last?.code === code &&
-			last.lang === lang &&
-			last.theme === currentTheme &&
-			last.languageCount === languageCount
-		) {
-			return last.lines;
-		}
+		if (last?.code === code && last.lang === lang && last.theme === theme) return last.lines;
 		const lines = highlightCode(code, lang);
-		this.last = { code, lang, theme: currentTheme, languageCount, lines };
+		this.last = { code, lang, theme, lines };
 		return lines;
 	}
 }

@@ -37,6 +37,8 @@ export interface ScrollLayoutNode {
 	type: "scroll";
 	component: Component;
 	state: ScrollLayoutState;
+	/** Compensate for newly measured rows above the viewport without emitting a user scroll. */
+	shiftAnchor?: (rows: number) => void;
 }
 
 export type LayoutNode = StackLayoutNode | ScrollLayoutNode;

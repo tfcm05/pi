@@ -4,6 +4,7 @@ import { unlink } from "node:fs/promises";
 import * as os from "node:os";
 import {
 	centeredVisibleRange,
+	clampIndex,
 	type Component,
 	Container,
 	type Focusable,
@@ -23,22 +24,17 @@ import { canonicalizePath as _canonicalizePath } from "../../../../utils/storage
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyHint, keyText } from "../../../../ui-kit/keybinding-hints.ts";
+import { handleSearchInput } from "./search-input.ts";
 import { filterAndSortSessions, type NameFilter, type SortMode } from "./session-selector-search.ts";
 
 type SessionScope = "current" | "all";
 
-function shortenPath(path: string): string {
-	const home = os.homedir();
-	if (!path) return path;
-	if (path.startsWith(home)) {
-		return `~${path.slice(home.length)}`;
-	}
-	return path;
+function shortenPath(path: string, home: string): string {
+	return path && path.startsWith(home) ? `~${path.slice(home.length)}` : path;
 }
 
-function formatSessionDate(date: Date): string {
-	const now = new Date();
-	const diffMs = now.getTime() - date.getTime();
+function formatSessionDate(date: Date, now: number): string {
+	const diffMs = now - date.getTime();
 	const diffMins = Math.floor(diffMs / 60000);
 	const diffHours = Math.floor(diffMs / 3600000);
 	const diffDays = Math.floor(diffMs / 86400000);
@@ -205,17 +201,11 @@ class SessionSelectorHeader implements Component {
 /** A session tree node for hierarchical display */
 interface SessionTreeNode {
 	session: SessionInfo;
+	parentPath?: string;
 	children: SessionTreeNode[];
 	latestActivity: number;
-}
-
-/** Flattened node for display with tree structure info */
-interface FlatSessionNode {
-	session: SessionInfo;
-	depth: number;
+	indent: string;
 	isLast: boolean;
-	/** For each ancestor level, whether there are more siblings after it */
-	ancestorContinues: boolean[];
 }
 
 interface TreePaths {
@@ -225,76 +215,80 @@ interface TreePaths {
 	parent?: string;
 }
 
-/**
- * Progress snapshots share SessionInfo objects. Resolve aliases once per loaded session,
- * never for flat lists, and never reuse these display hints for deletion checks.
- */
-function buildSessionTree(sessions: SessionInfo[], paths: WeakMap<SessionInfo, TreePaths>): SessionTreeNode[] {
-	const nodes = sessions.map((session): SessionTreeNode => ({
-		session,
-		children: [],
-		latestActivity: session.modified.getTime(),
-	}));
-	const byActivity = (a: SessionTreeNode, b: SessionTreeNode) => b.latestActivity - a.latestActivity;
-	if (!sessions.some((s) => s.parentSessionPath)) return nodes.sort(byActivity);
+/** Progress snapshots share SessionInfo objects. Never use these display hints for deletion checks. */
+function getDisplayPaths(session: SessionInfo, paths: WeakMap<SessionInfo, TreePaths>): TreePaths {
+	let resolved = paths.get(session);
+	if (!resolved || resolved.source !== session.path || resolved.sourceParent !== session.parentSessionPath) {
+		resolved = {
+			source: session.path,
+			sourceParent: session.parentSessionPath,
+			path: _canonicalizePath(session.path),
+			parent: canonicalizePath(session.parentSessionPath),
+		};
+		paths.set(session, resolved);
+	}
+	return resolved;
+}
 
-	const byPath = new Map<string, SessionTreeNode>();
-	for (const node of nodes) {
-		const { session } = node;
-		let resolved = paths.get(session);
-		if (!resolved || resolved.source !== session.path || resolved.sourceParent !== session.parentSessionPath) {
-			resolved = {
-				source: session.path,
-				sourceParent: session.parentSessionPath,
-				path: _canonicalizePath(session.path),
-				parent: canonicalizePath(session.parentSessionPath),
-			};
-			paths.set(session, resolved);
-		}
-		byPath.set(resolved.path, node);
+function buildSessionTree(
+	sessions: SessionInfo[],
+	paths: WeakMap<SessionInfo, TreePaths>,
+	prefixes: string[],
+): SessionInfo[] {
+	if (!sessions.some((session) => session.parentSessionPath)) {
+		return sessions.toSorted((a, b) => b.modified.getTime() - a.modified.getTime());
 	}
 
+	const byPath = new Map<string, SessionTreeNode>();
+	const nodes = sessions.map((session): SessionTreeNode => {
+		const { path, parent } = getDisplayPaths(session, paths);
+		const node: SessionTreeNode = {
+			session,
+			parentPath: parent,
+			children: [],
+			latestActivity: session.modified.getTime(),
+			indent: "",
+			isLast: true,
+		};
+		byPath.set(path, node);
+		return node;
+	});
 	const roots: SessionTreeNode[] = [];
 	for (const node of nodes) {
-		const path = paths.get(node.session)!.parent;
-		const parent = path && byPath.get(path);
+		const parent = node.parentPath && byPath.get(node.parentPath);
 		if (parent) parent.children.push(node);
 		else roots.push(node);
 	}
 
-	// Order siblings by the newest activity anywhere below them, in one post-order walk.
-	const sortNodes = (siblings: SessionTreeNode[]): void => {
-		for (const node of siblings) {
-			if (!node.children.length) continue;
-			sortNodes(node.children);
-			for (const child of node.children) node.latestActivity = Math.max(node.latestActivity, child.latestActivity);
-		}
-		if (siblings.length > 1) siblings.sort(byActivity);
-	};
-	sortNodes(roots);
-	return roots;
-}
-
-/**
- * Flatten tree into display list with tree structure metadata.
- */
-function flattenSessionTree(roots: SessionTreeNode[]): FlatSessionNode[] {
-	const result: FlatSessionNode[] = [];
-
-	const walk = (node: SessionTreeNode, depth: number, ancestorContinues: boolean[], isLast: boolean): void => {
-		result.push({ session: node.session, depth, isLast, ancestorContinues });
-
-		if (!node.children.length) return;
-		const prefix = [...ancestorContinues, depth > 0 && !isLast];
-		for (let i = 0; i < node.children.length; i++) {
-			walk(node.children[i]!, depth + 1, prefix, i === node.children.length - 1);
-		}
-	};
-
-	for (let i = 0; i < roots.length; i++) {
-		walk(roots[i]!, 0, [], i === roots.length - 1);
+	// Visit children before parents without recursing down long fork chains.
+	const byActivity = (a: SessionTreeNode, b: SessionTreeNode) => b.latestActivity - a.latestActivity;
+	const order = roots.slice();
+	for (const node of order) {
+		for (const child of node.children) order.push(child);
+	}
+	for (let i = order.length - 1; i >= 0; i--) {
+		const node = order[i];
+		for (const child of node.children) node.latestActivity = Math.max(node.latestActivity, child.latestActivity);
+		if (node.children.length > 1) node.children.sort(byActivity);
 	}
 
+	// Emit pre-order rows. Siblings share their parent's indentation instead of
+	// copying an array of ancestor flags at each depth.
+	const result: SessionInfo[] = [];
+	const stack = roots.sort(byActivity).reverse();
+	while (stack.length) {
+		const node = stack.pop()!;
+		result.push(node.session);
+		prefixes.push(node.indent ? node.indent + (node.isLast ? "└─ " : "├─ ") : "");
+		if (!node.children.length) continue;
+		const indent = node.indent + (node.isLast ? "   " : "│  ");
+		for (let i = node.children.length - 1; i >= 0; i--) {
+			const child = node.children[i];
+			child.indent = indent;
+			child.isLast = i === node.children.length - 1;
+			stack.push(child);
+		}
+	}
 	return result;
 }
 
@@ -303,11 +297,11 @@ function flattenSessionTree(roots: SessionTreeNode[]): FlatSessionNode[] {
  */
 class SessionList implements Component, Focusable {
 	public getSelectedSessionPath(): string | undefined {
-		const selected = this.filteredSessions[this.selectedIndex];
-		return selected?.session.path;
+		return this.filteredSessions[this.selectedIndex]?.path;
 	}
 	private allSessions: SessionInfo[] = [];
-	private filteredSessions: FlatSessionNode[] = [];
+	private filteredSessions: SessionInfo[] = [];
+	private readonly treePrefixes: string[] = [];
 	private readonly treePaths = new WeakMap<SessionInfo, TreePaths>();
 	private selectedIndex: number = 0;
 	private selectionTouched = false;
@@ -318,7 +312,8 @@ class SessionList implements Component, Focusable {
 	private keybindings: KeybindingsManager;
 	private showPath = false;
 	private confirmingDeletePath: string | null = null;
-	private currentSessionCanonicalPath?: string;
+	private readonly currentSessionFilePath?: string;
+	private readonly currentSessionCanonicalPath?: string;
 	public onSelect?: (sessionPath: string) => void;
 	public onCancel?: () => void;
 	public onExit: () => void = () => {};
@@ -332,13 +327,10 @@ class SessionList implements Component, Focusable {
 	public onError?: (message: string) => void;
 	private maxVisible: number = 10; // Max sessions visible (one line each)
 
-	// Focusable implementation - propagate to searchInput for IME cursor positioning
-	private _focused = false;
 	get focused(): boolean {
-		return this._focused;
+		return this.searchInput.focused;
 	}
 	set focused(value: boolean) {
-		this._focused = value;
 		this.searchInput.focused = value;
 	}
 
@@ -351,24 +343,21 @@ class SessionList implements Component, Focusable {
 		currentSessionFilePath?: string,
 	) {
 		this.allSessions = sessions;
-		this.filteredSessions = [];
 		this.searchInput = new Input();
 		this.showCwd = showCwd;
 		this.sortMode = sortMode;
 		this.nameFilter = nameFilter;
 		this.keybindings = keybindings;
 		this.currentSessionCanonicalPath = canonicalizePath(currentSessionFilePath);
+		this.currentSessionFilePath = currentSessionFilePath;
 		this.filterSessions("");
 
-		// Handle Enter in search input - select current item
-		this.searchInput.onSubmit = () => {
-			if (this.filteredSessions[this.selectedIndex]) {
-				const selected = this.filteredSessions[this.selectedIndex];
-				if (this.onSelect) {
-					this.onSelect(selected.session.path);
-				}
-			}
-		};
+		this.searchInput.onSubmit = () => this.selectSession();
+	}
+
+	private selectSession(): void {
+		const selected = this.filteredSessions[this.selectedIndex];
+		if (selected) this.onSelect?.(selected.path);
 	}
 
 	setSortMode(sortMode: SortMode): void {
@@ -392,47 +381,39 @@ class SessionList implements Component, Focusable {
 		if (!this.selectionTouched) {
 			this.selectedIndex = 0;
 		} else if (selectedPath) {
-			const selectedIndex = this.filteredSessions.findIndex((node) => node.session.path === selectedPath);
+			const selectedIndex = this.filteredSessions.findIndex((session) => session.path === selectedPath);
 			if (selectedIndex >= 0) this.selectedIndex = selectedIndex;
 		}
 	}
 
 	private filterSessions(query: string): void {
 		const filtered = filterAndSortSessions(this.allSessions, query, this.sortMode, this.nameFilter);
-		if (this.sortMode === "threaded" && !query.trim()) {
-			this.filteredSessions = flattenSessionTree(buildSessionTree(filtered, this.treePaths));
-		} else {
-			this.filteredSessions = filtered.map((session) => ({
-				session,
-				depth: 0,
-				isLast: true,
-				ancestorContinues: [],
-			}));
-		}
-		this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredSessions.length - 1));
+		this.treePrefixes.length = 0;
+		this.filteredSessions =
+			this.sortMode === "threaded" && !query.trim()
+				? buildSessionTree(filtered, this.treePaths, this.treePrefixes)
+				: filtered;
+		this.selectedIndex = clampIndex(this.selectedIndex, this.filteredSessions.length);
 	}
 
 	private setConfirmingDeletePath(path: string | null): void {
 		this.confirmingDeletePath = path;
+		this.invalidate();
 		this.onDeleteConfirmationChange?.(path);
 	}
 
 	private startDeleteConfirmationForSelectedSession(): void {
 		const selected = this.filteredSessions[this.selectedIndex];
-		if (!selected) return;
-
-		// Prevent deleting current session
-		if (this.isCurrentSessionPath(selected.session.path)) {
-			this.onError?.("Cannot delete the currently active session");
-			return;
-		}
-
-		this.setConfirmingDeletePath(selected.session.path);
+		if (selected && this.canDelete(selected.path)) this.setConfirmingDeletePath(selected.path);
 	}
 
-	private isCurrentSessionPath(path: string): boolean {
-		if (!this.currentSessionCanonicalPath) return false;
-		return (canonicalizePath(path) ?? path) === this.currentSessionCanonicalPath;
+	private canDelete(path: string): boolean {
+		// A symlink may have changed since the last render or even since the prompt opened.
+		if (!this.currentSessionFilePath) return true;
+		const target = canonicalizePath(path);
+		if (target !== this.currentSessionCanonicalPath && target !== canonicalizePath(this.currentSessionFilePath)) return true;
+		this.onError?.("Cannot delete the currently active session");
+		return false;
 	}
 
 	invalidate(): void {
@@ -469,16 +450,15 @@ class SessionList implements Component, Focusable {
 		// Calculate visible range with scrolling
 		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredSessions.length, this.maxVisible);
 
-		// Render visible sessions (one line each with tree structure)
+		const now = Date.now();
+		const home = this.showCwd || this.showPath ? os.homedir() : "";
 		for (let i = startIndex; i < endIndex; i++) {
-			const node = this.filteredSessions[i]!;
-			const session = node.session;
+			const session = this.filteredSessions[i]!;
 			const isSelected = i === this.selectedIndex;
 			const isConfirmingDelete = session.path === this.confirmingDeletePath;
-			const isCurrent = this.isCurrentSessionPath(session.path);
-
-			// Build tree prefix
-			const prefix = this.buildTreePrefix(node);
+			const isCurrent =
+				this.currentSessionCanonicalPath && getDisplayPaths(session, this.treePaths).path === this.currentSessionCanonicalPath;
+			const prefix = this.treePrefixes[i] ?? "";
 
 			// Session display text (name or first message)
 			const hasName = !!session.name;
@@ -486,14 +466,14 @@ class SessionList implements Component, Focusable {
 			const normalizedMessage = displayText.replace(/[\x00-\x1f\x7f]/g, " ").trim();
 
 			// Right side: message count and age
-			const age = formatSessionDate(session.modified);
+			const age = formatSessionDate(session.modified, now);
 			const msgCount = String(session.messageCount);
 			let rightPart = `${msgCount} ${age}`;
 			if (this.showCwd && session.cwd) {
-				rightPart = `${shortenPath(session.cwd)} ${rightPart}`;
+				rightPart = `${shortenPath(session.cwd, home)} ${rightPart}`;
 			}
 			if (this.showPath) {
-				rightPart = `${shortenPath(session.path)} ${rightPart}`;
+				rightPart = `${shortenPath(session.path, home)} ${rightPart}`;
 			}
 
 			// Cursor
@@ -543,16 +523,6 @@ class SessionList implements Component, Focusable {
 		return lines;
 	}
 
-	private buildTreePrefix(node: FlatSessionNode): string {
-		if (node.depth === 0) {
-			return "";
-		}
-
-		const parts = node.ancestorContinues.map((continues) => (continues ? "│  " : "   "));
-		const branch = node.isLast ? "└─ " : "├─ ";
-		return parts.join("") + branch;
-	}
-
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
 
@@ -561,7 +531,7 @@ class SessionList implements Component, Focusable {
 			if (kb.matches(keyData, "tui.select.confirm")) {
 				const pathToDelete = this.confirmingDeletePath;
 				this.setConfirmingDeletePath(null);
-				void this.onDeleteSession?.(pathToDelete);
+				if (this.canDelete(pathToDelete)) void this.onDeleteSession?.(pathToDelete);
 				return;
 			}
 			if (kb.matches(keyData, "tui.select.cancel")) {
@@ -573,9 +543,7 @@ class SessionList implements Component, Focusable {
 		}
 
 		if (kb.matches(keyData, "tui.input.tab")) {
-			if (this.onToggleScope) {
-				this.onToggleScope();
-			}
+			this.onToggleScope?.();
 			return;
 		}
 
@@ -592,6 +560,7 @@ class SessionList implements Component, Focusable {
 		// Ctrl+P: toggle path display
 		if (kb.matches(keyData, "app.session.togglePath")) {
 			this.showPath = !this.showPath;
+			this.invalidate();
 			this.onTogglePath?.(this.showPath);
 			return;
 		}
@@ -605,65 +574,42 @@ class SessionList implements Component, Focusable {
 		// Rename selected session
 		if (kb.matches(keyData, "app.session.rename")) {
 			const selected = this.filteredSessions[this.selectedIndex];
-			if (selected) {
-				this.onRenameSession?.(selected.session.path);
-			}
+			if (selected) this.onRenameSession?.(selected.path);
 			return;
 		}
 
 		// Ctrl+Backspace: non-invasive convenience alias for delete
 		// Only triggers deletion when the query is empty; otherwise it is forwarded to the input
 		if (kb.matches(keyData, "app.session.deleteNoninvasive")) {
-			if (this.searchInput.getValue().length > 0) {
-				this.searchInput.handleInput(keyData);
+			if (!this.searchInput.getValue()) {
+				this.startDeleteConfirmationForSelectedSession();
+			} else if (handleSearchInput(this.searchInput, keyData)) {
 				this.filterSessions(this.searchInput.getValue());
-				return;
+				this.invalidate();
 			}
-
-			this.startDeleteConfirmationForSelectedSession();
 			return;
 		}
 
 		this.selectionTouched = true;
-		// Up arrow / Page up: this list clamps at both ends instead of wrapping.
+		const length = this.filteredSessions.length;
 		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = stepIndex(this.selectedIndex, this.filteredSessions.length, -1, { edge: "clamp" });
-			this.invalidate();
-		}
-		// Down arrow
-		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = stepIndex(this.selectedIndex, this.filteredSessions.length, 1, { edge: "clamp" });
-			this.invalidate();
-		}
-		// Page up - jump up by maxVisible items
-		else if (kb.matches(keyData, "tui.select.pageUp")) {
-			this.selectedIndex = pageIndex(this.selectedIndex, this.filteredSessions.length, -1, this.maxVisible);
-			this.invalidate();
-		}
-		// Page down - jump down by maxVisible items
-		else if (kb.matches(keyData, "tui.select.pageDown")) {
-			this.selectedIndex = pageIndex(this.selectedIndex, this.filteredSessions.length, 1, this.maxVisible);
-			this.invalidate();
-		}
-		// Enter
-		else if (kb.matches(keyData, "tui.select.confirm")) {
-			const selected = this.filteredSessions[this.selectedIndex];
-			if (selected && this.onSelect) {
-				this.onSelect(selected.session.path);
-			}
-		}
-		// Escape - cancel
-		else if (kb.matches(keyData, "tui.select.cancel")) {
-			if (this.onCancel) {
-				this.onCancel();
-			}
-		}
-		// Pass everything else to search input
-		else {
-			this.searchInput.handleInput(keyData);
+			this.selectedIndex = stepIndex(this.selectedIndex, length, -1, { edge: "clamp" });
+		} else if (kb.matches(keyData, "tui.select.down")) {
+			this.selectedIndex = stepIndex(this.selectedIndex, length, 1, { edge: "clamp" });
+		} else if (kb.matches(keyData, "tui.select.pageUp")) {
+			this.selectedIndex = pageIndex(this.selectedIndex, length, -1, this.maxVisible);
+		} else if (kb.matches(keyData, "tui.select.pageDown")) {
+			this.selectedIndex = pageIndex(this.selectedIndex, length, 1, this.maxVisible);
+		} else if (kb.matches(keyData, "tui.select.confirm")) {
+			this.selectSession();
+			return;
+		} else if (kb.matches(keyData, "tui.select.cancel")) {
+			this.onCancel?.();
+			return;
+		} else if (handleSearchInput(this.searchInput, keyData)) {
 			this.filterSessions(this.searchInput.getValue());
-			this.invalidate();
 		}
+		this.invalidate();
 	}
 }
 

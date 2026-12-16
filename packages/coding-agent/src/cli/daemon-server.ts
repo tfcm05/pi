@@ -5,7 +5,7 @@
  * so a request can finish without ending the worker. Loaded only when
  * PI_DAEMON_WORKER is truthy; the addon is opened here, not at import time.
  */
-import { createHook } from "node:async_hooks";
+import { createHook, executionAsyncId } from "node:async_hooks";
 import { Console } from "node:console";
 import { hash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -423,11 +423,10 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 	const timers = new Set<number>();
 	// A destroy hook also makes Node track promise lifetimes. Only pay that
 	// cost while a timer actually needs tracking.
-	const destroyHook = createHook({
-		destroy(id) {
-			if (timers.delete(id) && timers.size === 0) destroyHook.disable();
-		},
-	});
+	function forgetTimer(id: number): void {
+		if (timers.delete(id) && !timers.size) destroyHook.disable();
+	}
+	const destroyHook = createHook({ destroy: forgetTimer });
 	const timerHook = createHook({
 		init(id, type) {
 			if (type !== "Timeout" && type !== "Immediate") return;
@@ -528,6 +527,14 @@ export async function runDaemonWorker(options: RunDaemonWorkerOptions): Promise<
 			} finally {
 				watching = false;
 				try {
+					// A TTY flush can finish before Node reports fired or cancelled timers
+					// destroyed. Yield once, excluding only our own immediate from tracking.
+					if (timers.size) {
+						const barrierId = await new Promise<number>((resolve) => {
+							setImmediate(() => resolve(executionAsyncId()));
+						});
+						forgetTimer(barrierId);
+					}
 					await flushCliStdio();
 				} catch {
 					stopping = true;

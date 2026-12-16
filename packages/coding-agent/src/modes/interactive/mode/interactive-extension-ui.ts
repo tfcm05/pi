@@ -4,8 +4,15 @@
  */
 
 import { Container, Spacer, Text, markAlwaysDirty } from "pi-tui";
-import type { Component, OverlayHandle, OverlayOptions, TUI } from "pi-tui";
-import type { EditorFactory, ExtensionUIContext, ExtensionUIDialogOptions, ExtensionWidgetOptions, ProjectTrustContext } from "../../../core/extensions/index.ts";
+import type { AutocompleteProvider, Component, OverlayHandle, OverlayOptions, TUI } from "pi-tui";
+import type {
+	AutocompleteProviderFactory,
+	EditorFactory,
+	ExtensionUIContext,
+	ExtensionUIDialogOptions,
+	ExtensionWidgetOptions,
+	ProjectTrustContext,
+} from "../../../core/extensions/index.ts";
 import {
 	type MissingSessionCwdChoice,
 	MissingSessionCwdError,
@@ -324,6 +331,44 @@ export function createProjectTrustContext(host: InteractiveExtensionUiHost, cwd:
 	};
 }
 
+// Only the editor sees the union of trigger characters. The next factory must receive
+// the original provider, including its own triggers, prototype and private state.
+const autocompleteSources = new WeakMap<AutocompleteProvider, AutocompleteProvider>();
+
+export function setupAutocompleteProvider(host: InteractiveExtensionUiHost, append?: AutocompleteProviderFactory): void {
+	const wrappers = host.autocompleteProviderWrappers;
+	// The first registration can follow a session switch. Explicit command, skill and
+	// fd refreshes also need a fresh snapshot and a replay in registration order.
+	const previous = append && wrappers.length ? host.autocompleteProvider : undefined;
+	let provider = previous ? (autocompleteSources.get(previous) ?? previous) : host.createBaseAutocompleteProvider();
+	const triggers = new Set(previous?.triggerCharacters);
+	let ownTriggers: string[] | undefined;
+	for (const wrap of append ? [append] : wrappers) {
+		provider = wrap(provider);
+		ownTriggers = provider.triggerCharacters;
+		for (const character of ownTriggers ?? []) triggers.add(character);
+	}
+
+	// Pass through unchanged when the outer provider already advertises all triggers.
+	const merged = [...triggers];
+	if (merged.length && (merged.length !== ownTriggers?.length || merged.some((char, i) => char !== ownTriggers[i]))) {
+		const source = provider;
+		provider = {
+			triggerCharacters: merged,
+			getSuggestions: (...args) => source.getSuggestions(...args),
+			applyCompletion: (...args) => source.applyCompletion(...args),
+			shouldTriggerFileCompletion: source.shouldTriggerFileCompletion?.bind(source),
+		};
+		autocompleteSources.set(provider, source);
+	}
+
+	// A factory that throws during registration must not poison future refreshes.
+	if (append) wrappers.push(append);
+	host.autocompleteProvider = provider;
+	host.defaultEditor.setAutocompleteProvider(provider);
+	if (host.editor !== host.defaultEditor) host.editor.setAutocompleteProvider?.(provider);
+}
+
 export function createExtensionUIContext(host: InteractiveExtensionUiHost): ExtensionUIContext {
 	return {
 		select: (title, options, opts) => showExtensionSelector(host, title, options, opts),
@@ -350,10 +395,7 @@ export function createExtensionUIContext(host: InteractiveExtensionUiHost): Exte
 		setEditorText: (text) => host.editor.setText(text),
 		getEditorText: () => host.editor.getExpandedText?.() ?? host.editor.getText(),
 		editor: (title, prefill) => showExtensionEditor(host, title, prefill),
-		addAutocompleteProvider: (factory) => {
-			host.autocompleteProviderWrappers.push(factory);
-			host.setupAutocompleteProvider();
-		},
+		addAutocompleteProvider: (factory) => setupAutocompleteProvider(host, factory),
 		setEditorComponent: (factory) => setCustomEditorComponent(host, factory),
 		getEditorComponent: () => host.editorComponentFactory,
 		get theme() {

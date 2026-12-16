@@ -11,6 +11,7 @@ import {
 	Text,
 } from "pi-tui";
 import { getSelectListTheme, theme } from "../../../../ui-kit/theme/theme.ts";
+import { handleSearchInput } from "./search-input.ts";
 
 const SUBMENU_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	minPrimaryColumnWidth: 12,
@@ -118,23 +119,19 @@ export class SelectSubmenu extends Container {
 	}
 
 	handleInput(data: string): void {
-		if (this.searchInput) {
-			const kb = getKeybindings();
-			const isNav =
-				kb.matches(data, "tui.select.up") ||
-				kb.matches(data, "tui.select.down") ||
-				kb.matches(data, "tui.select.pageUp") ||
-				kb.matches(data, "tui.select.pageDown") ||
-				kb.matches(data, "tui.select.confirm") ||
-				kb.matches(data, "tui.select.cancel");
-			if (isNav) {
-				this.selectList.handleInput(data);
-			} else {
-				this.searchInput.handleInput(data);
-				this.applyFilter(this.searchInput.getValue());
-			}
-		} else {
+		const kb = getKeybindings();
+		if (
+			!this.searchInput ||
+			kb.matches(data, "tui.select.up") ||
+			kb.matches(data, "tui.select.down") ||
+			kb.matches(data, "tui.select.pageUp") ||
+			kb.matches(data, "tui.select.pageDown") ||
+			kb.matches(data, "tui.select.confirm") ||
+			kb.matches(data, "tui.select.cancel")
+		) {
 			this.selectList.handleInput(data);
+		} else if (handleSearchInput(this.searchInput, data)) {
+			this.applyFilter(this.searchInput.getValue());
 		}
 	}
 }

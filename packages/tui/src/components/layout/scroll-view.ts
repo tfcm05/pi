@@ -1,6 +1,6 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../../render/layout-node.ts";
 import { renderLayoutDocument } from "../../render/layout.ts";
-import { markViewportDirty } from "../../render/render-context.ts";
+import { markCompositeDirty } from "../../render/render-context.ts";
 import { type Component, Container } from "../../tui.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -180,7 +180,7 @@ export class ScrollView extends Container {
 
 	private emitScroll(notify: boolean): void {
 		if (notify) this.markScrollbarActivity();
-		markViewportDirty(this);
+		markCompositeDirty(this);
 		this.requestRenderCallback?.();
 		if (!notify) return;
 		const top = this.currentScrollTop;
@@ -274,6 +274,13 @@ export class ScrollView extends Container {
 	}
 
 	[LAYOUT_NODE](): ScrollLayoutNode {
-		return { type: "scroll", component: this.child, state: this };
+		return {
+			type: "scroll",
+			component: this.child,
+			state: this,
+			shiftAnchor: (rows) => {
+				this.currentScrollTop += rows;
+			},
+		};
 	}
 }

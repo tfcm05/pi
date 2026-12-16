@@ -1,11 +1,11 @@
 import type { Marked, Token, TokenizerExtension, Tokens } from "marked";
 import { createMarkdownParser } from "../../markdown-parser.ts";
 import { ensureLatexLoaded, getRenderLatex } from "../../render/latex.lazy.ts";
-import { getRenderingContext, markComponentDirty } from "../../render/render-context.ts";
+import { getRenderingContext, markComponentDirty, requestComponentRender } from "../../render/render-context.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../../terminal/terminal-image.ts";
 import { applyBackgroundToLine } from "../../text/truncate.ts";
-import { visibleWidth } from "../../text/width.ts";
-import { flattenLines, wrapTextWithWidths } from "../../text/wrap.ts";
+import { detachText, visibleWidth } from "../../text/width.ts";
+import { type CachedWrap, flattenLines, wrapCachedText } from "../../text/wrap.ts";
 import type { Component } from "../../tui.ts";
 import { BlockTokenCache } from "./markdown-block-cache.ts";
 
@@ -168,6 +168,38 @@ function trimPartialClosingFences(tokens: readonly Token[]): void {
 	token.text = token.text.slice(0, -lastLine.length).replace(/\n$/, "");
 }
 
+// Only accept isolated plain lines and unindented triple fences. Search for the closing
+// marker before looking for paragraph breaks: blank lines in code are literal. Anything
+// ambiguous (including a marker inside a string) sends the entire document to Marked.
+function lexSimpleBlocks(source: string): Token[] | undefined {
+	const tokens: Token[] = [];
+	while (source) {
+		if (source.startsWith("```") || source.startsWith("~~~")) {
+			const open = /^(```|~~~)([\w.+#-]*)(?:\n|$)/.exec(source);
+			if (!open) return undefined;
+			const end = source.indexOf(open[1], open[0].length);
+			if (end >= 0 && source[end - 1] !== "\n") return undefined;
+			const raw = end < 0 ? source : source.slice(0, end + 3);
+			if (raw.includes("\r")) return undefined;
+			const text = source.slice(open[0].length, end < 0 ? source.length : end).replace(/\n$/, "");
+			tokens.push({ type: "code", raw, text, lang: open[2] });
+			if (end < 0) trimPartialClosingFences(tokens);
+			source = source.slice(raw.length);
+		} else {
+			const end = source.indexOf("\n\n");
+			const text = end < 0 ? source : source.slice(0, end);
+			if (!text || /^[\s#>+-]|^\d{1,9}[.)]|[\r\n\\`*_~$<\[&@]|:\/\/|www\./i.test(text)) return undefined;
+			tokens.push({ type: "text", raw: text, text });
+			source = source.slice(text.length);
+		}
+		if (!source) break;
+		if (!source.startsWith("\n\n")) return undefined;
+		tokens.push({ type: "space", raw: "\n\n" });
+		source = source.slice(2);
+	}
+	return tokens;
+}
+
 // An unclosed comment runs past the end of an HTML block, as in CommonMark, so streaming comments stay hidden.
 const HTML_COMMENT_REGEX = /<!--[\s\S]*?(?:-->|$)/g;
 
@@ -176,6 +208,7 @@ function stripHtmlComments(html: string): string {
 }
 
 let markdownParser: Marked | undefined;
+let inlineMathParser: Marked | undefined;
 let displayMathParser: Marked | undefined;
 
 /**
@@ -239,12 +272,14 @@ interface InlineStyleContext {
 }
 
 interface MarkdownCache {
-	blocks: BlockTokenCache;
-	wraps: Array<{ text: string; width: number; result: ReturnType<typeof wrapTextWithWidths> }>;
+	blocks?: BlockTokenCache;
+	wraps: CachedWrap[];
+	nested: CachedWrap[];
 }
 
 interface RenderFrame {
-	wrap: typeof wrapTextWithWidths;
+	sourceLength: number;
+	wrap: (line: string, width: number) => CachedWrap;
 	highlights?: Map<string, string[]>;
 }
 
@@ -261,6 +296,7 @@ export class Markdown implements Component {
 	private cache?: WeakRef<MarkdownCache>;
 	private highlightedCode?: Map<string, string[]>;
 	private highlightedGeneration = -1;
+	private waitingForLatex = false;
 
 	constructor(
 		text: string,
@@ -276,9 +312,6 @@ export class Markdown implements Component {
 		this.theme = theme;
 		this.defaultTextStyle = defaultTextStyle;
 		this.options = options ? { ...options } : {};
-		if (this.options.renderLatex !== false) {
-			void ensureLatexLoaded(() => this.invalidate());
-		}
 	}
 
 	setText(text: string): void {
@@ -289,6 +322,22 @@ export class Markdown implements Component {
 
 	invalidate(): void {
 		markComponentDirty(this);
+	}
+
+	private renderMath(token: LatexToken): string {
+		const display = token.type === "latexBlock";
+		const raw = display ? token.raw.trim() : token.raw;
+		if (token.pending || this.options.renderLatex === false) return raw;
+		const latex = getRenderLatex();
+		if (latex) return latex(token.text, { display }) ?? raw;
+		if (!this.waitingForLatex) {
+			this.waitingForLatex = true;
+			void ensureLatexLoaded(() => {
+				this.invalidate();
+				requestComponentRender(this);
+			});
+		}
+		return raw;
 	}
 
 	render(width: number): string[] {
@@ -308,30 +357,43 @@ export class Markdown implements Component {
 		this.defaultStylePrefix = undefined;
 		let cache = this.cache?.deref();
 		if (!cache) {
-			cache = { blocks: new BlockTokenCache(), wraps: [] };
+			cache = { wraps: [], nested: [] };
 			this.cache = new WeakRef(cache);
 		}
 
-		// Marked scans the remaining document for block extension starts at each paragraph.
-		// Skip that lookahead unless display math can occur, even for text with inline math.
-		const parser =
-			text.includes("$$") || text.includes("\\[")
-				? (displayMathParser ??= createMarkdownParser([BLOCK_LATEX, INLINE_LATEX]))
-				: (markdownParser ??= createMarkdownParser([INLINE_LATEX]));
-		const tokens = cache.blocks.lex(text.replace(/\t/g, "   "), parser, trimPartialClosingFences);
-		const { wraps } = cache;
+		const source = text.replace(/\t/g, "   ");
+		let tokens = lexSimpleBlocks(source);
+		if (tokens) {
+			cache.blocks = undefined;
+		} else {
+			// Marked asks each extension to scan the remaining input at every token.
+			// Avoid quadratic lookahead in long paragraphs without math delimiters.
+			let parser: Marked;
+			if (source.includes("$$") || source.includes("\\[")) {
+				parser = displayMathParser ??= createMarkdownParser([BLOCK_LATEX, INLINE_LATEX]);
+			} else if (source.includes("$") || source.includes("\\(")) {
+				parser = inlineMathParser ??= createMarkdownParser([INLINE_LATEX]);
+			} else {
+				parser = markdownParser ??= createMarkdownParser([]);
+			}
+			tokens = (cache.blocks ??= new BlockTokenCache()).lex(source, parser, trimPartialClosingFences);
+		}
+
+		// Adding a table cell or list item must not shift every outer row in the cache.
+		const { wraps, nested } = cache;
 		let cursor = 0;
+		let nestedCursor = 0;
+		const wrap = (entries: CachedWrap[], index: number, line: string, columns: number): CachedWrap => {
+			// Compare the styled input: transforms and theme callbacks may change between frames.
+			const previous = entries[index];
+			if (previous?.width === columns && previous.text === line) return previous;
+			const result = wrapCachedText(line, columns, source.length, previous);
+			entries[index] = result;
+			return result;
+		};
 		const frame: RenderFrame = {
-			// Compare the actual styled input, not raw Markdown. Transforms, theme callbacks,
-			// syntax highlighting and terminal capabilities can all change between renders.
-			wrap(line, columns) {
-				const index = cursor++;
-				const hit = wraps[index];
-				if (hit?.width === columns && hit.text === line) return hit.result;
-				const result = wrapTextWithWidths(line, columns);
-				wraps[index] = { text: line, width: columns, result };
-				return result;
-			},
+			sourceLength: source.length,
+			wrap: (line, columns) => wrap(nested, nestedCursor++, line, columns),
 		};
 
 		const margin = " ".repeat(this.paddingX);
@@ -344,7 +406,7 @@ export class Markdown implements Component {
 					lines.push(line);
 					continue;
 				}
-				const wrapped = frame.wrap(line, contentWidth);
+				const wrapped = wrap(wraps, cursor++, line, contentWidth);
 				for (let j = 0; j < wrapped.lines.length; j++) {
 					const padded = margin + wrapped.lines[j] + margin;
 					lines.push(
@@ -356,6 +418,7 @@ export class Markdown implements Component {
 			}
 		}
 		wraps.length = cursor;
+		nested.length = nestedCursor;
 		this.highlightedCode = frame.highlights;
 
 		const padding: string[] = [];
@@ -447,17 +510,11 @@ export class Markdown implements Component {
 			}
 
 			case "text":
-				lines.push(this.renderInlineTokens([token], styleContext));
+				lines.push(this.renderInlineTokens(token.tokens?.length ? token.tokens : [token], styleContext));
 				break;
 
 			case "latexBlock": {
-				const latexToken = token as LatexToken;
-				const latex = getRenderLatex();
-				const rendered =
-					!latexToken.pending && this.options.renderLatex !== false && latex
-						? (latex(latexToken.text, { display: true }) ?? latexToken.raw.trim())
-						: latexToken.raw.trim();
-				for (const line of rendered.split("\n")) {
+				for (const line of this.renderMath(token as LatexToken).split("\n")) {
 					lines.push(this.applyDefaultStyle(line));
 				}
 				if (nextTokenType && nextTokenType !== "space") {
@@ -473,7 +530,9 @@ export class Markdown implements Component {
 					const key = `${token.lang ?? ""}\0${token.text}`;
 					const highlights = (frame.highlights ??= new Map<string, string[]>());
 					const highlighted =
-						highlights.get(key) ?? this.highlightedCode?.get(key) ?? this.theme.highlightCode(token.text, token.lang);
+						highlights.get(key) ??
+						this.highlightedCode?.get(key) ??
+						this.theme.highlightCode(detachText(token.text, frame.sourceLength), token.lang);
 					highlights.set(key, highlighted);
 					for (const hlLine of highlighted) {
 						lines.push(`${indent}${hlLine}`);
@@ -577,6 +636,10 @@ export class Markdown implements Component {
 	}
 
 	private renderInlineTokens(tokens: Token[], styleContext?: InlineStyleContext): string {
+		if (!styleContext && !this.defaultTextStyle && tokens.length === 1) {
+			const [only] = tokens;
+			if (only.type === "text" && !only.tokens?.length) return only.text;
+		}
 		let result = "";
 		const resolvedStyleContext = styleContext ?? this.getDefaultInlineStyleContext();
 		const { applyText, stylePrefix } = resolvedStyleContext;
@@ -586,16 +649,9 @@ export class Markdown implements Component {
 
 		for (const token of tokens) {
 			switch (token.type) {
-				case "latex": {
-					const latexToken = token as LatexToken;
-					const latex = getRenderLatex();
-					const rendered =
-						!latexToken.pending && this.options.renderLatex !== false && latex
-							? (latex(latexToken.text) ?? latexToken.raw)
-							: latexToken.raw;
-					result += applyTextWithNewlines(rendered);
+				case "latex":
+					result += applyTextWithNewlines(this.renderMath(token as LatexToken));
 					break;
-				}
 
 				case "escape":
 					result += applyTextWithNewlines(this.options.preserveBackslashEscapes ? token.raw : token.text);
@@ -685,16 +741,6 @@ export class Markdown implements Component {
 		return result;
 	}
 
-	private getOrderedListMarker(item: Tokens.ListItem): string | undefined {
-		const match = /^(?: {0,3})(\d{1,9}[.)])[ \t]+/.exec(item.raw);
-		return match ? `${match[1]} ` : undefined;
-	}
-
-	private getUnorderedListMarker(item: Tokens.ListItem): string | undefined {
-		const match = /^(?: {0,3})([-+*])(?:[ \t]+|(?=\r?\n|$))/.exec(item.raw);
-		return match ? `${match[1]} ` : undefined;
-	}
-
 	/**
 	 * Render a list with proper nesting support
 	 */
@@ -707,23 +753,18 @@ export class Markdown implements Component {
 	): string[] {
 		const lines: string[] = [];
 		const indent = "    ".repeat(depth);
-		// Use the list's start property (defaults to 1 for ordered lists)
+		const markerPattern = token.ordered ? /^ {0,3}(\d{1,9}[.)])[ \t]+/ : /^ {0,3}([-+*])(?:[ \t]+|(?=\r?\n|$))/;
 		const startNumber = typeof token.start === "number" ? token.start : 1;
 
 		for (let i = 0; i < token.items.length; i++) {
 			const item = token.items[i];
 			const isLastItem = i === token.items.length - 1;
-			const bullet = token.ordered
-				? this.options.preserveOrderedListMarkers
-					? (this.getOrderedListMarker(item) ?? `${startNumber + i}. `)
-					: `${startNumber + i}. `
-				: this.options.preserveOrderedListMarkers
-					? (this.getUnorderedListMarker(item) ?? "- ")
-					: "- ";
-			const taskMarker = item.task ? `[${item.checked ? "x" : " "}] ` : "";
-			const marker = bullet + taskMarker;
+			const raw = this.options.preserveOrderedListMarkers ? markerPattern.exec(item.raw)?.[1] : undefined;
+			const bullet = raw ?? (token.ordered ? `${startNumber + i}.` : "-");
+			const marker = item.task ? `${bullet} [${item.checked ? "x" : " "}] ` : `${bullet} `;
 			const firstPrefix = indent + this.theme.listBullet(marker);
-			const continuationPrefix = indent + " ".repeat(visibleWidth(marker));
+			// Source markers are ASCII. Only the themed prefix needs a column measurement.
+			const continuationPrefix = " ".repeat(indent.length + marker.length);
 			const itemWidth = Math.max(1, width - visibleWidth(firstPrefix));
 			let renderedAnyLine = false;
 

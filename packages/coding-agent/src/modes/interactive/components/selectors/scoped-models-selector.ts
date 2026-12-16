@@ -1,12 +1,9 @@
 import type { Model } from "pi-ai";
 import {
-	centeredVisibleRange,
 	clampIndex,
-	Container,
-	type Focusable,
 	fuzzyFilter,
 	getKeybindings,
-	Input,
+	type Input,
 	Key,
 	matchesKey,
 	Spacer,
@@ -17,6 +14,8 @@ import { getDistinctModelName, getModelSearchText } from "../../view/model-searc
 import { theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyDisplayText } from "../../../../ui-kit/keybinding-hints.ts";
+import { handleSearchInput, SearchSelector } from "./search-input.ts";
+import { SelectorRows } from "./selector-rows.ts";
 
 interface ModelItem {
 	fullId: string;
@@ -42,7 +41,7 @@ export interface ModelsCallbacks {
  * Component for enabling/disabling models for Ctrl+P cycling.
  * Changes are session-only until explicitly persisted with Ctrl+S.
  */
-export class ScopedModelsSelectorComponent extends Container implements Focusable {
+export class ScopedModelsSelectorComponent extends SearchSelector {
 	private modelsById: Map<string, Model<any>> = new Map();
 	private allIds: string[] = [];
 	// null enables everything. Explicit lists are owned here and copied at the callback boundary.
@@ -50,21 +49,10 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 	private items: ModelItem[] = [];
 	private filteredItems: ModelItem[] = [];
 	private selectedIndex = 0;
-	private searchInput: Input;
-
-	// Focusable implementation - propagate to searchInput for IME cursor positioning
-	private _focused = false;
-	get focused(): boolean {
-		return this._focused;
-	}
-	set focused(value: boolean) {
-		this._focused = value;
-		this.searchInput.focused = value;
-	}
-	private listContainer: Container;
+	private filteredQuery = "";
+	private readonly rows = new SelectorRows(8);
 	private footerText: Text;
 	private callbacks: ModelsCallbacks;
-	private maxVisible = 8;
 	private isDirty = false;
 	private refreshStatusText?: Text;
 
@@ -82,13 +70,10 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 		this.addChild(new Spacer(1));
 
 		// Search input
-		this.searchInput = new Input();
 		this.addChild(this.searchInput);
 		this.addChild(new Spacer(1));
 
-		// List container
-		this.listContainer = new Container();
-		this.addChild(this.listContainer);
+		this.addChild(this.rows);
 
 		// Footer hint
 		this.addChild(new Spacer(1));
@@ -165,6 +150,7 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 
 	private filterItems(selectedId?: string): void {
 		const query = this.searchInput.getValue();
+		this.filteredQuery = query;
 		this.filteredItems = query
 			? fuzzyFilter(this.items, query, (item) => (item.model ? getModelSearchText(item.model) : item.fullId))
 			: this.items;
@@ -197,17 +183,11 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 	}
 
 	private updateList(): void {
-		this.listContainer.clear();
-
-		if (this.filteredItems.length === 0) {
-			this.listContainer.addChild(new Text(theme.fg("muted", "  No matching models"), 0, 0));
-			return;
-		}
-
-		const { startIndex, endIndex } = centeredVisibleRange(this.selectedIndex, this.filteredItems.length, this.maxVisible);
-		for (let i = startIndex; i < endIndex; i++) {
-			const item = this.filteredItems[i]!;
-			const isSelected = i === this.selectedIndex;
+		const selected = this.filteredItems[this.selectedIndex];
+		const footer = selected
+			? [null, theme.fg("muted", `  ${selected.model ? `Model Name: ${selected.model.name}` : "Model unavailable"}`)]
+			: [theme.fg("muted", "  No matching models")];
+		this.rows.update(this.filteredItems, this.selectedIndex, footer, (item, isSelected) => {
 			const prefix = isSelected ? theme.fg("accent", "→ ") : "  ";
 			const id = item.model?.id ?? item.fullId;
 			const styledId = item.model ? id : theme.strikethrough(id);
@@ -216,21 +196,8 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 			const nameText = name ? theme.fg("muted", ` (${name})`) : "";
 			const providerBadge = theme.fg("muted", item.model ? ` [${item.model.provider}]` : " [unavailable]");
 			const status = item.model && item.enabled ? theme.fg("accent", "✓ ") : "  ";
-			this.listContainer.addChild(new Text(`${prefix}${status}${modelText}${nameText}${providerBadge}`, 0, 0));
-		}
-
-		// Add scroll indicator if needed
-		if (startIndex > 0 || endIndex < this.filteredItems.length) {
-			this.listContainer.addChild(
-				new Text(theme.fg("muted", `  (${this.selectedIndex + 1}/${this.filteredItems.length})`), 0, 0),
-			);
-		}
-
-		const selected = this.filteredItems[this.selectedIndex];
-		this.listContainer.addChild(new Spacer(1));
-		this.listContainer.addChild(
-			new Text(theme.fg("muted", `  ${selected.model ? `Model Name: ${selected.model.name}` : "Model unavailable"}`), 0, 0),
-		);
+			return `${prefix}${status}${modelText}${nameText}${providerBadge}`;
+		});
 	}
 
 	handleInput(data: string): void {
@@ -239,7 +206,7 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 		// Navigation
 		const up = kb.matches(data, "tui.select.up");
 		if (up || kb.matches(data, "tui.select.down")) {
-			if (this.filteredItems.length === 0) return;
+			if (this.filteredItems.length < 2) return;
 			this.selectedIndex = wrapStep(this.selectedIndex, this.filteredItems.length, up ? -1 : 1);
 			this.updateList();
 			return;
@@ -314,9 +281,7 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 			return;
 		}
 
-		// Pass everything else to search input
-		this.searchInput.handleInput(data);
-		this.filterItems();
+		if (handleSearchInput(this.searchInput, data, this.filteredQuery)) this.filterItems();
 	}
 
 	getSearchInput(): Input {

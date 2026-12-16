@@ -1,10 +1,7 @@
 import type { ThinkingLevel } from "pi-agent-core";
 import {
-	Container,
-	type Focusable,
 	fuzzyFilter,
 	getKeybindings,
-	Input,
 	type SelectItem,
 	SelectList,
 	type SelectListLayoutOptions,
@@ -14,6 +11,7 @@ import {
 import { getSelectListTheme, theme } from "../../../../ui-kit/theme/theme.ts";
 import { DynamicBorder } from "../chrome/dynamic-border.ts";
 import { keyDisplayText } from "../../../../ui-kit/keybinding-hints.ts";
+import { handleSearchInput, SearchSelector } from "./search-input.ts";
 
 const THINKING_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	minPrimaryColumnWidth: 12,
@@ -33,24 +31,13 @@ const LEVEL_DESCRIPTIONS: Record<ThinkingLevel, string> = {
 /**
  * Component that renders a thinking level selector with borders
  */
-export class ThinkingSelectorComponent extends Container implements Focusable {
-	private searchInput: Input;
+export class ThinkingSelectorComponent extends SearchSelector {
 	private selectList: SelectList;
 	private selectListChildIndex: number;
 	private allItems: SelectItem[];
 	private onSelect: (level: ThinkingLevel) => void;
 	private onCancel: () => void;
 	private onSelectAsDefault?: (level: ThinkingLevel) => void;
-	private _focused = false;
-
-	get focused(): boolean {
-		return this._focused;
-	}
-
-	set focused(value: boolean) {
-		this._focused = value;
-		this.searchInput.focused = value;
-	}
 
 	constructor(
 		currentLevel: ThinkingLevel,
@@ -80,7 +67,6 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 		this.addChild(new Text(`${keyDisplayText("app.thinking.cycle")} cycles thinking levels in-session`, 0, 0));
 		this.addChild(new Spacer(1));
 
-		this.searchInput = new Input();
 		this.searchInput.onSubmit = () => this.selectList.handleInput("\r");
 		this.addChild(this.searchInput);
 		this.addChild(new Spacer(1));
@@ -141,11 +127,9 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 			kb.matches(keyData, "tui.select.cancel");
 		if (isNav) {
 			this.selectList.handleInput(keyData);
-			return;
+		} else if (handleSearchInput(this.searchInput, keyData)) {
+			this.applyFilter(this.searchInput.getValue());
 		}
-
-		this.searchInput.handleInput(keyData);
-		this.applyFilter(this.searchInput.getValue());
 	}
 
 	getSelectList(): SelectList {

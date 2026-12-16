@@ -3,44 +3,30 @@
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
 
-import * as crypto from "node:crypto";
-import * as fs from "node:fs";
-import * as os from "node:os";
+import { spawn } from "node:child_process";
 import * as path from "node:path";
-
-
-import { type AssistantMessage, type Model } from "pi-ai";
-import type {
-	AutocompleteItem,
-	AutocompleteProvider,
-	MarkdownTheme,
-	SlashCommand,
-	TuiMainScreenRenderState,
-} from "pi-tui";
+import type { AssistantMessage } from "pi-ai";
 import * as TuiLayouts from "pi-tui";
 import {
+	type AutocompleteItem,
+	type AutocompleteProvider,
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
-	Spacer,
+	type MarkdownTheme,
 	setCapabilityOverrides,
 	setKeybindings,
+	type SlashCommand,
+	Spacer,
 	Text,
 	TranscriptContainer,
 	type TUI,
-	TuiAltScreen,
+	type TuiAltScreen,
 	TuiMainScreen,
+	type TuiMainScreenRenderState,
 } from "pi-tui";
-import chalk from "chalk";
-import { spawn } from "child_process";
-import { APP_NAME, APP_TITLE, getAgentDir, VERSION } from "../../../utils/storage/config.ts";
-import { type AgentSession } from "../../../session/agent/agent-session.ts";
-import { type AgentSessionRuntime } from "../../../session/agent/runtime.ts";
-
-
-
 import { takeUnnotifiedCrash } from "../../../core/extensions/host/crash-log.ts";
-
+import { extensionHostState } from "../../../core/extensions/host/registrations.ts";
 import type {
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -48,81 +34,40 @@ import type {
 	MarkdownTransformer,
 	WorkingIndicatorOptions,
 } from "../../../core/extensions/index.ts";
-import { FooterDataProvider } from "../../../shared/view/footer-data-provider.ts";
-
-import { type AppKeybinding, KeybindingsManager } from "../../../settings/keybindings.ts";
-
-
-
 import { DefaultPackageManager } from "../../../packages/package-manager.ts";
 import type { ResourceDiagnostic } from "../../../resources/resource-loader.ts";
-
-import type { SessionEntry } from "../../../shared/schema/session-entry.ts";
+import type { AgentSession } from "../../../session/agent/agent-session.ts";
+import type { AgentSessionRuntime } from "../../../session/agent/runtime.ts";
+import { type AppKeybinding, KeybindingsManager } from "../../../settings/keybindings.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../../settings/settings-manager.ts";
+import type { SessionEntry } from "../../../shared/schema/session-entry.ts";
+import { FooterDataProvider } from "../../../shared/view/footer-data-provider.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../../shared/view/slash-commands.ts";
 import type { SourceInfo } from "../../../shared/view/source-info.ts";
-
-
-
-
-
-
-import { parseGitUrl } from "../../../utils/git.ts";
-import { ensurePngTranscoder } from "../../../utils/image/image-convert.ts";
-import { loadSyntaxHighlight } from "../../../utils/lazy.ts";
-import { ensureTool } from "../../../utils/tools-manager.ts";
-import { createChatViewport } from "../view/chat-viewport.ts";
-
-import { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
-import { BashExecutionComponent } from "../components/messages/bash-execution.ts";
-
-
-import { CustomEditor } from "../components/editors/custom-editor.ts";
-
-
-
-
-
-
-import { FooterComponent } from "../components/chrome/footer.ts";
 import { formatKeyText, keyHint, keyText, rawKeyHint } from "../../../ui-kit/keybinding-hints.ts";
-
-import { createMermaidMarkdownTransformer } from "../components/render/mermaid.ts";
-
-
+import { getEditorTheme, getMarkdownTheme, onThemeChange, setRegisteredThemes, theme } from "../../../ui-kit/theme/theme.ts";
+import { parseGitUrl } from "../../../utils/git.ts";
+import { APP_NAME, APP_TITLE, getAgentDir, VERSION } from "../../../utils/storage/config.ts";
+import { ensureTool } from "../../../utils/tools-manager.ts";
+import { FooterComponent } from "../components/chrome/footer.ts";
 import { piLogoLines, piWordmark, supportsPiLogo } from "../components/chrome/pi-logo.ts";
-
-
-
-
 import { IdleStatus, type StatusIndicator } from "../components/chrome/status-indicator.ts";
-import { ThemedText } from "../components/render/themed-text.ts";
-
-import { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
-
-
-
-
-
-import { refreshModelCatalogs } from "../view/model-catalog-refresh.ts";
-import { getModelSearchText } from "../view/model-search.ts";
+import { CustomEditor } from "../components/editors/custom-editor.ts";
+import type { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
+import type { BashExecutionComponent } from "../components/messages/bash-execution.ts";
+import type { ToolExecutionComponent } from "../components/messages/tool-execution.ts";
+import { createMermaidMarkdownTransformer } from "../components/render/mermaid.ts";
+import type { ThemedText } from "../components/render/themed-text.ts";
 import { ProgramResumeReporter } from "../program-resume-reporter.ts";
 import { ProgramStatusReporter } from "../program-status-reporter.ts";
-import { StreamingContentCoalescer } from "../view/streaming-content-coalesce.ts";
-import {
-	DEFAULT_TRANSCRIPT_ROW_MEANS,
-	type TranscriptRowMeans,
-} from "../view/transcript-virtual-above.ts";
-import {
-	getEditorTheme,
-	getMarkdownTheme,
-	onThemeChange,
-	setRegisteredThemes,
-	theme,
-} from "../../../ui-kit/theme/theme.ts";
 import { InteractiveThemeController } from "../theme-controller.ts";
+import { createChatViewport } from "../view/chat-viewport.ts";
+import { refreshModelCatalogs } from "../view/model-catalog-refresh.ts";
+import { getModelSearchText } from "../view/model-search.ts";
+import { StreamingContentCoalescer } from "../view/streaming-content-coalesce.ts";
+import { DEFAULT_TRANSCRIPT_ROW_MEANS, type TranscriptRowMeans } from "../view/transcript-virtual-above.ts";
 import { createInteractiveTui, createInteractiveTuiReference } from "../view/tui-renderer.ts";
-
+import * as hostOps from "./interactive-controller.ts";
 import {
 	type ActiveEditor,
 	BuiltInHeader,
@@ -130,23 +75,18 @@ import {
 	type EditorSlotDialog,
 	type InteractiveModeOptions,
 	createFuzzyAutocompleteItems,
-	formatCrashExtensionHint,
 	formatLoginProviderCompletionDescription,
 	getLoginProviderCompletionOptions,
 	getLoginProviderSearchText,
 	getProgramResumeCommand,
 } from "./interactive-shared.ts";
-
-import * as hostOps from "./interactive-controller.ts";
 import * as uiHelpers from "./interactive-ui-helpers.ts";
 
-
 export { createInteractiveTui, createInteractiveTuiReference } from "../view/tui-renderer.ts";
-export type { InteractiveModeOptions } from "./interactive-shared.ts";
+export { stop as stopInteractiveMode } from "./interactive-controller.ts";
+export { formatCrashExtensionHint, type InteractiveModeOptions } from "./interactive-shared.ts";
 
-export { formatCrashExtensionHint } from "./interactive-shared.ts";
-
-/** Upper bound on how long the interactive loop waits for the terminal restore write. */
+/** Bound the wait for terminal restoration and extension cleanup. */
 const TERMINAL_RESTORE_GRACE_MS = 2000;
 type TerminalRestoreState = { restored: boolean; waiters: Array<() => void> };
 /**
@@ -246,7 +186,9 @@ export class InteractiveMode {
 	readonly mermaidMarkdownTransformer: MarkdownTransformer = createMermaidMarkdownTransformer({
 		getMode: () => this.settingsManager.getMermaidRenderingMode(),
 		theme,
-		onReady: () => this.ui?.requestRender(),
+		onReady: () => {
+			if (this.isInitialized) this.ui.invalidate();
+		},
 	});
 
 	// Skill commands: command name -> skill file path
@@ -469,25 +411,14 @@ export class InteractiveMode {
 		const modelCommand = slashCommands.find((command) => command.name === "model");
 		if (modelCommand) {
 			modelCommand.getArgumentCompletions = (prefix: string): AutocompleteItem[] | null => {
-				const models =
-					this.session.scopedModels.length > 0
-						? this.session.scopedModels.map((s) => s.model)
-						: this.session.modelRuntime.getAvailableSnapshot();
-
-				if (models.length === 0) return null;
-
-				// Create items with provider/id format
-				const items = models.map((m) => ({
-					id: m.id,
-					provider: m.provider,
-					name: m.name,
-					label: `${m.provider}/${m.id}`,
-				}));
-
-				return createFuzzyAutocompleteItems(items, prefix, getModelSearchText, (item) => ({
-					value: item.label,
-					label: item.id,
-					description: item.provider,
+				const scoped = this.session.scopedModels;
+				const models = scoped.length
+					? scoped.map(({ model }) => model)
+					: this.session.modelRuntime.getAvailableSnapshot().slice();
+				return createFuzzyAutocompleteItems(models, prefix, getModelSearchText, ({ id, provider }) => ({
+					value: `${provider}/${id}`,
+					label: id,
+					description: provider,
 				}));
 			};
 		}
@@ -519,62 +450,41 @@ export class InteractiveMode {
 			};
 		}
 
-		// Convert prompt templates to SlashCommand format for autocomplete
-		const templateCommands: SlashCommand[] = this.session.promptTemplates.map((cmd) => ({
-			name: cmd.name,
-			description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
-			...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
-		}));
-
-		// Convert extension commands to SlashCommand format
-		const builtinCommandNames = new Set(slashCommands.map((c) => c.name));
-		const extensionCommands: SlashCommand[] = this.session.extensionRunner
-			.getRegisteredCommands()
-			.filter((cmd) => !builtinCommandNames.has(cmd.name))
-			.map((cmd) => ({
+		const builtinNames = new Set(slashCommands.map((command) => command.name));
+		for (const cmd of this.session.promptTemplates) {
+			slashCommands.push({
+				name: cmd.name,
+				description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
+				...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
+			});
+		}
+		for (const cmd of this.session.extensionRunner.getRegisteredCommands()) {
+			if (builtinNames.has(cmd.name)) continue;
+			slashCommands.push({
 				name: cmd.invocationName,
 				description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
 				...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
 				getArgumentCompletions: cmd.getArgumentCompletions,
-			}));
+			});
+		}
 
-		// Build skill commands from session.skills (if enabled)
 		this.skillCommands.clear();
-		const skillCommandList: SlashCommand[] = [];
 		if (this.settingsManager.getEnableSkillCommands()) {
 			for (const skill of this.session.resourceLoader.getSkills().skills) {
 				const commandName = `skill:${skill.name}`;
 				this.skillCommands.set(commandName, skill.filePath);
-				skillCommandList.push({
+				slashCommands.push({
 					name: commandName,
 					description: this.prefixAutocompleteDescription(skill.description, skill.sourceInfo),
 				});
 			}
 		}
 
-		return new CombinedAutocompleteProvider(
-			[...slashCommands, ...templateCommands, ...extensionCommands, ...skillCommandList],
-			this.sessionManager.getCwd(),
-			this.fdPath,
-		);
+		return new CombinedAutocompleteProvider(slashCommands, this.sessionManager.getCwd(), this.fdPath);
 	}
 
 	setupAutocompleteProvider(): void {
-		let provider = this.createBaseAutocompleteProvider();
-		const triggerCharacters: string[] = [];
-		for (const wrapProvider of this.autocompleteProviderWrappers) {
-			provider = wrapProvider(provider);
-			triggerCharacters.push(...(provider.triggerCharacters ?? []));
-		}
-		if (triggerCharacters.length > 0) {
-			provider.triggerCharacters = [...new Set(triggerCharacters)];
-		}
-
-		this.autocompleteProvider = provider;
-		this.defaultEditor.setAutocompleteProvider(provider);
-		if (this.editor !== this.defaultEditor) {
-			this.editor.setAutocompleteProvider?.(provider);
-		}
+		hostOps.setupAutocompleteProvider(this);
 	}
 
 	mountInteractiveTui(tui: TuiMainScreen | TuiAltScreen, components: readonly Component[]): void {
@@ -597,11 +507,8 @@ export class InteractiveMode {
 		}
 		this.ui.stop({ preserveScreen: this.renderer.mode === "fullscreen" });
 	}
-	/**
-	 * Called once the terminal restore sequences have been written. shutdown() runs
-	 * detached from the key handlers that start it, so the interactive loop waits on
-	 * this to keep a daemon worker from swapping stdio before the write lands.
-	 */
+
+	/** Release the interactive loop once shutdown no longer needs the client's stdio. */
 	markTerminalRestored(): void {
 		const state = terminalRestoreState(this);
 		if (state.restored) return;
@@ -851,27 +758,23 @@ export class InteractiveMode {
 			ensureTool("fd", (status) => hostOps.showManagedToolStatus(this, status)),
 			ensureTool("rg", (status) => hostOps.showManagedToolStatus(this, status)),
 		]);
+		if (!this.isInitialized) return;
 		this.fdPath = fdPath;
 		// rebind ran while fdPath was still undefined; rebuild so path fuzzy uses the resolved binary.
 		this.setupAutocompleteProvider();
 
-		// Set up theme file watcher
-		onThemeChange(() => {
-			this.ui.invalidate();
-			hostOps.updateEditorBorderColor(this);
-		});
+		// Release the global theme callback with the other process-wide listeners.
+		this.signalCleanupHandlers.push(
+			onThemeChange(() => {
+				this.ui.invalidate();
+				hostOps.updateEditorBorderColor(this);
+			}),
+		);
 
 		// Rebinding already initialized the footer's provider count.
 		this.footerDataProvider.onBranchChange(() => hostOps.invalidateActiveFooter(this));
 
-		// Keep the synchronous highlighter load out of init. The second stage yields
-		// again so pending terminal input can run before the full grammar registry.
 		this.ui.renderNow();
-		setImmediate(async () => {
-			if (!this.isInitialized) return;
-			const needsRepaint = await loadSyntaxHighlight().loadAllHighlightLanguages();
-			if (needsRepaint && this.isInitialized) this.ui.invalidate();
-		});
 	}
 
 	/**
@@ -991,10 +894,11 @@ export class InteractiveMode {
 			}
 		}
 
-		// Key handlers start shutdown() without awaiting it. Hold the loop open until the
-		// terminal restore write lands: a daemon worker swaps stdio (and drops the pushed
-		// alt-screen exit sequence) as soon as run() returns.
+		// Shutdown runs detached from the key handlers. Keep this client attached
+		// through the terminal restore write and asynchronous session_shutdown hooks.
 		await this.waitForTerminalRestore();
+		// A timed-out shutdown can still hold promises with no visible libuv handles.
+		if (!terminalRestoreState(this).restored) extensionHostState.retireAfterRequest = true;
 	}
 
 	async checkForPackageUpdates(): Promise<string[]> {
@@ -1068,21 +972,4 @@ export class InteractiveMode {
 			codeBlockIndent: this.settingsManager.getCodeBlockIndent(),
 		};
 	}
-
-	// =========================================================================
-	// Extension System
-
-	// =========================================================================
-	// Key Handlers
-
-	// =========================================================================
-	// UI helpers
-
-	// =========================================================================
-	// Selectors
-
-	// =========================================================================
-	// Command handlers
-
-
 }

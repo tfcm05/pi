@@ -127,19 +127,30 @@ export class BashExecutionComponent extends Container {
 	}
 
 	private updateDisplay(): void {
-		const contextTruncation = truncateTail(this.outputTail);
-		const lines = contextTruncation.content ? contextTruncation.content.split("\n") : [];
-		const hiddenLineCount = lines.length - PREVIEW_LINES;
+		const { content, outputLines, truncated } = truncateTail(this.outputTail);
+		// Only untruncated output keeps its terminating LF as an extra display row.
+		const hiddenLineCount = outputLines + Number(!truncated && content.endsWith("\n")) - PREVIEW_LINES;
 		this.contentContainer.clear();
 		this.contentContainer.addChild(new Text(theme.fg(this.colorKey, theme.bold(`$ ${this.command}`)), this.outputPad, 0));
 
-		if (lines.length) {
-			const visible = this.expanded ? lines : lines.slice(-PREVIEW_LINES);
-			const text = `\n${visible.map((line) => theme.fg("muted", line)).join("\n")}`;
+		if (content) {
+			const styleLine = (line: string) => theme.fg("muted", line);
+			let separator = -1;
+			if (!this.expanded && hiddenLineCount > 0) {
+				separator = content.length;
+				for (let i = 0; i < PREVIEW_LINES; i++) separator = content.lastIndexOf("\n", separator - 1);
+			}
 			this.contentContainer.addChild(
 				this.expanded
-					? new Text(text, this.outputPad, 0)
-					: new VisualLinePreview({ text, maxVisualLines: PREVIEW_LINES, keep: "end", paddingX: this.outputPad }),
+					? new Text(`\n${content.split("\n").map(styleLine).join("\n")}`, this.outputPad, 0)
+					: new VisualLinePreview({
+							text: content.slice(separator + 1),
+							styleLine,
+							leadingBlank: true,
+							maxVisualLines: PREVIEW_LINES,
+							keep: "end",
+							paddingX: this.outputPad,
+						}),
 			);
 		}
 
@@ -169,8 +180,7 @@ export class BashExecutionComponent extends Container {
 			}
 
 			// Add truncation warning (context truncation, not preview truncation)
-			const wasTruncated = this.truncationResult?.truncated || contextTruncation.truncated;
-			if (wasTruncated) {
+			if (this.truncationResult?.truncated || truncated) {
 				statusParts.push(
 					theme.fg(
 						"warning",

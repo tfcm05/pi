@@ -1,4 +1,5 @@
 import type { Lexer, Marked, Token } from "marked";
+import { detachText } from "../../text/width.ts";
 
 interface InlineRun {
 	src: string;
@@ -29,9 +30,7 @@ export class BlockTokenCache {
 			this.runs = [];
 		} else {
 			const lexer = new parser.Lexer(parser.defaults);
-			// Marked's shared tokenizer retains the last lexer. Keep the document tree off it.
-			const blocks = Object.assign([], { links: lexer.tokens.links });
-			tokens = lexer.blockTokens(source.replace(/\r\n?/g, "\n"), blocks);
+			tokens = lexer.blockTokens(source.replace(/\r\n?/g, "\n"), lexer.tokens);
 			const links = JSON.stringify(lexer.tokens.links);
 			const runs: InlineRun[] = [];
 			if (this.parser === parser && this.links === links) {
@@ -48,12 +47,7 @@ export class BlockTokenCache {
 				const item = lexer.inlineQueue[i];
 				// Marked can pre-seed loose task list items with a checkbox.
 				const cacheable = i === runs.length && item.tokens.length === 0;
-				// V8 substrings can pin an entire earlier frame per paragraph. Detach small
-				// runs before lexing, including lone surrogates at a streaming boundary.
-				const src =
-					cacheable && item.src.length * 2 < source.length
-						? Buffer.from(item.src, "utf16le").toString("utf16le")
-						: item.src;
+				const src = cacheable ? detachText(item.src, source.length) : item.src;
 				lexer.inlineTokens(src, item.tokens);
 				if (cacheable) runs.push({ src, tokens: item.tokens, state: { ...lexer.state } });
 			}
@@ -61,6 +55,10 @@ export class BlockTokenCache {
 			this.links = links;
 			this.runs = runs;
 		}
+		// Marked's shared tokenizer keeps its last lexer. Leave neither the document
+		// nor its link definitions reachable through the parser after rendering.
+		const last = parser.defaults.tokenizer?.lexer;
+		if (last?.tokens === tokens) last.tokens = Object.assign([], { links: {} });
 		trimTail?.(tokens);
 		this.source = source;
 		this.parser = parser;

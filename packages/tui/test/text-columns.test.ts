@@ -21,6 +21,8 @@ const red = "\x1b[31m";
 test("width and strict slices agree with ICU at both edges of each grapheme", () => {
 	for (const text of [
 		"ab\t字。　かなカナ한글ＡＢé│",
+		"█▀ █ help · ↑10k ↓9k • ←model→ …",
+		"a·\u0301↑\ufe0f•\u20dd…\u0300b",
 		"e\u0301a\u0600b\u0300",
 		"か\u3099ｶﾞ\u1100\u1161",
 		"a1\ufe0f\u20e3\u{1f469}\u200d\u{1f4bb}中",

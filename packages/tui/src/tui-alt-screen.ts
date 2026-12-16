@@ -42,6 +42,7 @@ import {
 	compositeTuiLine,
 	dispatchMouseEvent,
 	type OverlayHandle,
+	prepareTerminalLine,
 	retargetMouseEvent,
 	TuiBase,
 	type TuiMouseButton,
@@ -188,7 +189,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	readonly mode = "fullscreen" as const;
 	readonly [VIEWPORT_TUI] = true as const;
 	private previousScreen: string[] = [];
-	private lastDocument: string[] = [];
+	private previousRawScreen: string[] = [];
+	private previousScrollTop = 0;
+	private previousCursor = "";
 	private previousScreenWidth = 0;
 	private previousScreenHeight = 0;
 	private layoutRoot: Component | undefined;
@@ -367,7 +370,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const capabilities = getCapabilities();
 		this.imageProtocol = capabilities.images;
 		this.uploadedKittyImages.clear();
-		this.lastDocument = [];
 		this.selectionAnchor = undefined;
 		this.selectionFocus = undefined;
 		this.selectionGranularity = "character";
@@ -416,16 +418,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.terminal.write(`${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`);
 		} else {
 			const width = Math.max(1, this.terminal.columns);
-			const documentLines = this.resolveFakeCursors(this.render(width)).map((line) =>
-				line.replace(OSC133_ZONE_PREFIX, ""),
-			);
-			this.lastDocument = this.applyLineResets(documentLines.map((line) => line.replaceAll(CURSOR_MARKER, ""))).map(
-				(line) => (isImageLine(line) || visibleWidth(line) <= width ? line : sliceByColumn(line, 0, width, true)),
-			);
+			const lines = this.resolveFakeCursors(this.render(width));
 			let buffer = `${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}${DISABLE_AUTOWRAP}`;
-			for (let row = 0; row < this.lastDocument.length; row++) {
+			for (let row = 0; row < lines.length; row++) {
 				if (row > 0) buffer += "\r\n";
-				buffer += `\r\x1b[2K${this.lastDocument[row] ?? ""}`;
+				const line = lines[row]!.replace(OSC133_ZONE_PREFIX, "").replaceAll(CURSOR_MARKER, "");
+				buffer += `\r\x1b[2K${prepareTerminalLine(line, width)}`;
 			}
 			buffer += `\x1b[0m${ENABLE_AUTOWRAP}\r\n\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`;
 			this.terminal.write(buffer);
@@ -453,6 +451,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	protected override resetRenderState(): void {
 		this.previousScreen = [];
+		this.previousRawScreen = [];
+		this.previousScrollTop = 0;
+		this.previousCursor = "";
 		this.previousScreenWidth = 0;
 		this.previousScreenHeight = 0;
 		this.currentLayout = undefined;
@@ -571,6 +572,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (!search) return;
 		const scrollView = layout.primaryScrollView ?? this.implicitScrollView;
 		const box = getScrollViewBox(layout, scrollView);
+		if (box?.anchorShift) search.anchorRow += box.anchorShift;
 		const lines = box?.scrollContentLines;
 		if (!lines || !search.query.trim()) {
 			search.matches = [];
@@ -1652,7 +1654,18 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const nextLayout = renderLayoutFrame(root, width, height, () => this.requestImmediateRender(), {
 			fullScrollContent: Boolean(this.activeSearch),
 			retained: this.renderContext,
-			afterLayout: (tree) => this.refreshSearch(tree),
+			afterLayout: (tree) => {
+				const view = this.selectionAnchor?.scrollView;
+				const shift = view && getScrollViewBox(tree, view)?.anchorShift;
+				if (shift) {
+					// Double/triple clicks share their endpoints with the initial selection.
+					const initial = this.selectionInitialRange;
+					for (const point of new Set([this.selectionAnchor, this.selectionFocus, initial?.start, initial?.end])) {
+						if (point?.scrollView === view) point.row += shift;
+					}
+				}
+				this.refreshSearch(tree);
+			},
 		});
 		// Resolve fake cursors before highlighting and compositing, which only track SGR codes
 		let screen = this.resolveFakeCursors(nextLayout.lines.map((line) => line.replace(OSC133_ZONE_PREFIX, "")));
@@ -1664,9 +1677,17 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		screen = this.compositeFlashes(screen, width, height);
 
 		const cursorPos = this.extractCursorPosition(screen, height);
-		screen = this.applyLineResets(screen).map((line) => {
-			if (isImageLine(line) || visibleWidth(line) <= width) return line;
-			return sliceByColumn(line, 0, width, true);
+		// Compare after overlays, selection and cursor extraction. Only the last viewport
+		// at this width can supply already normalized and clipped terminal rows.
+		const rawScreen = screen;
+		const scrollTop = nextLayout.primaryScrollView?.scrollTop ?? 0;
+		const shift = scrollTop - this.previousScrollTop;
+		screen = rawScreen.map((line, row) => {
+			if (width === this.previousScreenWidth) {
+				if (line === this.previousRawScreen[row]) return this.previousScreen[row]!;
+				if (shift && line === this.previousRawScreen[row + shift]) return this.previousScreen[row + shift]!;
+			}
+			return prepareTerminalLine(line, width);
 		});
 
 		const forcedFullRedraw = this.forceFullRedraw;
@@ -1680,11 +1701,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const imageAnchorsNeedRedraw = screen.some(
 			(line, row) => changedRows[row] && (isImageLine(line) || isImageLine(this.previousScreen[row] ?? "")),
 		);
-		const isWezTerm = Boolean(process.env.WEZTERM_PANE) || process.env.TERM_PROGRAM?.toLowerCase() === "wezterm";
+		const isWezTerm =
+			this.imageProtocol === "kitty" &&
+			(Boolean(process.env.WEZTERM_PANE) || process.env.TERM_PROGRAM?.toLowerCase() === "wezterm");
 		const imageCellsNeedRedraw =
 			!imageAnchorsNeedRedraw &&
 			isWezTerm &&
-			this.imageProtocol === "kitty" &&
 			changedRows.some(Boolean) &&
 			screen.some((line, row) => {
 				const placementRows = getKittyImagePlacementRows(line);
@@ -1717,7 +1739,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 		// WezTerm erases Kitty placements if we subsequently write to a covered row.
 		// Defer only the placements; text rows should never go blank between frames.
-		const drawKittyImagesLast = this.imageProtocol === "kitty" && isWezTerm;
 		let placements = "";
 		for (let row = 0; row < height; row++) {
 			if (!redrawImages && !changedRows[row]) continue;
@@ -1726,7 +1747,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			buffer += position;
 			if (isImageLine(line)) {
 				buffer += "\x1b[2K";
-				if (drawKittyImagesLast) placements += position + line;
+				if (isWezTerm) placements += position + line;
 				else buffer += line;
 			} else {
 				buffer += line;
@@ -1736,15 +1757,18 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		buffer += placements;
 
-		if (cursorPos) {
-			buffer += `\x1b[${cursorPos.row + 1};${Math.min(width, cursorPos.col) + 1}H`;
-			buffer += this.getShowHardwareCursor() ? "\x1b[?25h" : "\x1b[?25l";
-		} else {
-			buffer += "\x1b[?25l";
+		const showCursor = cursorPos && this.getShowHardwareCursor();
+		const position = cursorPos ? `\x1b[${cursorPos.row + 1};${Math.min(width, cursorPos.col) + 1}H` : "";
+		const cursor = position + (showCursor ? "\x1b[?25h" : "\x1b[?25l");
+		// IMEs need moves even while hidden. A visible cursor may have been hidden
+		// outside the paint path (e.g. when opening or closing an overlay).
+		if (buffer !== BEGIN_SYNCHRONIZED_OUTPUT || cursor !== this.previousCursor || showCursor) {
+			this.terminal.write(buffer + cursor + END_SYNCHRONIZED_OUTPUT);
 		}
-		buffer += END_SYNCHRONIZED_OUTPUT;
-		this.terminal.write(buffer);
 
+		this.previousCursor = cursor;
+		this.previousRawScreen = rawScreen;
+		this.previousScrollTop = scrollTop;
 		this.previousScreen = screen;
 		this.previousScreenWidth = width;
 		this.previousScreenHeight = height;

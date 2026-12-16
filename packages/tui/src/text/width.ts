@@ -76,7 +76,7 @@ export function isPrintableAscii(str: string): boolean {
 
 // In these ranges each code unit is an independent grapheme, even when mixed with
 // the others. Check the whole run: a single mark, joiner or selector requires ICU.
-const needsSegmentation = /[^\t\x20-\x7e\u00c0-\u02ff\u2500-\u259f\u3000-\u3029\u3041-\u3096\u30a0-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uff60]/;
+const needsSegmentation = /[^\t\x20-\x7e\u00b7\u00c0-\u02ff\u2022\u2026\u2190-\u2193\u2500-\u259f\u3000-\u3029\u3041-\u3096\u30a0-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uff60]/;
 
 export function graphemeSegments(text: string): Iterable<string> {
 	return needsSegmentation.test(text) ? segmentClusters(text) : text;
@@ -179,6 +179,13 @@ export function visibleWidth(str: string): number {
 	return measureVisibleWidth(str, Infinity);
 }
 
+/** V8 slices starting at 13 code units can keep a whole earlier streaming frame alive.
+ * Copy small cache entries as UTF-16 to preserve even a trailing unpaired surrogate. */
+export function detachText(text: string, sourceLength = Infinity): string {
+	if (text.length < 13 || text.length * 2 >= sourceLength) return text;
+	return Buffer.from(text, "utf16le").toString("utf16le");
+}
+
 /** A fit check may stop at the first overflow. Never cache that partial width. */
 export function measureVisibleWidth(str: string, limit: number): number {
 	if (str.length > limit && isPrintableAscii(str.slice(0, limit + 1))) return limit + 1;
@@ -202,7 +209,7 @@ export function measureVisibleWidth(str: string, limit: number): number {
 		widthCache = new Map();
 		cachedChars = 0;
 	}
-	widthCache.set(str, width);
+	widthCache.set(detachText(str), width);
 	cachedChars += str.length;
 	return width;
 }

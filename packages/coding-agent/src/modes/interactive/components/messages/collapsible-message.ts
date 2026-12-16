@@ -10,6 +10,7 @@ import type { MarkdownTransformer, MarkdownTransformContext } from "../../../../
 import { getMarkdownTheme, theme } from "../../../../ui-kit/theme/theme.ts";
 import { keyText } from "../../../../ui-kit/keybinding-hints.ts";
 import { createMarkdownTransform } from "../render/markdown-transform.ts";
+import { ThemedText } from "../render/themed-text.ts";
 
 export interface CollapsibleMessageParts {
 	/** Square-bracket tag, for example "branch" or "skill". */
@@ -58,7 +59,8 @@ export class CollapsibleMessageComponent extends Box {
 
 	override invalidate(): void {
 		super.invalidate();
-		this.updateDisplay();
+		// Explicit invalidation also refreshes extension highlighters outside a TUI generation.
+		if (this.expanded) this.updateDisplay();
 	}
 
 	private label(): string {
@@ -67,12 +69,11 @@ export class CollapsibleMessageComponent extends Box {
 
 	private updateDisplay(): void {
 		this.clear();
-		const { headline, body, messageType } = this.parts;
+		const { body, messageType } = this.parts;
 		const content = new Container();
 
 		if (this.expanded) {
 			content.addChild(new Text(this.label(), 0, 0));
-			const header = `**${headline}**\n\n`;
 			const transform = createMarkdownTransform(
 				messageType,
 				() => false,
@@ -88,13 +89,14 @@ export class CollapsibleMessageComponent extends Box {
 					this.markdownTheme,
 					{ color: (text: string) => theme.fg("customMessageText", text) },
 					// Transformers see only the body, not the header.
-					{ transform: (markdown, width) => header + transform(markdown, width) },
+					{ transform: (markdown, width) => `**${this.parts.headline}**\n\n` + transform(markdown, width) },
 				),
 			);
 		} else {
 			content.addChild(
-				new Text(
-					`${this.label()} ${theme.fg("customMessageText", headline)}` +
+				new ThemedText(
+					() =>
+						`${this.label()} ${theme.fg("customMessageText", this.parts.headline)}` +
 						theme.fg("dim", ` (${keyText("app.tools.expand")} to expand)`),
 					0,
 					0,

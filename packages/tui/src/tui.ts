@@ -4,13 +4,14 @@
 
 import { performance } from "node:perf_hooks";
 import { appendFileSync } from "node:fs";
-import { componentParent, linkComponentParent } from "./render/component-tree.ts";
+import { componentParent, linkComponentParent, treeRevision } from "./render/component-tree.ts";
 import { isKeyRelease, matchesKey } from "./input/keys.ts";
 import {
 	bindRenderContext,
 	cachedComponentLines,
 	getRenderingContext,
 	markComponentDirty,
+	markCompositeDirty,
 	RenderContext,
 } from "./render/render-context.ts";
 import type { Terminal } from "./terminal/terminal.ts";
@@ -388,9 +389,8 @@ export class Container implements Component {
 	protected adopt(component: Component): void {
 		this.adoptMounted(component);
 		this.children.push(component);
-		// Structural changes must reach the retained cache: a container's cached lines
-		// embed its children's rows, so a new or removed child invalidates it.
-		markComponentDirty(this);
+		// Reparenting already invalidates a moved subtree. Keep its clean siblings.
+		markCompositeDirty(this);
 	}
 
 	addChild(component: Component): void {
@@ -401,7 +401,7 @@ export class Container implements Component {
 		const at = Math.max(0, Math.min(Math.trunc(index), this.children.length));
 		this.adoptMounted(component);
 		this.children.splice(at, 0, component);
-		markComponentDirty(this);
+		markCompositeDirty(this);
 	}
 
 	replaceChild(index: number, component: Component): void {
@@ -410,7 +410,7 @@ export class Container implements Component {
 		if (componentParent(previous) === this) linkComponentParent(previous, undefined);
 		this.adoptMounted(component);
 		this.children[index] = component;
-		markComponentDirty(this);
+		markCompositeDirty(this);
 	}
 
 	removeChild(component: Component): void {
@@ -418,7 +418,7 @@ export class Container implements Component {
 		if (index !== -1) {
 			if (componentParent(component) === this) linkComponentParent(component, undefined);
 			this.children.splice(index, 1);
-			markComponentDirty(this);
+			markCompositeDirty(this);
 		}
 	}
 
@@ -427,7 +427,7 @@ export class Container implements Component {
 			if (componentParent(child) === this) linkComponentParent(child, undefined);
 		}
 		this.children = [];
-		markComponentDirty(this);
+		markCompositeDirty(this);
 	}
 
 	invalidate(): void {
@@ -443,9 +443,11 @@ export class Container implements Component {
 		if (process.env.PI_TUI_MOUSE_DEBUG === "1") {
 			process.stderr.write(`setMouseLayout ${this.constructor.name} w=${width} n=${children.length}\n`);
 		}
+		// Transcript snapshots already own their records. Copy only caller-owned geometry.
+		const snapshot = getRenderingContext()?.transcripts.get(this)?.children;
 		this.mouseLayout = {
 			width,
-			children: children.map((child) => ({ component: child.component, height: child.height })),
+			children: snapshot === children ? snapshot : children.map(({ component, height }) => ({ component, height })),
 		};
 	}
 
@@ -560,7 +562,7 @@ export class TranscriptContainer extends Container {
 		// A header can move the transcript and a removal can shift every later child.
 		// Only stitch the common, clean prefix from the transcript's own previous render.
 		const backup = retained?.transcripts.get(this);
-		if (retained && window && !retained.freshFrame && backup?.width === safeWidth && backup.generation === retained.generation) {
+		if (retained && window && !retained.freshFrame && backup?.width === safeWidth && retained.isCurrent(this, backup)) {
 			const limit = window.top - base;
 			let end = 0;
 			for (const entry of backup.children) {
@@ -583,10 +585,16 @@ export class TranscriptContainer extends Container {
 			mouseChildren.push({ component: child, height: childLines.length });
 			for (const line of childLines) lines.push(line);
 		}
-		this.setMouseLayout(safeWidth, mouseChildren);
 		if (retained && window) {
-			retained.transcripts.set(this, { width: safeWidth, generation: retained.generation, lines, children: mouseChildren });
+			retained.transcripts.set(this, {
+				width: safeWidth,
+				generation: retained.generation,
+				revision: treeRevision,
+				lines,
+				children: mouseChildren,
+			});
 		}
+		this.setMouseLayout(safeWidth, mouseChildren);
 		return lines;
 	}
 
@@ -611,10 +619,14 @@ export class TranscriptContainer extends Container {
 	}
 }
 
-/**
- * TUI - Main class for managing terminal UI with differential rendering
- */
 const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
+
+/** Strip internal cursor markers, close styles and links, then clip fullscreen text. */
+export function prepareTerminalLine(line: string, width?: number): string {
+	if (isImageLine(line)) return line;
+	const text = normalizeTerminalOutput(line.replaceAll(CURSOR_MARKER, "")) + SEGMENT_RESET;
+	return width !== undefined && visibleWidth(text) > width ? sliceByColumn(text, 0, width, true) : text;
+}
 
 /** Composite overlay content into a terminal line at a fixed column. */
 export function compositeTuiLine(
@@ -1605,14 +1617,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	protected applyLineResets(lines: string[]): string[] {
-		const reset = SEGMENT_RESET;
-		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i];
-			if (!isImageLine(line)) {
-				// Cursor markers are internal render metadata and must never reach terminal output.
-				lines[i] = normalizeTerminalOutput(line.replaceAll(CURSOR_MARKER, "")) + reset;
-			}
-		}
+		for (let i = 0; i < lines.length; i++) lines[i] = prepareTerminalLine(lines[i]);
 		return lines;
 	}
 

@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ScrollView } from "../src/components/layout/scroll-view.ts";
+import { VStack } from "../src/components/layout/v-stack.ts";
+import { linkComponentParent } from "../src/render/component-tree.ts";
 import { getScrollContentLine, renderLayoutFrame } from "../src/render/layout.ts";
-import { bindRenderContext, markComponentDirty, RenderContext } from "../src/render/render-context.ts";
+import {
+	bindRenderContext,
+	cachedComponentLines,
+	markAlwaysDirty,
+	markComponentDirty,
+	RenderContext,
+} from "../src/render/render-context.ts";
 import { registerKittyImageMetadata } from "../src/terminal/terminal-image.ts";
 import { stripTerminalSequences } from "../src/text/ansi.ts";
 import { getGraphemeSegmenter } from "../src/text/width.ts";
@@ -55,6 +63,64 @@ test("scroll notifies after requesting a frame, but follow-only changes just req
 	assert.deepEqual(events.slice(2), ["render", 0, "render", 3, "render", 0, "render", 15]);
 });
 
+test("history measures a bounded tail and keeps the same rows when scrolling and opening search", () => {
+	const document = new Container();
+	const chat = new TranscriptContainer();
+	document.addChild({ render: () => ["header"], invalidate() {} });
+	document.addChild(chat);
+	const expected = ["header"];
+	const rendered = new Set<number>();
+	for (let i = 0; i < 100; i++) {
+		const lines = Array.from({ length: [0, 2, 40, 1][i % 4]! }, (_, j) => `${i}:${j}`);
+		expected.push(...lines);
+		chat.addChild({ render() { rendered.add(i); return lines; }, invalidate() {} });
+	}
+	const view = new ScrollView(document, { follow: "end" });
+	const retained = new RenderContext();
+	bindRenderContext(view, retained);
+	const frame = (fullScrollContent = false) => renderLayoutFrame(view, 80, 24, () => {}, { retained, fullScrollContent });
+	assert.deepEqual(frame().lines, expected.slice(-24));
+	assert.ok(rendered.size < 24, "no extra probing of hundreds of estimated rows");
+	let events = 0;
+	view.onScroll(() => events++);
+	for (let i = 1; i <= 6; i++) {
+		view.scrollBy(-17);
+		assert.deepEqual(frame().lines, expected.slice(-24 - 17 * i, -17 * i));
+	}
+	assert.equal(events, 6, "height corrections are not user scrolls");
+	const full = frame(true);
+	assert.deepEqual(full.root.scrollContentLines, expected);
+	assert.deepEqual(full.lines, expected.slice(-126, -102));
+	assert.deepEqual(frame().lines, full.lines);
+	view.scrollToStart();
+	assert.deepEqual(frame().lines, expected.slice(0, 24));
+});
+
+test("short and collapsed estimates leave real overscan for the first page up", () => {
+	const chat = new TranscriptContainer();
+	for (let i = 0; i < 160; i++) chat.addChild({ render: () => i % 2 ? [String(i)] : [], invalidate() {} });
+	const view = new ScrollView(chat, { follow: "end" });
+	const frame = () => renderLayoutFrame(view, 40, 24, () => {});
+	assert.equal(frame().lines[0], "113");
+	view.scrollBy(-20);
+	assert.equal(frame().lines[0], "73");
+});
+
+test("filling a shortfall in the scroll buffer does not render distant history", () => {
+	const chat = new TranscriptContainer();
+	let renders = 0;
+	chat.addChild({ render() { renders++; return ["summary"]; }, invalidate() {} });
+	for (let i = 0; i < 120; i += 2) chat.addChild({ render: () => [String(i), String(i + 1)], invalidate() {} });
+	const view = new ScrollView(chat, { follow: "end" });
+	const frame = () => renderLayoutFrame(view, 80, 32, () => {});
+	assert.equal(frame().lines[0], "88");
+	assert.equal(renders, 0);
+	view.scrollBy(-32);
+	assert.equal(frame().lines[0], "56");
+	view.scrollToStart();
+	assert.equal(frame().lines[0], "summary");
+});
+
 test("scroll keeps clean rows; resize refreshes offscreen leaves only on demand", () => {
 	const chat = new TranscriptContainer();
 	const calls = Array.from({ length: 500 }, () => ({ renders: 0, invalidations: 0 }));
@@ -86,6 +152,74 @@ test("scroll keeps clean rows; resize refreshes offscreen leaves only on demand"
 	assert.equal(getScrollContentLine(resized.root, 0), "0:40");
 	assert.equal(calls[0]!.invalidations, 1);
 	assert.equal(calls[499]!.invalidations, 1);
+});
+
+test("transcript edits keep unchanged siblings but refresh a reattached subtree", () => {
+	const chat = new TranscriptContainer();
+	let renders = 0;
+	let value = "first";
+	const block = new Container();
+	block.addChild({ render: () => [value], invalidate() {} });
+	chat.addChild(block);
+	chat.addChild({ render() { renders++; return ["fixed"]; }, invalidate() {} });
+	const view = new ScrollView(chat, { follow: "end" });
+	const retained = new RenderContext();
+	bindRenderContext(view, retained);
+	const frame = () => renderLayoutFrame(view, 40, 2, () => {}, { retained }).lines;
+	assert.deepEqual(frame(), ["first", "fixed"]);
+	chat.addChild({ render: () => ["last"], invalidate() {} });
+	assert.deepEqual(frame(), ["fixed", "last"]);
+	chat.removeChild(block);
+	value = "second";
+	chat.replaceChild(1, block);
+	assert.deepEqual(frame(), ["fixed", "second"]);
+	chat.removeChild(block);
+	value = "third";
+	chat.insertChild(0, block);
+	assert.deepEqual(frame(), ["third", "fixed"]);
+	assert.equal(renders, 1);
+	markComponentDirty(chat);
+	frame();
+	assert.equal(renders, 2);
+});
+
+test("live components share a measurement, not a previous frame or an out-of-frame read", () => {
+	let calls = 0;
+	const live = { render: () => [String(++calls)], invalidate() {} };
+	const root = new VStack([new VStack([live])]);
+	const retained = new RenderContext();
+	bindRenderContext(root, retained);
+	const frame = () => renderLayoutFrame(root, 40, 2, () => {}, { retained }).lines[0];
+	assert.equal(frame(), "1");
+	markAlwaysDirty(live);
+	assert.equal(frame(), "2");
+	assert.equal(frame(), "3");
+	retained.expectFreshFrame();
+	assert.equal(frame(), "4");
+	assert.deepEqual(cachedComponentLines(retained, live, 40), ["5"]);
+	assert.equal(frame(), "6");
+});
+
+test("a subtree invalidation covers both widths even if an extension moves a child before repaint", () => {
+	const root = new Container();
+	const wrapper = new Container();
+	root.addChild(wrapper);
+	let value = "before";
+	const leaf = { render: (width: number) => [`${value}:${width}`], invalidate() {} };
+	linkComponentParent(leaf, wrapper);
+	const retained = new RenderContext();
+	bindRenderContext(root, retained);
+	const line = (width: number) => cachedComponentLines(retained, leaf, width)[0];
+	assert.equal(line(40), "before:40");
+	assert.equal(line(60), "before:60");
+	value = "after";
+	markComponentDirty(wrapper);
+	linkComponentParent(leaf, root);
+	assert.equal(line(40), "after:40");
+	assert.equal(line(60), "after:60");
+	linkComponentParent(leaf, undefined);
+	value = "detached";
+	assert.equal(line(60), "detached:60");
 });
 
 test("windowed reads preserve raw prompts, cropped images, empty rows and full search text", () => {

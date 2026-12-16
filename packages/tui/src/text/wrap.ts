@@ -2,6 +2,7 @@
 import { AnsiCodeTracker, scanAnsi, stripTerminalSequences, updateTrackerFromText } from "./ansi.ts";
 import {
 	cjkBreakRegex,
+	detachText,
 	graphemeSegments,
 	graphemeWidth,
 	isPrintableAscii,
@@ -13,7 +14,10 @@ import {
 /** Emit words, runs of ordinary spaces and individual CJK graphemes directly to
  * the wrapper. Between tokens ANSI belongs to the next one, except at line end.
  */
-function forEachToken(text: string, visit: (token: string, width: number, whitespace: boolean) => void): void {
+function forEachToken(
+	text: string,
+	visit: (token: string, width: number, whitespace: boolean, stableStart: number) => void,
+): void {
 	type Kind = "space" | "word" | "cjk";
 	let kind: Kind | undefined;
 	let tokenStart = 0;
@@ -22,7 +26,9 @@ function forEachToken(text: string, visit: (token: string, width: number, whites
 	let whitespace = true;
 	const append = (next: Kind, end: number, cells: number, space: boolean): void => {
 		if (kind && (next !== kind || kind === "cjk")) {
-			visit(text.slice(tokenStart, lastEnd), width, whitespace);
+			// An append can extend the last grapheme, changing a space into part of a word.
+			// Require a stable following grapheme, even with a trailing high surrogate.
+			visit(text.slice(tokenStart, lastEnd), width, whitespace, end + 1 < text.length ? tokenStart : -1);
 			tokenStart = lastEnd;
 			width = 0;
 			whitespace = true;
@@ -53,7 +59,7 @@ function forEachToken(text: string, visit: (token: string, width: number, whites
 			append(next, start, graphemeWidth(segment), !/\S/.test(segment));
 		}
 	});
-	visit(text.slice(tokenStart), width, whitespace);
+	visit(text.slice(tokenStart), width, whitespace, -1);
 }
 
 /**
@@ -78,6 +84,14 @@ interface WrapOutput {
 	widths: number[];
 }
 
+export interface CachedWrap extends WrapOutput {
+	text: string;
+	width: number;
+	/** Stable prefix: resume at this UTF-16 offset after retaining this many rows. */
+	offset: number;
+	rows: number;
+}
+
 /** Trim before appending zero-width style resets, and only count the cells we keep. */
 function pushWrapped(out: WrapOutput, line: string, knownWidth: number, suffix = ""): void {
 	const trimmed = line.trimEnd();
@@ -90,12 +104,17 @@ function pushWrapped(out: WrapOutput, line: string, knownWidth: number, suffix =
 	out.widths.push(knownWidth);
 }
 
-function wrapSingleLineInto(line: string, width: number, out: WrapOutput): void {
-	const lineWidth = measureVisibleWidth(line, width);
-	if (!line || lineWidth <= width) {
-		out.lines.push(line);
-		out.widths.push(lineWidth);
-		return;
+function wrapSingleLineInto(line: string, width: number, out: WrapOutput | CachedWrap): void {
+	const cache = "offset" in out ? out : undefined;
+	const offset = cache?.offset ?? 0;
+	// A resumed soft row must still trim its trailing spaces, even if the tail now fits.
+	if (!offset || cache?.text[offset - 1] === "\n") {
+		const lineWidth = measureVisibleWidth(line, width);
+		if (!line || lineWidth <= width) {
+			out.lines.push(line);
+			out.widths.push(lineWidth);
+			return;
+		}
 	}
 
 	const tracker = new AnsiCodeTracker();
@@ -103,7 +122,7 @@ function wrapSingleLineInto(line: string, width: number, out: WrapOutput): void 
 	let currentLine = "";
 	let currentWidth = 0;
 
-	forEachToken(line, (token, measured, isWhitespace) => {
+	forEachToken(line, (token, measured, isWhitespace, stableStart) => {
 		// Preserve normalization across grapheme boundaries when tabs expand.
 		const tokenVisibleLength = hasTab ? visibleWidth(token) : measured;
 
@@ -123,6 +142,11 @@ function wrapSingleLineInto(line: string, width: number, out: WrapOutput): void 
 			pushWrapped(out, currentLine, currentWidth, codes + tracker.getLineEndReset());
 			currentLine = tracker.getActiveCodes();
 			currentWidth = 0;
+			// Resume at a whole token, skipping only whitespace dropped at this break.
+			if (cache && stableStart >= 0) {
+				cache.offset = offset + stableStart + (isWhitespace ? token.length : 0);
+				cache.rows = out.lines.length;
+			}
 			if (isWhitespace) return;
 		} else if (isWhitespace && overflow && token.includes("\x1b")) {
 			// A trailing reset would prevent trimEnd from removing overwide whitespace.
@@ -136,6 +160,35 @@ function wrapSingleLineInto(line: string, width: number, out: WrapOutput): void 
 	});
 
 	if (currentLine) pushWrapped(out, currentLine, currentWidth);
+}
+
+/** Checkpoint plain, growing paragraphs only. Escapes and tabs carry extra layout state. */
+export function wrapCachedText(text: string, width: number, sourceLength: number, previous?: CachedWrap): CachedWrap {
+	text = detachText(text, sourceLength);
+	if (previous?.width !== width || !text.startsWith(previous.text) || /[\x1b\t\r]/.test(text)) {
+		const { lines, widths } = wrapTextWithWidths(text, width);
+		return { text, width, offset: 0, rows: 0, lines, widths };
+	}
+	const { offset, rows } = previous;
+	const out: CachedWrap = {
+		text,
+		width,
+		offset,
+		rows,
+		lines: previous.lines.slice(0, rows),
+		widths: previous.widths.slice(0, rows),
+	};
+	let start = offset;
+	for (let end = text.indexOf("\n", start); end >= 0; end = text.indexOf("\n", start)) {
+		wrapSingleLineInto(text.slice(start, end), width, out);
+		start = end + 1;
+		out.offset = start;
+		out.rows = out.lines.length;
+	}
+	wrapSingleLineInto(text.slice(start), width, out);
+	// A retained slice per row would pin a different full message per frame.
+	for (let i = rows; i < out.rows; i++) out.lines[i] = detachText(out.lines[i]);
+	return out;
 }
 
 /**

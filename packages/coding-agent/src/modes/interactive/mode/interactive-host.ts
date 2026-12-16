@@ -174,11 +174,7 @@ readonly agent: Agent;
 
 	managedToolStatusStarted: boolean;
 
-	/**
-* Called once the terminal restore sequences have been written. shutdown() runs
-* detached from the key handlers that start it, so the interactive loop waits on
-* this to keep a daemon worker from swapping stdio before the write lands.
-*/
+	/** Release the interactive loop once shutdown no longer needs the client's stdio. */
 	markTerminalRestored(): void;
 
 	readonly mermaidMarkdownTransformer: MarkdownTransformer;
@@ -349,6 +345,7 @@ export type InteractiveExtensionUiHost = Pick<
 	| "builtInHeader"
 	| "chatContainer"
 	| "compactionQueuedMessages"
+	| "createBaseAutocompleteProvider"
 	| "customFooter"
 	| "customHeader"
 	| "defaultEditor"
@@ -474,6 +471,7 @@ export type InteractiveLifecycleHost = Pick<
 	| "contextUiMeasuredWidth"
 	| "contextUiRowMeans"
 	| "contextUiStart"
+	| "createBaseAutocompleteProvider"
 	| "customFooter"
 	| "customHeader"
 	| "defaultEditor"
@@ -562,6 +560,7 @@ export type InteractiveSelectorsHost = Pick<
 	| "contextUiMeasuredWidth"
 	| "contextUiRowMeans"
 	| "contextUiStart"
+	| "createBaseAutocompleteProvider"
 	| "customFooter"
 	| "customHeader"
 	| "defaultEditor"
@@ -650,6 +649,7 @@ export type InteractiveEventHost = Pick<
 	| "contextUiMeasuredWidth"
 	| "contextUiRowMeans"
 	| "contextUiStart"
+	| "createBaseAutocompleteProvider"
 	| "customFooter"
 	| "customHeader"
 	| "defaultEditor"
@@ -742,6 +742,7 @@ export type InteractiveCommandsHost = Pick<
 	| "contextUiMeasuredWidth"
 	| "contextUiRowMeans"
 	| "contextUiStart"
+	| "createBaseAutocompleteProvider"
 	| "customFooter"
 	| "customHeader"
 	| "defaultEditor"
@@ -836,6 +837,7 @@ export type InteractiveEditorHost = Pick<
 	| "contextUiMeasuredWidth"
 	| "contextUiRowMeans"
 	| "contextUiStart"
+	| "createBaseAutocompleteProvider"
 	| "customFooter"
 	| "customHeader"
 	| "defaultEditor"

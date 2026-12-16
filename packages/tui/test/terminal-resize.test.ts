@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { ScrollView } from "../src/components/layout/scroll-view.ts";
 import { VStack } from "../src/components/layout/v-stack.ts";
 import { Text } from "../src/components/text/text.ts";
+import { markComponentDirty } from "../src/render/render-context.ts";
 import { ProcessTerminal, refreshTerminalStreamSize, type Terminal } from "../src/terminal/terminal.ts";
 import { getCapabilities, setCapabilities } from "../src/terminal/terminal-image.ts";
 import { stripTerminalSequences } from "../src/text/ansi.ts";
@@ -315,17 +316,20 @@ class ResizableTerminal implements Terminal {
 	readonly kittyProtocolActive = false;
 	readonly writes: string[] = [];
 	private resizeHandler?: () => void;
+	input?: (data: string) => void;
 
 	constructor(columns: number, rows: number) {
 		this.columns = columns;
 		this.rows = rows;
 	}
 
-	start(_onInput: (data: string) => void, onResize: () => void): void {
+	start(onInput: (data: string) => void, onResize: () => void): void {
+		this.input = onInput;
 		this.resizeHandler = onResize;
 	}
 	stop(): void {
 		this.resizeHandler = undefined;
+		this.input = undefined;
 	}
 	async drainInput(): Promise<void> {}
 	write(data: string): void {
@@ -519,6 +523,75 @@ test("fullscreen resize keeps a detached viewport windowed", () => {
 	}
 });
 
+test("detached resize keeps the message, not the old estimated row number", () => {
+	const terminal = new ResizableTerminal(120, 25);
+	const document = new Container();
+	const transcript = new TranscriptContainer();
+	document.addChild({ render: () => ["header"], invalidate() {} });
+	document.addChild(transcript);
+	for (let i = 0; i < 200; i++) {
+		transcript.addChild({
+			render: (width) => Array.from({ length: i % 2 ? 1 : width < 80 ? 42 : 25 }, (_, j) => `message ${i}:${j}`),
+			invalidate() {},
+		});
+	}
+	const tui = mountTranscript(terminal, document);
+	tui.start();
+	try {
+		tui.renderNow();
+		tui.scrollBy(-23);
+		tui.renderNow();
+		const first = stripTerminalSequences(tui.getScreenLines()[0]!);
+		assert.equal(first, "message 196:5");
+		for (const width of [60, 100, 70, 120]) {
+			terminal.resize(width, 20);
+			tui.renderNow();
+			assert.equal(stripTerminalSequences(tui.getScreenLines()[0]!), first);
+			assert.equal(tui.isFollowingOutput, false);
+		}
+	} finally {
+		tui.stop();
+	}
+});
+
+test("selected text stays attached while scrolling into unmeasured history and searching", async () => {
+	const terminal = new ResizableTerminal(80, 24);
+	const transcript = new TranscriptContainer();
+	for (let i = 0; i < 500; i++) {
+		transcript.addChild({ render: () => [`message ${i}`], invalidate() {} });
+	}
+	const copied: string[] = [];
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copyOnSelect: false,
+		copySelection: async (text) => {
+			copied.push(text);
+			return true;
+		},
+	});
+	tui.setLayoutRoot(new ScrollView(transcript, { follow: "end", primary: true }));
+	tui.start();
+	try {
+		tui.renderNow();
+		terminal.input!("\x1b[<0;1;4M");
+		terminal.input!("\x1b[<32;12;4M");
+		terminal.input!("\x1b[<0;12;4m");
+		assert.ok(tui.hasActiveSelection());
+		for (let i = 0; i < 4; i++) {
+			tui.scrollBy(-21);
+			tui.renderNow();
+		}
+		assert.ok(await tui.copyActiveSelectionToClipboard());
+		assert.equal(transcript.transcriptIndex.allMeasured(), false);
+		terminal.input!("\x1b[102;6u");
+		tui.renderNow();
+		assert.ok(transcript.transcriptIndex.allMeasured());
+		assert.ok(await tui.copyActiveSelectionToClipboard());
+		assert.deepEqual(copied, ["message 479", "message 479"]);
+	} finally {
+		tui.stop();
+	}
+});
+
 test("WezTerm resize overwrites text before placing Kitty images without blanking text rows", () => {
 	const capabilities = getCapabilities();
 	const pane = process.env.WEZTERM_PANE;
@@ -564,6 +637,83 @@ test("fullscreen rows erase only the cells after their text", () => {
 		assert.ok(rows.get(3)!.endsWith("\x1b[K"), "an empty row is erased");
 	} finally {
 		tui.stop();
+	}
+});
+
+test("fullscreen skips identical writes without losing IME moves, full repaints or width changes", () => {
+	const terminal = new ResizableTerminal(8, 2);
+	const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
+	let input = `ab${CURSOR_MARKER}cd`;
+	const root = { render: () => ["a\tb字cdef", input], invalidate() {} };
+	tui.setLayoutRoot(root);
+	tui.start();
+	try {
+		tui.renderNow();
+		assert.equal(stripTerminalSequences(tui.getScreenLines()[0]!), "a   b字c");
+		terminal.writes.length = 0;
+		tui.renderNow();
+		assert.equal(terminal.writes.length, 0);
+		input = `abc${CURSOR_MARKER}d`;
+		markComponentDirty(root);
+		tui.renderNow();
+		assert.deepEqual(terminal.writes, [`${SYNC_BEGIN}\x1b[2;4H\x1b[?25l${SYNC_END}`]);
+		tui.setShowHardwareCursor(true);
+		tui.renderNow();
+		assert.ok(terminal.writes.at(-1)!.includes("\x1b[2;4H\x1b[?25h"));
+		terminal.resize(8, 2);
+		tui.renderNow();
+		assert.equal(rowWrites(terminal.writes.at(-1)!).size, 2);
+		terminal.resize(12, 2);
+		tui.renderNow();
+		assert.equal(stripTerminalSequences(tui.getScreenLines()[0]!), "a   b字cdef");
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("regular sparse edits skip clean rows, but growing the viewport content still scrolls", () => {
+	const terminal = new ResizableTerminal(20, 5);
+	const tui = new TuiMainScreen(terminal);
+	const rows = new Text("top\nkeep1\nkeep2\nkeep3\nbottom", 0, 0);
+	tui.addChild(rows);
+	tui.start();
+	try {
+		tui.renderNow();
+		terminal.writes.length = 0;
+		rows.setText("first\nkeep1\nkeep2\nkeep3\nlast");
+		tui.renderNow();
+		const patch = terminal.writes.join("");
+		assert.match(patch, /first.*\r\x1b\[4B\x1b\[2Klast/);
+		assert.ok(!patch.includes("keep"));
+		assert.equal(tui.captureRenderState().hardwareCursorRow, 4);
+		terminal.writes.length = 0;
+		rows.setText("changed\nkeep1\nkeep2\nkeep3\nlast\nextra");
+		tui.renderNow();
+		assert.ok(terminal.writes.join("").includes("\r\n\x1b[2Kextra"));
+		assert.equal(tui.captureRenderState().previousViewportTop, 1);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("explicit ancestor invalidation refreshes even the regular transcript's offscreen prefix", () => {
+	const tui = new TuiMainScreen(new ResizableTerminal(40, 5));
+	const document = new Container();
+	const chat = new TranscriptContainer();
+	let label = "old";
+	chat.addChild({ render: () => [label], invalidate() {} });
+	chat.addChild({ render: () => Array<string>(150).fill("row"), invalidate() {} });
+	document.addChild(chat);
+	tui.addChild(document);
+	tui.start();
+	try {
+		tui.renderNow();
+		label = "new";
+		markComponentDirty(document);
+		tui.renderNow();
+		assert.equal(tui.captureRenderState().previousRawLines[0], "new");
+	} finally {
+		tui.stop({ preserveScreen: true });
 	}
 });
 

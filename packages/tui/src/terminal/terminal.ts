@@ -35,10 +35,6 @@ export function parseKeyboardProtocolNegotiationSequence(
 	return undefined;
 }
 
-function isKeyboardProtocolNegotiationSequencePrefix(sequence: string): boolean {
-	return sequence === "\x1b[" || /^\x1b\[\?[\d;]*$/.test(sequence);
-}
-
 export function isAppleTerminalSession(): boolean {
 	return process.platform === "darwin" && process.env.TERM_PROGRAM === "Apple_Terminal";
 }
@@ -255,20 +251,11 @@ export class ProcessTerminal implements Terminal {
 		this.queryAndEnableKittyProtocol();
 	}
 
-	/**
-	 * Set up StdinBuffer to split batched input into individual sequences.
-	 * This ensures components receive single events, making matchesKey/isKeyRelease work correctly.
-	 *
-	 * Also watches for Kitty protocol response and enables it when detected.
-	 * This is done here (after stdinBuffer parsing) rather than on raw stdin
-	 * to handle the case where the response arrives split across multiple events.
-	 */
+	/** Split batched input before handling terminal replies, which can span multiple reads. */
 	private setupStdinBuffer(): void {
 		this.stdinBuffer = new StdinBuffer({ escapeTimeout: resolveEscapeTimeoutMs() });
-
-		// Forward individual sequences to the input handler
 		this.stdinBuffer.on("data", (sequence) => {
-			if (isProgramStatusReply(sequence)) {
+			if (sequence[1] === "]" && isProgramStatusReply(sequence)) {
 				if (this.programStatusQueryPending) {
 					this.programStatusQueryPending = false;
 					this.programStatusSupported = true;
@@ -276,29 +263,17 @@ export class ProcessTerminal implements Terminal {
 				}
 				return;
 			}
-			const negotiation = this.readKeyboardProtocolNegotiationSequence(sequence);
-			if (negotiation === "pending") {
-				this.scheduleKeyboardProtocolNegotiationBufferFlush();
-				return; // Wait briefly for the rest of a split Kitty response.
+			// StdinBuffer may have timed out a CSI prefix. If the next key cannot
+			// continue it, replay the prefix before considering the key on its own.
+			const prefix = this.keyboardProtocolNegotiationBuffer;
+			if (prefix) {
+				if (this.handleKeyboardProtocolNegotiationSequence(sequence, prefix)) return;
+				this.flushKeyboardProtocolNegotiationBufferAsInput();
 			}
-			if (negotiation && this.handleKeyboardProtocolNegotiationSequence(negotiation.parsed)) {
-				return;
-			}
-
-			this.forwardInputSequence(negotiation?.sequence ?? sequence);
+			if (!this.handleKeyboardProtocolNegotiationSequence(sequence)) this.inputHandler?.(sequence);
 		});
-
-		// Re-wrap paste content with bracketed paste markers for existing editor handling
-		this.stdinBuffer.on("paste", (content) => {
-			if (this.inputHandler) {
-				this.inputHandler(`\x1b[200~${content}\x1b[201~`);
-			}
-		});
-
-		// Handler that pipes stdin data through the buffer
-		this.stdinDataHandler = (data: string) => {
-			this.stdinBuffer!.process(data);
-		};
+		this.stdinBuffer.on("paste", (content) => this.inputHandler?.(`\x1b[200~${content}\x1b[201~`));
+		this.stdinDataHandler = (data) => this.stdinBuffer!.process(data);
 	}
 
 	/**
@@ -331,97 +306,55 @@ export class ProcessTerminal implements Terminal {
 		this.writeProgramStatus();
 	}
 
-	private handleKeyboardProtocolNegotiationSequence(
-		negotiationSequence: KeyboardProtocolNegotiationSequence,
-	): boolean {
-		this.clearKeyboardProtocolNegotiationBuffer();
-		if (negotiationSequence.type === "device-attributes") {
-			if (this.pendingKeyboardProtocolDeviceAttributes === 0) return false;
-			this.pendingKeyboardProtocolDeviceAttributes -= 1;
-			// The last owed DA answers the latest query, which got no program status reply first. Earlier DA
-			// replies belong to queries from before a restart.
-			if (this.pendingKeyboardProtocolDeviceAttributes === 0) this.programStatusQueryPending = false;
-		}
-		if (negotiationSequence.type === "kitty-flags") {
-			if (negotiationSequence.flags !== 0) {
-				this.disableModifyOtherKeys();
-				if (!this._kittyProtocolActive) {
-					this._kittyProtocolActive = true;
-					setKittyProtocolActive(true);
-				}
-			} else {
-				this.enableModifyOtherKeys();
-			}
-			return true;
-		}
+	/** Consume a negotiation reply or prefix. Unsolicited DA replies are forwarded intact. */
+	private handleKeyboardProtocolNegotiationSequence(chunk: string, prefix = ""): boolean {
+		const sequence = prefix + chunk;
+		// Once CSI ? is buffered, only the new parameters need checking. A delayed
+		// reply can arrive one digit at a time after the initial sequence timeout.
+		const hasHeader = prefix.length >= 3;
+		if (!hasHeader && sequence !== "\x1b[" && !sequence.startsWith("\x1b[?")) return false;
+		const partial = /^[\d;]*$/.test(hasHeader ? chunk : sequence.slice(3));
+		const reply = partial ? undefined : parseKeyboardProtocolNegotiationSequence(sequence);
+		if (!partial && !reply) return false;
 
-		if (!this._kittyProtocolActive) {
+		this.clearKeyboardProtocolNegotiationBuffer();
+		if (!reply) {
+			this.keyboardProtocolNegotiationBuffer = sequence;
+			this.keyboardProtocolBufferFlushTimer = setTimeout(
+				() => this.flushKeyboardProtocolNegotiationBufferAsInput(),
+				KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS,
+			);
+		} else if (reply.type === "device-attributes") {
+			if (this.pendingKeyboardProtocolDeviceAttributes === 0) {
+				this.inputHandler?.(sequence);
+				return true;
+			}
+			// Only the last owed DA ends the latest status query. Earlier replies predate a restart.
+			this.pendingKeyboardProtocolDeviceAttributes--;
+			if (this.pendingKeyboardProtocolDeviceAttributes === 0) this.programStatusQueryPending = false;
+			if (!this._kittyProtocolActive) this.enableModifyOtherKeys();
+		} else if (reply.flags === 0) {
 			this.enableModifyOtherKeys();
+		} else {
+			this.disableModifyOtherKeys();
+			if (!this._kittyProtocolActive) {
+				this._kittyProtocolActive = true;
+				setKittyProtocolActive(true);
+			}
 		}
 		return true;
 	}
 
-	/** Returns the parsed negotiation reply with its full (possibly reassembled) sequence. */
-	private readKeyboardProtocolNegotiationSequence(
-		sequence: string,
-	): { parsed: KeyboardProtocolNegotiationSequence; sequence: string } | "pending" | undefined {
-		if (this.keyboardProtocolNegotiationBuffer) {
-			const bufferedSequence = this.keyboardProtocolNegotiationBuffer + sequence;
-			const negotiationSequence = parseKeyboardProtocolNegotiationSequence(bufferedSequence);
-			if (negotiationSequence) {
-				this.clearKeyboardProtocolNegotiationBuffer();
-				return { parsed: negotiationSequence, sequence: bufferedSequence };
-			}
-			if (isKeyboardProtocolNegotiationSequencePrefix(bufferedSequence)) {
-				this.setKeyboardProtocolNegotiationBuffer(bufferedSequence);
-				return "pending";
-			}
-			this.flushKeyboardProtocolNegotiationBufferAsInput();
-		}
-
-		const negotiationSequence = parseKeyboardProtocolNegotiationSequence(sequence);
-		if (negotiationSequence) return { parsed: negotiationSequence, sequence };
-		if (isKeyboardProtocolNegotiationSequencePrefix(sequence)) {
-			this.setKeyboardProtocolNegotiationBuffer(sequence);
-			return "pending";
-		}
-		return undefined;
-	}
-
-	private setKeyboardProtocolNegotiationBuffer(sequence: string): void {
-		this.clearKeyboardProtocolNegotiationBufferFlushTimer();
-		this.keyboardProtocolNegotiationBuffer = sequence;
-	}
-
 	private clearKeyboardProtocolNegotiationBuffer(): void {
-		this.clearKeyboardProtocolNegotiationBufferFlushTimer();
+		if (this.keyboardProtocolBufferFlushTimer) clearTimeout(this.keyboardProtocolBufferFlushTimer);
+		this.keyboardProtocolBufferFlushTimer = undefined;
 		this.keyboardProtocolNegotiationBuffer = "";
 	}
 
 	private flushKeyboardProtocolNegotiationBufferAsInput(): void {
-		if (!this.keyboardProtocolNegotiationBuffer) return;
 		const sequence = this.keyboardProtocolNegotiationBuffer;
 		this.clearKeyboardProtocolNegotiationBuffer();
-		this.forwardInputSequence(sequence);
-	}
-
-	private scheduleKeyboardProtocolNegotiationBufferFlush(): void {
-		if (!this.keyboardProtocolNegotiationBuffer || this.keyboardProtocolBufferFlushTimer) return;
-		this.keyboardProtocolBufferFlushTimer = setTimeout(() => {
-			this.keyboardProtocolBufferFlushTimer = undefined;
-			this.flushKeyboardProtocolNegotiationBufferAsInput();
-		}, KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS);
-	}
-
-	private clearKeyboardProtocolNegotiationBufferFlushTimer(): void {
-		if (!this.keyboardProtocolBufferFlushTimer) return;
-		clearTimeout(this.keyboardProtocolBufferFlushTimer);
-		this.keyboardProtocolBufferFlushTimer = undefined;
-	}
-
-	private forwardInputSequence(sequence: string): void {
-		if (!this.inputHandler) return;
-		this.inputHandler(sequence);
+		if (sequence) this.inputHandler?.(sequence);
 	}
 
 	private enableModifyOtherKeys(): void {

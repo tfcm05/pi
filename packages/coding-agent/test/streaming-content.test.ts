@@ -4,8 +4,10 @@ import type { AssistantMessage } from "pi-ai";
 import { setCapabilityOverrides, Text, type TUI, truncateToWidth } from "pi-tui";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/messages/assistant-message.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/messages/bash-execution.ts";
+import { CompactionSummaryContent, SummaryMessageComponent } from "../src/modes/interactive/components/messages/summary-message.ts";
 import { ToolExecutionComponent, type ToolRenderers } from "../src/modes/interactive/components/messages/tool-execution.ts";
 import { DeferredDisplay } from "../src/modes/interactive/view/streaming-content-coalesce.ts";
+import { writeRenderers } from "../src/tools/renderers/write.ts";
 import { DEFAULT_MAX_BYTES } from "../src/tools/truncate.ts";
 import { getMarkdownTheme, initTheme, theme } from "../src/ui-kit/theme/theme.ts";
 import { VisualLinePreview } from "../src/ui-kit/visual-truncate.ts";
@@ -26,6 +28,46 @@ test("a deferred row invalidates once per burst and doesn't replay dropped or fl
 	display.defer();
 	display.flush();
 	assert.deepEqual(calls, ["dirty", "apply", "dirty", "dirty", "apply"]);
+});
+
+test("offscreen summaries defer locale formatting and transform only the expanded body", (t) => {
+	const formatted = (120000).toLocaleString();
+	const locale = t.mock.method(Number.prototype, "toLocaleString");
+	const calls: string[] = [];
+	const row = new SummaryMessageComponent(new CompactionSummaryContent(120000, "body"), getMarkdownTheme(), 1, [
+		(text, context) => {
+			calls.push(`${context.messageType}:${text}`);
+			return `transformed ${text}`;
+		},
+	]);
+	row.setExpanded(true);
+	row.invalidate();
+	row.setExpanded(false);
+	assert.equal(locale.mock.callCount(), 0);
+	const lines = () => stripAnsi(row.render(90).join("\n"));
+	assert.ok(lines().includes(`[compaction] Compacted from ${formatted} tokens`));
+	assert.deepEqual(calls, []);
+	row.handleMouse({
+		type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1,
+		width: 90, height: 3, shift: false, alt: false, ctrl: false,
+	});
+	assert.match(lines(), /transformed body/);
+	assert.deepEqual(calls, ["summary:body"]);
+	row.invalidate();
+	assert.ok(lines().includes(`Compacted from ${formatted} tokens`));
+	assert.equal(locale.mock.callCount(), 1);
+});
+
+test("an explicit summary invalidation refreshes extension highlighting without a render context", () => {
+	let color = "first";
+	const content = { tag: "branch", headline: "Original", summary: "```js\nx\n```" };
+	const row = new SummaryMessageComponent(content, { ...getMarkdownTheme(), highlightCode: () => [color] });
+	content.headline = "changed";
+	row.setExpanded(true);
+	assert.match(row.render(40).join("\n"), /first/);
+	color = "second";
+	row.invalidate();
+	assert.match(row.render(40).join("\n"), /Original[\s\S]*second/);
 });
 
 test("thinking runs keep their click targets and transforms see the end of an unchanged stream", () => {
@@ -96,6 +138,58 @@ test("collapsed output counts wrapped rows at either end without styling every s
 	}
 });
 
+test("rolling previews reuse only matching hidden rows at the same width", () => {
+	const measurements = {};
+	const first = "第一行".repeat(20);
+	const second = "second wrapped line ".repeat(8);
+	const check = (hidden: string[], width: number, expected: string[]) => {
+		const calls: string[] = [];
+		const lines = [...hidden, "last"];
+		const style = (line: string) => theme.fg("toolOutput", line);
+		const preview = new VisualLinePreview({
+			text: lines.join("\n"),
+			measurements,
+			maxVisualLines: 1,
+			keep: "end",
+			styleLine(line) {
+				calls.push(line);
+				return style(line);
+			},
+			formatHint: (n) => `hidden ${n}`,
+		});
+		const all = new Text(lines.map(style).join("\n"), 0, 0).render(width);
+		assert.deepEqual(preview.render(width), [`hidden ${all.length - 1}`, all.at(-1)]);
+		assert.deepEqual(calls, [...expected, "last"]);
+	};
+	check([first, second], 40, [first, second]);
+	check([second], 40, []);
+	check([second, first], 40, [first]);
+	check([second, first], 60, [second, first]);
+});
+
+test("streamed writes keep the prefix, expand deferred lines and replace a changing tail", () => {
+	const row = new ToolExecutionComponent("write", "id", { path: "a.ts" }, {}, writeRenderers, ui, "/tmp");
+	const lines = Array.from({ length: 100 }, (_, i) => `const value${i} = ${i};`);
+	const content = `${lines.join("\r\n")}\r\n\tconst tail`;
+	const output = () => stripAnsi(row.render(100).join("\n"));
+	row.updateArgs({ path: "a.ts", content });
+	assert.match(output(), /91 more lines, 101 total/);
+	assert.doesNotMatch(output(), /value10 |tail/);
+	row.setExpanded(true);
+	assert.match(output(), /value50 = 50;[\s\S]*value99 = 99;[\s\S]*const tail/);
+	row.updateArgs({ path: "a.ts", content: `${content} = true;\n\n` });
+	assert.match(output(), /const tail = true;/);
+	row.setExpanded(false);
+	assert.match(output(), /91 more lines, 101 total/);
+	row.setArgsComplete();
+	row.setExpanded(true);
+	assert.match(output(), /const tail = true;/);
+	row.updateResult({ content: [{ type: "text", text: "written" }], isError: false });
+	assert.doesNotMatch(output(), /written/);
+	row.updateResult({ content: [{ type: "text", text: "permission denied" }], isError: true });
+	assert.match(output(), /permission denied/);
+});
+
 test("large command bursts keep full normalized output but render only the truncated tail", () => {
 	const row = new BashExecutionComponent("demo", ui);
 	const prefix = "first\n".repeat(150000);
@@ -114,6 +208,23 @@ test("large command bursts keep full normalized output but render only the trunc
 		assert.match(output, /last/);
 		assert.match(output, /complete\.log/);
 		assert.doesNotMatch(output, /first|xxxx/);
+	}
+});
+
+test("command previews keep the same padded tail and count a final LF only when retained", () => {
+	for (const n of [19, 20, 2001]) {
+		const row = new BashExecutionComponent("demo", ui);
+		const word = "x".repeat(2055);
+		row.appendOutput(`${"log\n".repeat(n - 1)}${word}\n`);
+		row.setComplete(0, false);
+		for (const width of [40, 90]) {
+			const output = row.render(width);
+			const text = theme.fg("muted", word) + (n === 2001 ? "" : `\n${theme.fg("muted", "")}`);
+			assert.deepEqual(output.slice(3, 23), new Text(text, 1, 0).render(width).slice(-20));
+			const count = n === 2001 ? 1980 : n - 19;
+			if (count) assert.ok(stripAnsi(output.join("\n")).includes(`${count} more lines`));
+			else assert.doesNotMatch(stripAnsi(output.join("\n")), /more lines/);
+		}
 	}
 });
 

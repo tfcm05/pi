@@ -9,8 +9,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Container, ScrollView, TuiMainScreen } from "pi-tui";
+import { Container, ScrollView, TranscriptContainer, TuiMainScreen } from "pi-tui";
+import { runWithCapturedExit } from "../src/cli/daemon-server.ts";
 import { CustomEditor } from "../src/modes/interactive/components/editors/custom-editor.ts";
+import { createMermaidMarkdownTransformer, ensureLovelyMermaidLoaded } from "../src/modes/interactive/components/render/mermaid.ts";
 import type { InteractiveEditorHost, InteractiveEventHost } from "../src/modes/interactive/mode/interactive-host.ts";
 import {
 	addMessageToChat,
@@ -18,8 +20,10 @@ import {
 	handleSessionCommand,
 	loadOlderContextUi,
 	mountContextUiWindow,
+	recalibrateTranscriptFromLayout,
 	renderInitialMessages,
 	setupKeyHandlers,
+	shutdown,
 	syncContextUiState,
 } from "../src/modes/interactive/mode/interactive-controller.ts";
 import {
@@ -34,8 +38,7 @@ import { SessionManager } from "../src/persistence/session-manager.ts";
 import { createAgentSession } from "../src/session/sdk.ts";
 import { KeybindingsManager } from "../src/settings/keybindings.ts";
 import type { SessionEntry } from "../src/shared/schema/session-entry.ts";
-import { getEditorTheme, getMarkdownTheme, initTheme } from "../src/ui-kit/theme/theme.ts";
-import { loadSyntaxHighlight } from "../src/utils/lazy.ts";
+import { getEditorTheme, getMarkdownTheme, initTheme, onThemeChange, setTheme } from "../src/ui-kit/theme/theme.ts";
 
 initTheme();
 
@@ -51,7 +54,7 @@ function makeHost() {
 		showCursor: () => {},
 	};
 	const ui = new TuiMainScreen(terminal as never, false, undefined);
-	const chatContainer = new Container();
+	const chatContainer = new TranscriptContainer();
 	const keybindings = new KeybindingsManager();
 	const editor = new CustomEditor(ui, getEditorTheme(), keybindings);
 
@@ -159,15 +162,69 @@ function chatText(chatContainer: Container): string {
 		.join("\n");
 }
 
-test("a plain first paint needs no redraw when deferred grammars arrive", async () => {
-	const markdown = getMarkdownTheme();
-	const plain = markdown.highlightCode?.("plain");
-	assert.ok(plain?.[0]?.includes("plain"));
-	const syntax = loadSyntaxHighlight();
-	const initial = syntax.getHighlightLanguageCount();
-	assert.equal(await syntax.loadAllHighlightLanguages(), false);
-	assert.ok(syntax.getHighlightLanguageCount() > initial);
-	assert.deepEqual(markdown.highlightCode?.("plain"), plain);
+test("only top-level diagrams schedule a Mermaid repaint, once per transformer", async () => {
+	let ready = 0;
+	const transform = createMermaidMarkdownTransformer({ getMode: () => "streaming", onReady: () => ready++ });
+	const context = { messageType: "assistant", isStreaming: false, availableWidth: 80 } as const;
+	const prose = "see [link]\r\n\r\n[link]: /test\r\n\r\n```js\n// mermaid\n```";
+	const nested = "> ```mermaid\n> graph LR\n> A-->B\n> ```";
+	const diagram = "~~~Mermaid example\ngraph LR\nA-->B\n~~~";
+	for (const text of [prose, nested]) assert.equal(transform(text, context), text);
+	assert.equal(transform(diagram, context), diagram);
+	assert.equal(transform(diagram, context), diagram);
+	await ensureLovelyMermaidLoaded();
+	assert.equal(ready, 1);
+	assert.notEqual(transform(diagram, context), diagram);
+	assert.equal(transform(diagram, { ...context, availableWidth: 1 }), diagram);
+	for (const text of [prose, nested]) assert.equal(transform(text, context), text);
+});
+
+test("interactive and signal shutdown both finish async disposal before releasing the daemon client", async () => {
+	for (const fromSignal of [false, true]) {
+		const { host, ui } = makeHost();
+		const order: string[] = [];
+		Object.assign(ui.terminal, { drainInput: async () => order.push("drain") });
+		Object.assign(host, {
+			runtimeHost: {
+				async dispose() {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					order.push("disposed");
+				},
+			},
+			settingsManager: { getFullscreenExitOutput: () => "transcript", getShowTerminalProgress: () => false },
+			sessionManager: SessionManager.inMemory(),
+			themeController: { disableAutoSync() {} },
+			extensionTerminalInputSubscriptions: new Set(),
+			pendingBashComponents: [],
+			statusContainer: new Container(),
+			footer: { dispose() {} },
+			footerDataProvider: { dispose() {} },
+			signalCleanupHandlers: [],
+			programResume: { clear: () => order.push("clear") },
+			stopInteractiveTui: () => order.push("stop"),
+			markTerminalRestored: () => order.push("release"),
+		});
+		assert.equal(await runWithCapturedExit(() => shutdown(host, { fromSignal })), 0);
+		assert.deepEqual(
+			order,
+			fromSignal ? ["disposed", "drain", "stop", "release"] : ["drain", "clear", "stop", "disposed", "release"],
+		);
+	}
+});
+
+test("a stopped theme listener cannot repaint a later client or clear its replacement", (t) => {
+	const calls: string[] = [];
+	const first = onThemeChange(() => calls.push("first"));
+	const second = onThemeChange(() => calls.push("second"));
+	t.after(() => {
+		second();
+		initTheme();
+	});
+	first();
+	setTheme("dark");
+	second();
+	setTheme("light");
+	assert.deepEqual(calls, ["second"]);
 });
 
 test("first paint and /session count the whole file without opening compacted history", async (t) => {
@@ -315,6 +372,48 @@ test("a tool delta updates its own row and still mounts new calls in the live pa
 	assert.match(chatText(chatContainer), /edited\.ts/);
 });
 
+test("restored tool failures and live aborts use the same retry count without leaving pending rows", async () => {
+	const { host, chatContainer } = makeHost();
+	Object.assign(host.session, { retryAttempt: 2 });
+	const call = { type: "toolCall", id: "read1", name: "read", arguments: { path: "bad.ts" } };
+	const message = assistantMessage([call]);
+	await handleEvent(host, { type: "message_start", message });
+	await handleEvent(host, { type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
+	Object.assign(message, { stopReason: "aborted" });
+	await handleEvent(host, { type: "message_end", message });
+	assert.match(chatText(chatContainer), /Aborted after 2 retry attempts/);
+	assert.equal(host.pendingTools.size, 0);
+	chatContainer.clear();
+	host.contextUiEntries = [{ type: "message", id: "a", parentId: null, timestamp: new Date(0).toISOString(), message }];
+	host.contextUiStart = 0;
+	mountContextUiWindow(host);
+	assert.match(chatText(chatContainer), /Aborted after 2 retry attempts/);
+	assert.equal(host.pendingTools.size, 0);
+});
+
+test("scrollbar calibration consumes measured transcript heights without rendering messages", (t) => {
+	const { host, chatContainer } = makeHost();
+	const entries = Array.from({ length: 52 }, (_, i): SessionEntry => ({
+		type: "message", id: String(i), parentId: null, timestamp: new Date(0).toISOString(),
+		message: { role: "user", content: `q${i}`, timestamp: i },
+	}));
+	syncContextUiState(host, entries, false);
+	mountContextUiWindow(host);
+	const index = chatContainer.transcriptIndex;
+	index.beginLayout(80);
+	const render = t.mock.method(chatContainer.children[2]!, "render");
+	recalibrateTranscriptFromLayout(host);
+	assert.equal(render.mock.callCount(), 0);
+	assert.equal(host.contextUiMeasuredWidth, 0);
+	const rows = chatContainer.render(80).length;
+	recalibrateTranscriptFromLayout(host);
+	assert.equal(render.mock.callCount(), 1);
+	assert.equal(host.contextUiMeasuredWidth, 80);
+	assert.equal(host.transcriptVirtualAbove, (rows - index.prefix(2)) / 48 * 4);
+	syncContextUiState(host, entries, false);
+	assert.equal(host.contextUiMeasuredWidth, 0, "a new window at the same width must recalibrate");
+});
+
 test("prepending history cannot freeze or replace a pending tool, even with a reused call id", async (t) => {
 	const { host, chatContainer } = makeHost();
 	host.contextUiStart = 1;
@@ -380,6 +479,8 @@ test("both the initial window and a prepended page keep the call for a leading t
 	view.updateLayout(before.length, 10, () => {});
 	view.scrollTo(2); // first row after the hint and its spacer
 	loadOlderContextUi(host);
+	assert.ok(chatContainer.transcriptIndex.allMeasured());
+	assert.equal(chatContainer.transcriptIndex.totalHeight(), view.contentHeight);
 	const after = chatContainer.render(80);
 	assert.equal(view.contentHeight, after.length);
 	assert.deepEqual(after.slice(view.scrollTop), before.slice(2));
@@ -473,6 +574,39 @@ test("restoreQueuedMessagesToEditor with empty queues reports 0 and does not tou
 	};
 	assert.equal(restoreQueuedMessagesToEditor(host), 0);
 	assert.equal(setTextCalls, 0, "empty queues never rewrite the editor");
+});
+
+test("bash mode follows the first nonblank character in the default editor and copied change callbacks", () => {
+	const { host, editor } = makeHost();
+	setupKeyHandlers(host);
+	const change = editor.onChange!;
+	editor.setText(" \n\u3000\n  !echo\ntail");
+	assert.equal(host.isBashMode, true);
+	const border = editor.borderColor;
+	editor.handleInput("x");
+	assert.equal(editor.borderColor, border);
+	editor.handleInput("\r");
+	assert.equal(host.isBashMode, false);
+
+	// A custom editor can invoke the copied callback with text unrelated to the default editor.
+	change("\n\t!!pwd");
+	assert.equal(host.isBashMode, true);
+	change(" \n\u3000");
+	assert.equal(host.isBashMode, false);
+	const changes: string[] = [];
+	editor.onChange = (text) => {
+		changes.push(text);
+		change(text);
+	};
+	editor.setText("first\n!second");
+	editor.handleInput("x");
+	assert.deepEqual(changes, ["first\n!second", "first\n!secondx"]);
+	assert.equal(host.isBashMode, false);
+
+	editor.onChange = change;
+	editor.getText = () => "!overridden";
+	editor.handleInput("y");
+	assert.equal(host.isBashMode, true);
 });
 
 test("double escape with action=none never opens a selector", async () => {

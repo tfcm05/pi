@@ -78,7 +78,7 @@ test("the bundled CLI loads extensions and optional packages without require(ESM
 	const extension = join(cwd, "example.ts");
 	writeFileSync(extension, `import { mock } from "node:test";
 		import {
-			createReadTool, CustomEditor, generateUnifiedPatch, getMarkdownTheme, initTheme, parseFrontmatter,
+			createReadTool, CustomEditor, generateUnifiedPatch, getMarkdownTheme, highlightCode, initTheme, parseFrontmatter,
 			resolveModelScopeWithDiagnostics,
 		} from "pi-coding-agent";
 		import { Editor, Markdown, Marked, stripTerminalSequences } from "pi-tui";
@@ -97,6 +97,8 @@ test("the bundled CLI loads extensions and optional packages without require(ESM
 			const validator = Compile(schema);
 			if (!validator.Check({ path: "file" }) || validator.Check({})) throw new Error("invalid tool schema");
 			initTheme("dark");
+			const query = "SELECT 42";
+			if (highlightCode(query, "SQL")[0] === highlightCode(query)[0]) throw new Error("missing SQL grammar");
 			const lexer = mock.method(Marked.prototype, "lexer");
 			const doc = new Markdown("**重点。**接着", 0, 0, getMarkdownTheme(), undefined, { renderLatex: false });
 			const [line] = doc.render(40);

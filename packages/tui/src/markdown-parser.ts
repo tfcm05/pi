@@ -4,6 +4,7 @@ import * as cjk from "marked-cjk-friendly";
 declare const PI_BUNDLED_NODE: boolean;
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 let runtime: typeof marked | undefined;
+let cjkEmphasis: marked.TokenizerObject["emStrong"];
 
 // In the Node bundle esbuild turns these literal requires into lazy initializers for the
 // same modules as the public Marked export. Source and unbundled ESM use normal imports.
@@ -20,12 +21,19 @@ export function lexMarkdownBlocks(source: string): marked.Token[] {
 
 export function createMarkdownParser(extensions: readonly marked.TokenizerExtension[]): marked.Marked {
 	const { Marked } = loadMarked();
-	const { default: markedCjkFriendly }: typeof cjk =
-		typeof PI_BUNDLED_NODE !== "undefined" && PI_BUNDLED_NODE ? require("marked-cjk-friendly") : cjk;
 	return new Marked({
 		extensions: [...extensions],
 		tokenizer: {
-			emStrong: markedCjkFriendly().tokenizer?.emStrong,
+			emStrong(src, maskedSrc, prevChar) {
+				// Marked probes emphasis at every inline token, even in links and ordinary text.
+				if (src[0] !== "*" && src[0] !== "_") return undefined;
+				if (!cjkEmphasis) {
+					const { default: markedCjkFriendly }: typeof cjk =
+						typeof PI_BUNDLED_NODE !== "undefined" && PI_BUNDLED_NODE ? require("marked-cjk-friendly") : cjk;
+					cjkEmphasis = markedCjkFriendly().tokenizer?.emStrong;
+				}
+				return cjkEmphasis?.call(this, src, maskedSrc, prevChar);
+			},
 			del(src) {
 				const match = STRICT_STRIKETHROUGH_REGEX.exec(src);
 				// Only false delegates to Marked's single-tilde rule. Leave unmatched text literal.

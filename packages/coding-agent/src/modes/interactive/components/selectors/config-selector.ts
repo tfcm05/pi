@@ -248,12 +248,10 @@ class ResourceList implements Component, Focusable {
 	public onToggle?: (item: ResourceItem, newEnabled: boolean) => void;
 	public onSwitchMode?: () => void;
 
-	private _focused = false;
 	get focused(): boolean {
-		return this._focused;
+		return this.searchInput.focused;
 	}
 	set focused(value: boolean) {
-		this._focused = value;
 		this.searchInput.focused = value;
 	}
 
@@ -513,9 +511,10 @@ class ResourceList implements Component, Focusable {
 			return;
 		}
 
-		// Pass to search input
+		const previous = this.searchInput.getValue();
 		this.searchInput.handleInput(data);
-		this.filterItems(this.searchInput.getValue());
+		const query = this.searchInput.getValue();
+		if (query !== previous) this.filterItems(query);
 		this.invalidate();
 	}
 

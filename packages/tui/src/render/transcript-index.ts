@@ -21,6 +21,21 @@ export function transcriptIndexFor(component: Component): TranscriptIndex | unde
 	return owners.get(component);
 }
 
+/** A previous width is a useful estimate for reflow, but never an exact measurement. */
+export const measuredSizes = new WeakMap<Component, { width: number; height: number }>();
+
+export function rememberHeight(component: Component, width: number, height: number): void {
+	const previous = measuredSizes.get(component);
+	if (previous?.width !== width || previous.height !== height) measuredSizes.set(component, { width, height });
+}
+
+/** Fold already-built left siblings into the next Fenwick cell. */
+function writeCell(tree: number[], i: number, height: number): void {
+	const start = i - (i & -i);
+	for (let j = i - 1; j > start; j -= j & -j) height += tree[j]!;
+	tree[i] = height;
+}
+
 /**
  * Prefix sums over a transcript's direct children.
  * Appends are amortized O(1); height updates and row lookups are O(log N). Other edits rebuild in O(N).
@@ -40,12 +55,12 @@ export class TranscriptIndex {
 		if (width === this.layoutWidth) return;
 		this.layoutWidth = width;
 		this.measuredCount = 0;
-		// Width changes reset heights, not ownership. Each cell covers lowbit(i) estimates.
+		// Keep the visible message at its old offset until the window can remeasure it.
 		for (let i = 1; i <= this.slots.length; i++) {
 			const slot = this.slots[i - 1]!;
 			slot.measured = false;
-			slot.height = UNMEASURED_FLOW_CHILD_HEIGHT;
-			this.fenwick[i] = (i & -i) * slot.height;
+			slot.height = measuredSizes.get(slot.component)?.height ?? UNMEASURED_FLOW_CHILD_HEIGHT;
+			writeCell(this.fenwick, i, slot.height);
 		}
 	}
 
@@ -190,15 +205,11 @@ export class TranscriptIndex {
 		for (const slot of this.slots) this.bind(slot);
 	}
 
-	/** Bind the next slot and fold its already-built left siblings into the new Fenwick cell. */
 	private bind(slot: Slot): void {
 		const i = this.fenwick.length;
 		owners.set(slot.component, this);
 		this.byComponent.set(slot.component, i - 1);
 		if (slot.measured) this.measuredCount++;
-		let height = slot.height;
-		const start = i - (i & -i);
-		for (let j = i - 1; j > start; j -= j & -j) height += this.fenwick[j]!;
-		this.fenwick.push(height);
+		writeCell(this.fenwick, i, slot.height);
 	}
 }
