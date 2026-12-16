@@ -1,9 +1,9 @@
 /** Extension loader: native ESM with a jiti compatibility path. */
 
 import * as fs from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, findPackageJSON, isBuiltin } from "node:module";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Provider } from "pi-ai";
 import type { KeyId } from "pi-tui";
 import type { createJiti, Jiti, JitiResolveOptions, ModuleCache, NodeModule } from "jiti";
@@ -585,11 +585,16 @@ const JITI_SCRIPT = /\.[cm]?[jt]sx?$/i;
 function evaluateJitiModule(
 	jiti: Jiti,
 	entry: string,
+	create: typeof createJiti,
 	deferred?: { source: string; onRead: (file: string, source: string) => void },
 ): unknown {
-	const root = path.dirname(entry);
-	const isDependency = (file: string) => path.relative(root, file).split(path.sep).includes("node_modules");
+	// An installed extension owns its package, not its hoisted siblings or nested dependencies.
+	const root = entry.match(/^.*[/\\]node_modules[/\\](?:@[^/\\]+[/\\])?[^/\\]+[/\\]/s)?.[0];
+	const isDependency = (file: string) =>
+		file.includes(`${path.sep}node_modules${path.sep}`, root && file.startsWith(root) ? root.length - 1 : 0);
 	const json = new Map<string, unknown>();
+	let packages: Jiti | undefined;
+	const { virtualModules, alias } = jiti.options;
 
 	function load(local: Jiti, file: string, async: boolean): unknown {
 		if (json.has(file)) return json.get(file);
@@ -616,13 +621,15 @@ function evaluateJitiModule(
 			const local = mod.require as Jiti;
 			const originalImport = local.import;
 			function resolve(id: string, async: boolean, options?: JitiResolveOptions): string | undefined {
-				if (!id.startsWith(".") && !id.startsWith("file:") && !path.isAbsolute(id)) return undefined;
+				const pathLike = id.startsWith(".") || id.startsWith("file:") || path.isAbsolute(id);
+				if (!pathLike && (async || isBuiltin(id) || (virtualModules && id in virtualModules) || alias?.[id])) return;
 				const name = id.startsWith("file:") ? fileURLToPath(id) : id;
 				const target = async ? local.esmResolve(name, options) : local.resolve(name);
 				if (!target) return undefined;
 				const file = async ? fileURLToPath(target) : target;
-				if (modules[file] || isDependency(file)) return undefined;
-				return JITI_SCRIPT.test(file) || file.endsWith(".json") ? file : undefined;
+				if (modules[file]) return undefined;
+				if (isDependency(file)) return !async && file.endsWith(".js") ? file : undefined;
+				return pathLike && (JITI_SCRIPT.test(file) || file.endsWith(".json")) ? file : undefined;
 			}
 			local.import = async <T>(id: string, options?: JitiResolveOptions & { default?: true }) => {
 				const file = resolve(id, true, options);
@@ -632,7 +639,13 @@ function evaluateJitiModule(
 			};
 			mod.require = Object.assign((id: string) => {
 				const file = resolve(id, false);
-				return file ? load(local, file, false) : local(id);
+				if (!file) return local(id);
+				if (!isDependency(file)) return load(local, file, false);
+				// jiti can inherit an ESM package type across node_modules. Only share
+				// require's cache for loaded packages or JS with no package scope of its own.
+				if (!require.cache[file]?.loaded && findPackageJSON(pathToFileURL(file))) return local(file);
+				packages ??= create(entry, { ...jiti.options, moduleCache: true });
+				return packages(file);
 			}, local);
 			return true;
 		},
@@ -670,7 +683,7 @@ async function loadExtensionModule(extensionPath: string): Promise<ExtensionFact
 			// A computed dependency can first reveal its format after the factory
 			// has started. The Node hook is synchronous and cannot replay the entry.
 			loadDeferred(dependency, source, onRead) {
-				return evaluateJitiModule(createNodeJiti(file, jitiOptions), dependency, { source, onRead });
+				return evaluateJitiModule(createNodeJiti(file, jitiOptions), dependency, createNodeJiti, { source, onRead });
 			},
 			onDiagnostic:
 				process.env.PI_EXTENSION_CACHE_DEBUG === "1" ? (message: string) => console.warn(message) : undefined,
@@ -686,7 +699,9 @@ async function loadExtensionModule(extensionPath: string): Promise<ExtensionFact
 	}
 	const createJitiImpl = await getCreateJiti();
 	const jiti = createJitiImpl(import.meta.url, jitiOptions);
-	const mod = isBunBinary || !JITI_SCRIPT.test(file) ? await jiti.import(file) : await evaluateJitiModule(jiti, file);
+	const mod = isBunBinary || !JITI_SCRIPT.test(file)
+		? await jiti.import(file)
+		: await evaluateJitiModule(jiti, file, createJitiImpl);
 	const factory = (mod as { default?: unknown } | undefined)?.default ?? mod;
 	return typeof factory === "function" ? (factory as ExtensionFactory) : undefined;
 }

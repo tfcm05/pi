@@ -373,6 +373,41 @@ for (const mode of ["disabled", "fallback", "deferred"] as const) {
 	});
 }
 
+test("jiti shares manifestless CommonJS dependencies with Node in either load order under an ESM parent", async (t) => {
+	const cwd = extensionDir(t);
+	const installed = join(cwd, "node_modules", "@scope", "extension");
+	mkdirSync(join(installed, "src"), { recursive: true });
+	const entry = join(installed, "src", "extension.cts");
+	const require = createRequire(entry);
+	const dir = join(cwd, "node_modules", "dependency");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(cwd, "package.json"), `{"type":"module"}`);
+	writeFileSync(join(dir, "index.js"), `module.exports = { state: {}, default: 42 };`);
+	writeFileSync(join(dir, "child.js"), `module.exports = { state: require("./initial.cts").state };`);
+	writeFileSync(join(dir, "initial.cts"), `export const state: { count?: number } = {};`);
+	const helper = join(installed, "helper.js");
+	writeFileSync(helper, `module.exports = 0;`);
+	assert.equal(require(helper), 0);
+	const host = require("dependency") as { state: { ready?: boolean } };
+	host.state.ready = true;
+	writeFileSync(entry, `const dep = require("dependency");
+		const child = require("dependency/child");
+		export default async () => {
+			if (!dep.state.ready) throw new Error("duplicate host dependency");
+			if ((await import("dependency")).default.state !== dep.state) throw new Error("wrong import default");
+			child.state.count = (child.state.count ?? 0) + 1;
+			if (require("../helper.js") !== child.state.count) throw new Error("stale local helper");
+		};`);
+	for (const count of [1, 2]) {
+		writeFileSync(helper, `module.exports = ${count};`);
+		const result = await loadExtensionsCached([entry], cwd);
+		assert.deepEqual(result.errors, []);
+		assert.equal(require("dependency"), host);
+		assert.deepEqual(require("dependency/child"), { state: { count } });
+		assert.equal(require(helper), 0);
+	}
+});
+
 test("a top-level dynamic link failure never replays an already executing graph", async (t) => {
 	const cwd = extensionDir(t);
 	const entry = join(cwd, "extension.ts");
