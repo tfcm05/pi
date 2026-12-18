@@ -7,23 +7,22 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Container, Markdown, Spacer, TuiAltScreen, matchesKey, visibleWidth } from "pi-tui";
 import type { Component, KeyId, Keybinding } from "pi-tui";
-import type { ExtensionContext, ExtensionRunner, UserBashEventResult } from "../../../core/extensions/index.ts";
+import type { ExtensionContext, ExtensionRunner } from "../../../core/extensions/index.ts";
 import { formatCacheWarmingStatus } from "../../../models/observability/cache-warmer.ts";
 import { MissingSessionCwdError } from "../../../persistence/session-cwd.ts";
 import { getResidentEntries } from "../../../persistence/session-manager.ts";
 import { SessionImportFileNotFoundError } from "../../../session/agent/runtime.ts";
 import { getSessionCostReport } from "../../../session/usage-totals.ts";
 import type { AppKeybinding } from "../../../settings/keybindings.ts";
-import type { TruncationResult } from "../../../tools/truncate.ts";
 import { formatKeyText, keyDisplayText } from "../../../ui-kit/keybinding-hints.ts";
 import { setRegisteredThemes, theme } from "../../../ui-kit/theme/theme.ts";
 import { copyToClipboard } from "../../../utils/image/clipboard.ts";
 import { getDebugLogPath } from "../../../utils/storage/config.ts";
-import { createModeCommandActions } from "../../mode-command-actions.ts";
+import { createModeCommandActions, runUserBash } from "../../mode-command-actions.ts";
 import { ArminComponent } from "../components/chrome/armin.ts";
 import { DynamicBorder } from "../components/chrome/dynamic-border.ts";
 import { formatTokens } from "../components/chrome/footer.ts";
-import { BashExecutionComponent } from "../components/messages/bash-execution.ts";
+import { BashExecutionComponent, finishBashExecution } from "../components/messages/bash-execution.ts";
 import { ThemedText } from "../components/render/themed-text.ts";
 import {
 	isExpandable,
@@ -420,97 +419,41 @@ export function handleArminSaysHi(host: InteractiveCommandsHost): void {
 }
 
 export async function handleBashCommand(host: InteractiveCommandsHost, command: string, excludeFromContext = false): Promise<void> {
-	const extensionRunner = host.session.extensionRunner;
-
-	// Emit user_bash event to let extensions intercept
-	let eventResult: UserBashEventResult | undefined;
+	const { session } = host;
+	if (host.isShuttingDown || session.isBashRunning) return;
+	const isCurrent = () => host.session === session && !host.isShuttingDown;
+	let row: BashExecutionComponent | undefined;
 	try {
-		eventResult = await extensionRunner.emitUserBash({
-			type: "user_bash",
-			command,
+		const result = await runUserBash(session, command, {
 			excludeFromContext,
-			cwd: host.sessionManager.getCwd(),
-		});
-	} catch {
-		// The extension runner already reported the error. Do not fall back to local execution.
-		return;
-	}
-
-	// If extension returned a full result, use it directly
-	if (eventResult?.result) {
-		const result = eventResult.result;
-
-		// Create UI component for display
-		host.bashComponent = new BashExecutionComponent(command, host.ui, excludeFromContext, host.outputPad);
-		if (host.session.isStreaming) {
-			host.pendingMessagesContainer.addChild(host.bashComponent);
-			host.pendingBashComponents.push(host.bashComponent);
-		} else {
-			host.chatContainer.addChild(host.bashComponent);
-		}
-
-		// Show output and complete
-		if (result.output) {
-			host.bashComponent.appendOutput(result.output);
-		}
-		host.bashComponent.setComplete(
-			result.exitCode,
-			result.cancelled,
-			result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
-			result.fullOutputPath,
-			result.fullOutputError,
-		);
-
-		// Record the result in session
-		host.session.recordBashResult(command, result, { excludeFromContext });
-		host.bashComponent = undefined;
-		host.ui.requestRender();
-		return;
-	}
-
-	// Normal execution path (possibly with custom operations)
-	const isDeferred = host.session.isStreaming;
-	host.bashComponent = new BashExecutionComponent(command, host.ui, excludeFromContext, host.outputPad);
-
-	if (isDeferred) {
-		// Show in pending area when agent is streaming
-		host.pendingMessagesContainer.addChild(host.bashComponent);
-		host.pendingBashComponents.push(host.bashComponent);
-	} else {
-		// Show in chat immediately when agent is idle
-		host.chatContainer.addChild(host.bashComponent);
-	}
-	host.ui.requestRender();
-
-	try {
-		const result = await host.session.executeBash(
-			command,
-			(chunk) => {
-				if (host.bashComponent) {
-					host.bashComponent.appendOutput(chunk);
+			isCurrent,
+			onStart() {
+				row = new BashExecutionComponent(command, host.ui, excludeFromContext, host.outputPad);
+				host.bashComponent = row;
+				if (session.isStreaming) {
+					host.pendingMessagesContainer.addChild(row);
+					host.pendingBashComponents.push(row);
+				} else {
+					host.chatContainer.addChild(row);
 				}
 			},
-			{ excludeFromContext, operations: eventResult?.operations },
-		);
-
-		if (host.bashComponent) {
-			host.bashComponent.setComplete(
-				result.exitCode,
-				result.cancelled,
-				result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
-				result.fullOutputPath,
-				result.fullOutputError,
-			);
-		}
+			onChunk(chunk) {
+				if (isCurrent()) row?.appendOutput(chunk);
+			},
+		});
+		if (row && isCurrent()) finishBashExecution(row, result);
 	} catch (error) {
-		if (host.bashComponent) {
-			host.bashComponent.setComplete(undefined, false);
-		}
+		// The runner reports user_bash errors before a row is created.
+		if (!row || !isCurrent()) return;
+		row.setComplete(undefined, false);
 		uiHelpers.showError(host, `Bash command failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+	} finally {
+		if (row && host.bashComponent === row) {
+			host.bashComponent = undefined;
+			if (isCurrent()) host.ui.requestRender();
+			else row.setComplete(undefined, false);
+		}
 	}
-
-	host.bashComponent = undefined;
-	host.ui.requestRender();
 }
 
 export async function handleCompactCommand(host: InteractiveCommandsHost, customInstructions?: string): Promise<void> {
@@ -797,6 +740,7 @@ export async function rebindCurrentSession(host: InteractiveCommandsHost, option
 	applyRuntimeSettings(host);
 
 	if (options.renderBeforeBind) {
+		host.entriesRenderedByBoundaryCompaction.clear();
 		renderCurrentSessionState(host);
 		subscribeToAgent(host);
 		// Flush so history is on screen while bind / session_start still run.

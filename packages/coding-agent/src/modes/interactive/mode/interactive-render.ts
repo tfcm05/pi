@@ -16,13 +16,12 @@ import type { SessionEntry, UsageEntry } from "../../../shared/schema/session-en
 import { parseSkillBlock } from "../../../session/agent/agent-session.ts";
 import { hasTrustRequiringProjectResources } from "../../../settings/trust-manager.ts";
 import { withBuiltInRenderers } from "../../../tools/renderers/index.ts";
-import type { TruncationResult } from "../../../tools/truncate.ts";
 import { theme } from "../../../ui-kit/theme/theme.ts";
 import { APP_NAME, CONFIG_DIR_NAME, VERSION, detectInstallChange } from "../../../utils/storage/config.ts";
 import type { ToolStatus } from "../../../utils/tools-manager.ts";
 import { formatTokens } from "../components/chrome/footer.ts";
 import { AssistantMessageComponent } from "../components/messages/assistant-message.ts";
-import { BashExecutionComponent } from "../components/messages/bash-execution.ts";
+import { BashExecutionComponent, finishBashExecution } from "../components/messages/bash-execution.ts";
 import { CompactionSummaryContent, SummaryMessageComponent } from "../components/messages/summary-message.ts";
 import { CustomEntryComponent } from "../components/messages/custom-entry.ts";
 import { CustomMessageComponent } from "../components/messages/custom-message.ts";
@@ -88,9 +87,12 @@ export function freezePendingToolTimers(host: InteractiveRenderHost): void {
 }
 
 export function dropStreamingOutputPaints(host: InteractiveRenderHost): void {
-	host.bashComponent?.cancelPendingPaint();
+	// Only the active command owns a spinner. A final transcript paint must not restart it.
+	host.bashComponent?.setComplete(undefined, false);
 	for (const component of host.pendingTools.values()) component.cancelPendingPaint();
 	for (const component of host.pendingBashComponents) component.cancelPendingPaint();
+	host.bashComponent = undefined;
+	host.pendingBashComponents.length = 0;
 }
 
 export function renderCurrentSessionState(host: InteractiveRenderHost): void {
@@ -99,6 +101,10 @@ export function renderCurrentSessionState(host: InteractiveRenderHost): void {
 	host.loadedResourcesContainer.clear();
 	host.chatContainer.clear();
 	host.pendingMessagesContainer.clear();
+	host.lastStatusSpacer = undefined;
+	host.lastStatusText = undefined;
+	host.lastStatusMessage = "";
+	cacheWarmingNotices.delete(host);
 	host.compactionQueuedMessages = [];
 	host.streamingComponent = undefined;
 	host.streamingMessage = undefined;
@@ -178,23 +184,10 @@ export function addCustomEntryToChat(host: InteractiveRenderHost, entry: Extract
 export function addMessageToChat(host: InteractiveRenderHost, message: AgentMessage, options?: { populateHistory?: boolean }): void {
 	switch (message.role) {
 		case "bashExecution": {
-			const component = new BashExecutionComponent(
-				message.command,
-				host.ui,
-				message.excludeFromContext,
-				host.outputPad,
-			);
-			if (message.output) {
-				component.appendOutput(message.output);
-			}
-			component.setComplete(
-				message.exitCode,
-				message.cancelled,
-				message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
-				message.fullOutputPath,
-				message.fullOutputError,
-			);
-			host.chatContainer.addChild(component);
+			const row = new BashExecutionComponent(message.command, host.ui, message.excludeFromContext, host.outputPad);
+			if (message.output) row.appendOutput(message.output);
+			finishBashExecution(row, message);
+			host.chatContainer.addChild(row);
 			break;
 		}
 		case "custom": {

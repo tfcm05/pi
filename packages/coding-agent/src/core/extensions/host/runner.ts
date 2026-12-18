@@ -1158,11 +1158,14 @@ export class ExtensionRunner {
 	}
 
 	async emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {
+		this.assertActive();
 		let ctx: ExtensionContext | undefined;
 		for (const { ext, handler } of snapshotEventHandlers(this.extensions, "user_bash")) {
 			ctx ??= this.createContext();
 			try {
 				const result = await handler(event, ctx);
+				// A stale undefined result must not fall through to local execution during session replacement.
+				this.assertActive();
 				if (result === undefined) continue;
 				if (!isUserBashEventResult(result)) {
 					throw new Error(
@@ -1171,7 +1174,7 @@ export class ExtensionRunner {
 				}
 				return result;
 			} catch (err) {
-				this.emitError(extensionError(ext.path, "user_bash", err));
+				if (!this.staleMessage) this.emitError(extensionError(ext.path, "user_bash", err));
 				throw err;
 			}
 		}

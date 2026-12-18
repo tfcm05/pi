@@ -24,20 +24,22 @@ export async function sessionExecuteBash(
 	onChunk?: (chunk: string) => void,
 	options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
 ): Promise<BashResult> {
+	// In-memory forks reuse the manager but replace its header, even when an ID is reused.
+	const header = sessionManager.getHeader();
 	const abortController = new AbortController();
 	queue.bashAbortControllers.add(abortController);
-
-	const prefix = settingsManager.getShellCommandPrefix();
-	const shellPath = settingsManager.getShellPath();
-	const resolvedCommand = prefix ? `${prefix}\n${command}` : command;
-
+	const isCurrent = () => queue.bashAbortControllers.has(abortController) && sessionManager.getHeader() === header;
 	try {
+		const prefix = settingsManager.getShellCommandPrefix();
+		const shellPath = settingsManager.getShellPath();
+		const resolvedCommand = prefix ? `${prefix}\n${command}` : command;
 		const result = await executeBashWithOperations(
 			resolvedCommand,
 			sessionManager.getCwd(),
 			options?.operations ?? createLocalBashOperations({ shellPath }),
 			{
 				onChunk: (delta) => {
+					if (!isCurrent()) return;
 					onChunk?.(delta);
 					emit({ type: "bash_execution_update", id: options?.id, delta });
 				},
@@ -45,7 +47,7 @@ export async function sessionExecuteBash(
 			},
 		);
 
-		recordBashResult(command, result, options);
+		if (isCurrent()) recordBashResult(command, result, options);
 		return result;
 	} finally {
 		queue.bashAbortControllers.delete(abortController);

@@ -130,6 +130,7 @@ export function updatePendingMessagesDisplay(host: InteractiveUiHelpersHost): vo
 		const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
 		host.pendingMessagesContainer.addChild(new Text(hintText, 1, 0, { overflow: "clip" }));
 	}
+	for (const component of host.pendingBashComponents) host.pendingMessagesContainer.addChild(component);
 }
 
 export function restoreQueuedMessagesToEditor(host: InteractiveUiHelpersHost, options?: { abort?: boolean; currentText?: string }): number {

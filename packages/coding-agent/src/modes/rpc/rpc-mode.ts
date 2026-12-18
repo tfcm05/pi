@@ -28,7 +28,7 @@ import {
 import { killTrackedDetachedChildren } from "../../utils/process/shell.ts";
 import type { Theme } from "../../ui-kit/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";
-import { createModeCommandActions } from "../mode-command-actions.ts";
+import { createModeCommandActions, runUserBash } from "../mode-command-actions.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
 import type {
 	RpcCommand,
@@ -532,24 +532,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 
 			case "bash": {
-				const eventResult = await session.extensionRunner.emitUserBash({
-					type: "user_bash",
-					command: command.command,
-					excludeFromContext: command.excludeFromContext ?? false,
-					cwd: session.sessionManager.getCwd(),
-				});
-
-				if (eventResult?.result) {
-					session.recordBashResult(command.command, eventResult.result, {
-						excludeFromContext: command.excludeFromContext,
-					});
-					return success(id, "bash", eventResult.result);
-				}
-
-				const result = await session.executeBash(command.command, undefined, {
-					excludeFromContext: command.excludeFromContext,
+				if (shuttingDown) return error(id, "bash", "RPC is shutting down");
+				const origin = session;
+				const result = await runUserBash(origin, command.command, {
 					id,
-					operations: eventResult?.operations,
+					excludeFromContext: command.excludeFromContext,
+					isCurrent: () => !shuttingDown && runtimeHost.session === origin,
 				});
 				return success(id, "bash", result);
 			}

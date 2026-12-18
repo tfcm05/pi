@@ -3,6 +3,7 @@
  */
 
 import { Container, Loader, markComponentDirty, Spacer, Text, type TUI } from "pi-tui";
+import type { BashResult } from "../../../../tools/bash/bash-executor.ts";
 import { DEFAULT_MAX_BYTES, type TruncationResult, truncateTail } from "../../../../tools/truncate.ts";
 import { stripAnsi } from "../../../../utils/render/ansi.ts";
 import { DeferredDisplay } from "../../view/streaming-content-coalesce.ts";
@@ -15,14 +16,25 @@ import { VisualLinePreview } from "../../../../ui-kit/visual-truncate.ts";
 // Preview line limit when not expanded (matches tool execution behavior)
 const PREVIEW_LINES = 20;
 
+/** Persisted messages and extension results carry the truncation flag, not a second copy of the output. */
+export function finishBashExecution(row: BashExecutionComponent, result: BashResult): void {
+	row.setComplete(
+		result.exitCode,
+		result.cancelled,
+		result.truncated ? ({ truncated: true } as TruncationResult) : undefined,
+		result.fullOutputPath,
+		result.fullOutputError,
+	);
+}
+
 export class BashExecutionComponent extends Container {
 	private command: string;
 	private readonly outputChunks: string[] = [];
 	private outputTail = "";
 	private status: "running" | "complete" | "cancelled" | "error" = "running";
 	private exitCode: number | undefined = undefined;
-	private loader: Loader;
-	private truncationResult?: TruncationResult;
+	private loader?: Loader;
+	#truncated = false;
 	private fullOutputPath?: string;
 	private fullOutputError?: string;
 	private expanded = false;
@@ -30,41 +42,33 @@ export class BashExecutionComponent extends Container {
 	/** `dim` marks `!!` commands, whose output is excluded from the model context. */
 	private readonly colorKey: "dim" | "bashMode";
 	private outputPad: number;
-	private deferredDisplay: DeferredDisplay;
+	readonly #ui: TUI;
+	private deferredDisplay?: DeferredDisplay;
+	// Before the first render, remember explicit flushes without building a row or starting timers.
+	#initialTail = "";
+	#initialDirty = false;
 
 	constructor(command: string, ui: TUI, excludeFromContext = false, outputPad = 1) {
 		super();
 		this.command = command;
 		this.colorKey = excludeFromContext ? "dim" : "bashMode";
 		this.outputPad = outputPad;
-		this.deferredDisplay = new DeferredDisplay(
-			() => ui.requestRender(),
-			() => this.updateDisplay(),
-			() => markComponentDirty(this),
-		);
+		this.#ui = ui;
 		const borderColor = (str: string) => theme.fg(this.colorKey, str);
-
-		// Add spacer
 		this.addChild(new Spacer(1));
-
-		// Top border
 		this.addChild(new DynamicBorder(borderColor));
-
-		// Content container (holds dynamic content between borders)
 		this.contentContainer = new Container();
 		this.addChild(this.contentContainer);
-
-		this.loader = new Loader(
-			ui,
-			(spinner) => theme.fg(this.colorKey, spinner),
-			(text) => theme.fg("muted", text),
-			`Running... (${keyText("tui.select.cancel")} to cancel)`, // Plain text for loader
-		);
-
-		// Bottom border
 		this.addChild(new DynamicBorder(borderColor));
+		ui.requestRender();
+	}
 
-		this.updateDisplay();
+	#flush(): void {
+		if (this.deferredDisplay) this.deferredDisplay.flush();
+		else {
+			this.#initialTail = this.outputTail;
+			this.#initialDirty = false;
+		}
 	}
 
 	/**
@@ -72,17 +76,17 @@ export class BashExecutionComponent extends Container {
 	 */
 	setExpanded(expanded: boolean): void {
 		this.expanded = expanded;
-		this.deferredDisplay.flush();
+		this.#flush();
 	}
 
 	setOutputPad(outputPad: number): void {
 		this.outputPad = outputPad;
-		this.deferredDisplay.flush();
+		this.#flush();
 	}
 
 	override invalidate(): void {
 		super.invalidate();
-		this.deferredDisplay.flush();
+		this.#flush();
 	}
 
 	appendOutput(chunk: string): void {
@@ -100,7 +104,8 @@ export class BashExecutionComponent extends Container {
 			const prefix = tail.trim() ? "" : this.outputTail.slice(start, cut).trimEnd().slice(-1);
 			this.outputTail = prefix + tail;
 		}
-		this.deferredDisplay.defer();
+		if (this.deferredDisplay) this.deferredDisplay.defer();
+		else this.#initialDirty = true;
 	}
 
 	setComplete(
@@ -116,18 +121,16 @@ export class BashExecutionComponent extends Container {
 			: exitCode !== 0 && exitCode !== undefined && exitCode !== null
 				? "error"
 				: "complete";
-		this.truncationResult = truncationResult;
+		this.#truncated = truncationResult?.truncated ?? false;
 		this.fullOutputPath = fullOutputPath;
 		this.fullOutputError = fullOutputError;
-
-		// Stop loader
-		this.loader.stop();
-
-		this.deferredDisplay.flush();
+		this.loader?.stop();
+		this.loader = undefined;
+		this.#flush();
 	}
 
-	private updateDisplay(): void {
-		const { content, outputLines, truncated } = truncateTail(this.outputTail);
+	private updateDisplay(tail = this.outputTail): void {
+		const { content, outputLines, truncated } = truncateTail(tail);
 		// Only untruncated output keeps its terminating LF as an extra display row.
 		const hiddenLineCount = outputLines + Number(!truncated && content.endsWith("\n")) - PREVIEW_LINES;
 		this.contentContainer.clear();
@@ -156,6 +159,12 @@ export class BashExecutionComponent extends Container {
 
 		// Loader or status
 		if (this.status === "running") {
+			this.loader ??= new Loader(
+				this.#ui,
+				(spinner) => theme.fg(this.colorKey, spinner),
+				(text) => theme.fg("muted", text),
+				`Running... (${keyText("tui.select.cancel")} to cancel)`,
+			);
 			this.contentContainer.addChild(this.loader);
 		} else {
 			const statusParts: string[] = [];
@@ -180,7 +189,7 @@ export class BashExecutionComponent extends Container {
 			}
 
 			// Add truncation warning (context truncation, not preview truncation)
-			if (this.truncationResult?.truncated || truncated) {
+			if (this.#truncated || truncated) {
 				statusParts.push(
 					theme.fg(
 						"warning",
@@ -196,18 +205,30 @@ export class BashExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
-		this.deferredDisplay.applyIfDirty();
+		this.flushPendingPaint();
+		// History and intercepted commands finish before their first paint. Neither needs a live timer.
+		if (!this.deferredDisplay) {
+			this.deferredDisplay = new DeferredDisplay(
+				() => this.#ui.requestRender(),
+				() => this.updateDisplay(),
+				() => markComponentDirty(this),
+			);
+			this.updateDisplay(this.#initialTail);
+			this.#initialTail = "";
+		}
 		return super.render(width);
 	}
 
 	/** Paint a deferred streaming frame now. */
 	flushPendingPaint(): void {
-		this.deferredDisplay.applyIfDirty();
+		if (this.#initialDirty) this.#flush();
+		else this.deferredDisplay?.applyIfDirty();
 	}
 
-	/** Drop a deferred frame. Used when the row is about to be discarded. */
+	/** Drop only the pending frame, not the command or its buffered output. */
 	cancelPendingPaint(): void {
-		this.deferredDisplay.drop();
+		this.deferredDisplay?.drop();
+		this.#initialDirty = false;
 	}
 
 	/**

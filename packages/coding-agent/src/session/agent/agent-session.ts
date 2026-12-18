@@ -970,6 +970,9 @@ export class AgentSession {
 		} catch {
 			// Dispose must succeed even if an abort hook throws.
 		}
+		// A normal abort records partial output. Disposal must revoke writes even if the file is reopened.
+		this._queue.bashAbortControllers.clear();
+		this._queue.pendingBashMessages.length = 0;
 		this.sessionManager.flushSessionIndex();
 
 		this._extensionRunner.invalidate(

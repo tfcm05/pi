@@ -181,6 +181,22 @@ test("handler errors retain source and stack without changing fail-fast policies
 	]);
 });
 
+test("a pending user_bash cannot authorize local execution after the runner is invalidated", async () => {
+	const wait = Promise.withResolvers<void>();
+	const runner = await runnerFor((api) => {
+		api.on("user_bash", () => wait.promise);
+	});
+	const event = { type: "user_bash", command: "demo", cwd: scratch, excludeFromContext: false } as const;
+	const errors: ExtensionError[] = [];
+	runner.onError((error) => errors.push(error));
+	const pending = runner.emitUserBash(event);
+	runner.invalidate("session replaced");
+	wait.resolve();
+	await assert.rejects(pending, /session replaced/);
+	await assert.rejects(runner.emitUserBash(event), /session replaced/);
+	assert.deepEqual(errors, []);
+});
+
 test("tool_result handlers see prior changes and cannot leave stale structured content", async () => {
 	const runner = await runnerFor((api) => {
 		api.on("tool_result", () => ({ content: [{ type: "text", text: "edited" }] }));

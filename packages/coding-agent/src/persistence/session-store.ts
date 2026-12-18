@@ -1,5 +1,6 @@
 import type { AgentMessage } from "pi-agent-core";
 import type { AssistantMessage, Usage } from "pi-ai";
+import { isAscii, isUtf8, transcode } from "node:buffer";
 import {
 	appendFileSync,
 	closeSync,
@@ -68,6 +69,15 @@ export interface IndexedFileEntry {
 	length: number;
 }
 
+/** Speed up long multibyte rows on Node 22. Bound the temporary UTF-16 buffer and leave malformed input to Node. */
+function decodeSessionText(buffer: Buffer, start = 0, end = buffer.length): string {
+	if (end - start >= 1024 && end - start <= SESSION_READ_BUFFER_SIZE) {
+		const bytes = buffer.subarray(start, end);
+		if (!isAscii(bytes) && isUtf8(bytes)) return transcode(bytes, "utf8", "utf16le").toString("utf16le");
+	}
+	return buffer.toString("utf8", start, end);
+}
+
 /**
  * Consume one block at a time with `while (reader.next(block))`. Decode complete UTF-8
  * lines directly in the read buffer. Only spanning lines need copies; join them once.
@@ -105,7 +115,7 @@ export class SessionLineReader {
 	}
 
 	text(): string {
-		return this.source.toString("utf8", this.start, this.start + this.length);
+		return decodeSessionText(this.source, this.start, this.start + this.length);
 	}
 
 	bytes(): Buffer {
@@ -149,7 +159,7 @@ export function loadIndexedEntriesFromFile(filePath: string): IndexedFileEntry[]
 
 	const tail = line.tail();
 	if (tail) {
-		const entry = parseSessionEntryLine(tail.toString("utf8"));
+		const entry = parseSessionEntryLine(decodeSessionText(tail));
 		if (entry) indexed.push({ entry, offset, length: tail.length });
 	}
 	if (indexed.length === 0) return indexed;
@@ -211,7 +221,7 @@ export function readEntriesAtLocations(
 				const row = locations[i];
 				const start = row.offset - offset;
 				const end = start + row.length;
-				rows.push(end <= bytes ? parseSessionEntryLine(buffer.toString("utf8", start, end)) : null);
+				rows.push(end <= bytes ? parseSessionEntryLine(decodeSessionText(buffer, start, end)) : null);
 			}
 		}
 		return rows;

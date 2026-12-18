@@ -296,10 +296,10 @@ export function setupEditorSubmitHandler(host: InteractiveEditorHost): void {
 					return;
 				}
 				host.editor.addToHistory?.(text);
-				await handleBashCommand(host, command, isExcluded);
+				// The user can already be editing the next command when this one finishes.
 				host.isBashMode = false;
 				updateEditorBorderColor(host);
-				return;
+				return handleBashCommand(host, command, isExcluded);
 			}
 		}
 

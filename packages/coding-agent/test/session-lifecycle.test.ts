@@ -53,6 +53,54 @@ function addHistory(manager: SessionManager): string {
 	return manager.appendMessage({ role: "user", content: "keep", timestamp: 3 });
 }
 
+test("late bash chunks and results stay out of a replacement in-memory session", async (t) => {
+	const session = await setup(t, () => {});
+	const manager = session.sessionManager;
+	for (const replacement of ["fork", "new", "none"]) {
+		const leaf = addHistory(manager);
+		const release = Promise.withResolvers<void>();
+		const chunks: string[] = [];
+		const pending = session.executeBash("old", (chunk) => chunks.push(chunk), {
+			operations: {
+				async exec(_command, _cwd, { onData }) {
+					onData(Buffer.from("before"));
+					await release.promise;
+					onData(Buffer.from("after"));
+					return { exitCode: 0 };
+				},
+			},
+		});
+		session.abortBash();
+		if (replacement === "fork") manager.createBranchedSession(leaf);
+		if (replacement === "new") manager.newSession({ id: session.sessionId });
+		session.refreshContext();
+		release.resolve();
+		assert.equal((await pending).cancelled, true);
+		assert.equal(session.isBashRunning, false);
+		const same = replacement === "none";
+		assert.deepEqual(chunks, same ? ["before", "after"] : ["before"]);
+		assert.equal(manager.getEntries().some((e) => e.type === "message" && e.message.role === "bashExecution"), same);
+		assert.equal(session.messages.some((m) => m.role === "bashExecution"), same);
+	}
+});
+
+test("disposing a bash command cannot append to a file reopened by another session", async (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-bash-reopen-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const sessionManager = SessionManager.create(cwd, cwd);
+	addHistory(sessionManager);
+	const { session } = await createAgentSession({ cwd, agentDir: cwd, sessionManager, model });
+	const finish = Promise.withResolvers<{ exitCode: number }>();
+	const pending = session.executeBash("old", undefined, { operations: { exec: () => finish.promise } });
+	const path = sessionManager.getSessionFile()!;
+	const reopened = SessionManager.open(path);
+	session.dispose();
+	const leaf = reopened.appendMessage({ role: "user", content: "new", timestamp: 4 });
+	finish.resolve({ exitCode: 0 });
+	assert.equal((await pending).cancelled, true);
+	assert.equal(SessionManager.open(path).getLeafId(), leaf);
+});
+
 test("getCommands includes discovered templates, keeps ordering and returns fresh descriptions", async (t) => {
 	let api: ExtensionAPI;
 	const session = await setup(t, (pi, cwd) => {

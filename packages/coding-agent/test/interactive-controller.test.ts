@@ -16,23 +16,28 @@ import { createMermaidMarkdownTransformer, ensureLovelyMermaidLoaded } from "../
 import type { InteractiveEditorHost, InteractiveEventHost } from "../src/modes/interactive/mode/interactive-host.ts";
 import {
 	addMessageToChat,
+	handleBashCommand,
 	handleEvent,
 	handleSessionCommand,
 	loadOlderContextUi,
 	mountContextUiWindow,
 	recalibrateTranscriptFromLayout,
+	renderCurrentSessionState,
 	renderInitialMessages,
+	setupEditorSubmitHandler,
 	setupKeyHandlers,
 	shutdown,
 	syncContextUiState,
 } from "../src/modes/interactive/mode/interactive-controller.ts";
 import {
 	clearAllQueues,
+	flushPendingBashComponents,
 	getAllQueuedMessages,
 	isExtensionCommand,
 	restoreQueuedMessagesToEditor,
 	showStatus,
 	queueCompactionMessage,
+	updatePendingMessagesDisplay,
 } from "../src/modes/interactive/mode/interactive-ui-helpers.ts";
 import { SessionManager } from "../src/persistence/session-manager.ts";
 import { createAgentSession } from "../src/session/sdk.ts";
@@ -62,6 +67,8 @@ function makeHost() {
 		ui,
 		chatContainer,
 		pendingMessagesContainer: new Container(),
+		pendingBashComponents: [],
+		loadedResourcesContainer: new Container(),
 		footerContainer: new Container(),
 		footer: { invalidate: () => {} },
 		customFooter: undefined,
@@ -98,6 +105,7 @@ function makeHost() {
 		mermaidMarkdownTransformer: (text: string) => text,
 		settingsManager: {
 			getShowTerminalProgress: () => false,
+			isProjectTrusted: () => true,
 			getShowImages: () => false,
 			getImageWidthCells: () => undefined,
 			getNotices: () => ({
@@ -114,6 +122,8 @@ function makeHost() {
 		updateTerminalTitle: () => {},
 		isInitialized: true,
 		session: {
+			_queue: { bashAbortControllers: new Set() },
+			sessionManager: SessionManager.inMemory(),
 			thinkingLevel: "off",
 			isStreaming: false,
 			isCompacting: false,
@@ -195,7 +205,6 @@ test("interactive and signal shutdown both finish async disposal before releasin
 			sessionManager: SessionManager.inMemory(),
 			themeController: { disableAutoSync() {} },
 			extensionTerminalInputSubscriptions: new Set(),
-			pendingBashComponents: [],
 			statusContainer: new Container(),
 			footer: { dispose() {} },
 			footerDataProvider: { dispose() {} },
@@ -609,6 +618,106 @@ test("bash mode follows the first nonblank character in the default editor and c
 	assert.equal(host.isBashMode, true);
 });
 
+test("waiting for user_bash blocks a second submission and Escape prevents late local execution", async (t) => {
+	const { host, editor, chatContainer } = makeHost();
+	const cwd = mkdtempSync(join(tmpdir(), "pi-bash-gate-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const sessionManager = SessionManager.inMemory(cwd);
+	const { session } = await createAgentSession({ cwd, agentDir: cwd, sessionManager });
+	t.after(() => session.dispose());
+	Object.assign(host, { session, sessionManager });
+	setupKeyHandlers(host);
+	setupEditorSubmitHandler(host);
+	const decision = Promise.withResolvers<undefined>();
+	const hook = t.mock.method(session.extensionRunner, "emitUserBash", () => decision.promise);
+	const execute = t.mock.method(session, "executeBash", async () => ({ output: "", exitCode: 0, cancelled: false, truncated: false }));
+	const first = editor.onSubmit!("!first");
+	assert.equal(session.isBashRunning, true);
+	await editor.onSubmit!("!!second");
+	assert.equal(editor.getText(), "!!second");
+	assert.match(chatText(chatContainer), /already running/);
+	assert.equal(hook.mock.callCount(), 1);
+	editor.handleInput(ESC_KEY);
+	await first;
+	assert.equal(session.isBashRunning, false);
+	decision.resolve(undefined);
+	await editor.onSubmit!("!!second");
+	assert.equal(execute.mock.callCount(), 1);
+	assert.equal(execute.mock.calls[0].arguments[0], "second");
+	assert.equal(host.bashComponent, undefined);
+});
+
+test("switching sessions discards queued bash output and late extension decisions", async () => {
+	const { host, editor, chatContainer } = makeHost();
+	setupKeyHandlers(host);
+	setupEditorSubmitHandler(host);
+	const recorded: string[] = [];
+	const response = { result: { output: "old output", exitCode: 0, cancelled: false, truncated: false } };
+	const wait = Promise.withResolvers<typeof response>();
+	Object.assign(host.session, {
+		isStreaming: true,
+		recordBashResult: (command: string) => recorded.push(command),
+		extensionRunner: { emitUserBash: async () => response },
+	});
+	await handleBashCommand(host, "queued");
+	assert.equal(host.pendingBashComponents.length, 1);
+	assert.match(chatText(host.pendingMessagesContainer), /old output/);
+	queueCompactionMessage(host, "later", "steer");
+	updatePendingMessagesDisplay(host);
+	assert.match(chatText(host.pendingMessagesContainer), /Steering: later/);
+	assert.equal(chatText(host.pendingMessagesContainer).match(/old output/g)?.length, 1);
+	clearAllQueues(host);
+	updatePendingMessagesDisplay(host);
+	assert.deepEqual(host.pendingMessagesContainer.children, host.pendingBashComponents);
+	Object.assign(host.session.extensionRunner, { emitUserBash: () => wait.promise });
+	const pending = editor.onSubmit!("!!late");
+	Object.assign(host, { session: { ...host.session, isStreaming: false }, sessionManager: SessionManager.inMemory() });
+	renderCurrentSessionState(host);
+	editor.setText("!new input");
+	flushPendingBashComponents(host);
+	wait.resolve(response);
+	await pending;
+	assert.deepEqual(recorded, ["queued"]);
+	assert.doesNotMatch(chatText(chatContainer), /queued|late|old output/);
+	assert.equal(host.isBashMode, true);
+});
+
+test("late bash output and completion cannot target the replacement command", async (t) => {
+	const { host, chatContainer } = makeHost();
+	const result = { output: "", exitCode: 0, cancelled: false, truncated: false };
+	const old = Promise.withResolvers<typeof result>();
+	const current = Promise.withResolvers<typeof result>();
+	const oldStarted = Promise.withResolvers<(chunk: string) => void>();
+	const currentStarted = Promise.withResolvers<(chunk: string) => void>();
+	Object.assign(host.session, {
+		extensionRunner: { emitUserBash: async () => undefined },
+		executeBash(command: string, onChunk: (chunk: string) => void) {
+			(command === "old" ? oldStarted : currentStarted).resolve(onChunk);
+			return command === "old" ? old.promise : current.promise;
+		},
+	});
+	const first = handleBashCommand(host, "old");
+	const oldChunk = await oldStarted.promise;
+	const oldRow = host.bashComponent;
+	t.after(() => oldRow?.setComplete(undefined, true));
+	assert.match(chatText(chatContainer), /Running/);
+	Object.assign(host, { session: { ...host.session }, sessionManager: SessionManager.inMemory() });
+	renderCurrentSessionState(host);
+	assert.equal(host.bashComponent, undefined);
+	assert.ok(oldRow);
+	assert.doesNotMatch(stripAnsi(oldRow.render(80)), /Running/);
+	const second = handleBashCommand(host, "current");
+	const currentChunk = await currentStarted.promise;
+	oldChunk("old output");
+	old.resolve({ ...result, exitCode: 9 });
+	await first;
+	currentChunk("new output");
+	current.resolve(result);
+	await second;
+	assert.match(chatText(chatContainer), /new output/);
+	assert.doesNotMatch(chatText(chatContainer), /old output|exit 9|Running/);
+});
+
 test("double escape with action=none never opens a selector", async () => {
 	const { host, editor, keybindings } = makeHost();
 	const h = host as {
@@ -654,7 +763,6 @@ test("editor submit while streaming steers through session.prompt", async () => 
 	};
 
 	// Use the exported submit handler wiring instead of the full setup (which needs more UI).
-	const { setupEditorSubmitHandler } = await import("../src/modes/interactive/mode/interactive-controller.ts");
 	setupEditorSubmitHandler(host);
 	editor.setText("steer me");
 	await editor.onSubmit?.("steer me");

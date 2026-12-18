@@ -190,6 +190,63 @@ test("streamed writes keep the prefix, expand deferred lines and replace a chang
 	assert.match(output(), /permission denied/);
 });
 
+test("only a painted live bash command starts timers", (t) => {
+	const intervals = t.mock.method(globalThis, "setInterval");
+	const delays = t.mock.method(globalThis, "setTimeout");
+	const restored = new BashExecutionComponent("history", ui);
+	restored.appendOutput("done");
+	restored.setComplete(1, false);
+	assert.match(stripAnsi(restored.render(80).join("\n")), /done.*exit 1/s);
+	const dropped = new BashExecutionComponent("not painted", ui);
+	t.after(() => dropped.setComplete(undefined, true));
+	dropped.setExpanded(true);
+	dropped.setOutputPad(2);
+	dropped.invalidate();
+	dropped.flushPendingPaint();
+	dropped.cancelPendingPaint();
+	dropped.setComplete(undefined, false);
+	dropped.invalidate();
+	assert.doesNotMatch(stripAnsi(dropped.render(80).join("\n")), /Running/);
+	assert.equal(intervals.mock.callCount(), 0);
+	assert.equal(delays.mock.callCount(), 0);
+
+	const live = new BashExecutionComponent("live", ui);
+	t.after(() => live.setComplete(undefined, true));
+	live.appendOutput("first");
+	assert.match(stripAnsi(live.render(80).join("\n")), /first.*Running/s);
+	live.appendOutput(" second");
+	assert.match(stripAnsi(live.render(80).join("\n")), /first second/);
+	live.setComplete(0, true);
+	assert.match(stripAnsi(live.render(80).join("\n")), /cancelled/);
+	assert.equal(intervals.mock.callCount(), 1);
+	assert.equal(delays.mock.callCount(), 1);
+});
+
+test("an extension can cancel a bash paint without completing the command or replaying that frame", (t) => {
+	class ExtensionRow extends BashExecutionComponent {
+		private ui = "extension";
+		private truncated = false;
+		state() { return [this.ui, this.truncated]; }
+	}
+	const row = new ExtensionRow("demo", ui);
+	t.after(() => row.setComplete(undefined, true));
+	const paint = () => stripAnsi(row.render(80).join("\n"));
+	row.appendOutput("kept");
+	row.flushPendingPaint();
+	row.appendOutput(" dropped");
+	row.cancelPendingPaint();
+	assert.match(paint(), /kept.*Running/s);
+	assert.doesNotMatch(paint(), /dropped/);
+	row.appendOutput(" again");
+	row.cancelPendingPaint();
+	assert.match(paint(), /Running/);
+	assert.doesNotMatch(paint(), /dropped|again/);
+	assert.equal(row.getOutput(), "kept dropped again");
+	row.setComplete(0, false);
+	assert.match(paint(), /kept dropped again/);
+	assert.deepEqual(row.state(), ["extension", false]);
+});
+
 test("large command bursts keep full normalized output but render only the truncated tail", () => {
 	const row = new BashExecutionComponent("demo", ui);
 	const prefix = "first\n".repeat(150000);

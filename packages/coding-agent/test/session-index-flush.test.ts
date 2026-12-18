@@ -5,7 +5,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { UserMessage } from "pi-ai";
 import { SessionManager } from "../src/persistence/session-manager.ts";
-import { indexEntryFromFileEntry, loadIndexedEntriesFromFile, sessionIndexPath } from "../src/persistence/session-store.ts";
+import {
+	indexEntryFromFileEntry,
+	loadIndexedEntriesFromFile,
+	loadWorkingSetFromFile,
+	readEntriesAtLocations,
+	sessionIndexPath,
+} from "../src/persistence/session-store.ts";
 
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 1 };
@@ -113,6 +119,27 @@ function assertIndexMatchesFile(file: string) {
 	assert.equal(seal.jsonlSize, statSync(file).size);
 	assert.deepEqual(seal.entries, rows.map(({ entry, offset, length }) => indexEntryFromFileEntry(entry, offset, length)));
 }
+
+test("large UTF-8 rows preserve byte ranges, embedded BOMs and invalid byte replacement", () => {
+	inTempDir((dir) => {
+		const manager = SessionManager.create(dir, dir);
+		for (const text of ["a".repeat(1024), "\uFEFF中文\u{20000}".repeat(2000), "坏字节".repeat(600) + "@end"]) {
+			manager.appendMessage(user(text));
+		}
+		const file = manager.getSessionFile()!;
+		const bytes = readFileSync(file);
+		bytes[bytes.indexOf("@end")] = 0xff;
+		writeFileSync(file, bytes);
+		const expected = bytes.toString("utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+		const rows = loadIndexedEntriesFromFile(file);
+		assert.deepEqual(rows.map((row) => row.entry), expected);
+		assert.deepEqual(readEntriesAtLocations(file, rows), expected);
+		assert.deepEqual(loadWorkingSetFromFile(file).entries, expected);
+		const reopened = loadWorkingSetFromFile(file);
+		assert.equal(reopened.coldIds?.size, 0);
+		assert.deepEqual(reopened.entries, expected);
+	});
+});
 
 test("interleaved writers cannot seal over a missing middle or trailing row", () => {
 	inTempDir((dir) => {
