@@ -788,3 +788,32 @@ test("queue_update event refreshes the pending messages display", async () => {
 	assert.match(text, /to edit all queued messages/);
 	assert.ok(chatContainer.children.length >= 0);
 });
+
+test("/continue resumes the interrupted turn without adding a message", async () => {
+	const { host, editor } = makeHost();
+	Object.assign(host, { statusContainer: new Container() });
+	const h = host as { pendingUserInputs: string[] };
+	let calls = 0;
+	Object.assign(host.session, {
+		async _continueInterrupted() {
+			calls++;
+			return true;
+		},
+	});
+	setupEditorSubmitHandler(host);
+	editor.setText("/continue");
+	await editor.onSubmit?.("/continue");
+	assert.equal(editor.getText(), "");
+	assert.equal(calls, 1);
+	assert.deepEqual(h.pendingUserInputs, []);
+});
+
+test("/continue warns when there is nothing to continue", async () => {
+	const { host, editor, chatContainer } = makeHost();
+	Object.assign(host, { statusContainer: new Container() });
+	Object.assign(host.session, { async _continueInterrupted() { return false; } });
+	setupEditorSubmitHandler(host);
+	editor.setText("/continue");
+	await editor.onSubmit?.("/continue");
+	assert.match(chatText(chatContainer), /Nothing to continue/);
+});

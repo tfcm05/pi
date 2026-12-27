@@ -8,6 +8,7 @@ import type { AgentContext, AgentMessage, AgentTool, PrepareNextTurnContext } fr
 import {
 	type Api,
 	type AssistantMessage,
+	contentText,
 	getCurrentSystemMessage,
 	type ImageContent,
 	type Model,
@@ -28,6 +29,7 @@ import {
 import type { SettingsManager } from "../../settings/settings-manager.ts";
 import { processImage } from "../../utils/image/image-process.ts";
 import { stripFrontmatter } from "../../utils/storage/frontmatter.ts";
+import { convertAgentMessageToLlm } from "../../shared/schema/messages.ts";
 import type { SessionQueueAccess } from "./queue.ts";
 import type { AgentSessionRecoveryState } from "./state.ts";
 import type { PromptOptions } from "./types.ts";
@@ -51,6 +53,7 @@ export interface SessionPromptingAccess extends SessionQueueAccess {
 	getActiveToolNames(): string[];
 	_applyToolLoadout(toolNames: string[]): AgentTool[];
 	_compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext>;
+	_continueInterrupted(): Promise<boolean>;
 	_emitAgentSettled(): Promise<void>;
 	_findLastAssistantMessage(): AssistantMessage | undefined;
 	_flushPendingBashMessages(): void;
@@ -62,6 +65,8 @@ export interface SessionPromptingAccess extends SessionQueueAccess {
 		messages?: AgentMessage[],
 	): SystemMessage | undefined;
 	_prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]>;
+	_omitRecoveryAttempt(message: AssistantMessage): void;
+	_refreshFinalizedContext(): void;
 	_recordSelection(): void;
 	_resolveIdleWaitIfIdle(): void;
 	_runBeforeSettleBoundary(): Promise<boolean>;
@@ -181,22 +186,25 @@ export function session_installPromptProjection(access: SessionPromptingAccess):
 	};
 }
 
+interface PreparedAgentRun {
+	messages: AgentMessage[];
+	failedResponse?: AssistantMessage;
+}
+
 /**
- * Start a run from a user or custom message. The session counts as busy from here on, so
- * messages sent while before_agent_start handlers run are queued into this run instead of
- * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
- * @param onStarted Called once the run's messages are prepared, before the first request.
+ * Execute a run and its retry/boundary continuations. The session counts as busy from here on
+ * so messages sent while preparation runs are queued into this run.
  */
-export async function session_startRun(
+async function session_runAgent(
 	access: SessionPromptingAccess,
-	trigger: BeforeAgentStartTrigger,
+	prepare: () => Promise<PreparedAgentRun>,
 	onStarted?: () => void,
 ): Promise<void> {
 	access._run.isAgentRunActive = true;
 	access._run.agentRunAbortRequested = false;
-	let messages: AgentMessage[];
+	let prepared: PreparedAgentRun;
 	try {
-		messages = await access._prepareRun(trigger);
+		prepared = await prepare();
 	} catch (error) {
 		access._run.isAgentRunActive = false;
 		access._flushPendingBashMessages();
@@ -209,14 +217,13 @@ export async function session_startRun(
 	access._flushPendingCustomMessages();
 	onStarted?.();
 
-	// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
-	access._run.failedResponse = undefined;
+	access._run.failedResponse = prepared.failedResponse;
 	access._recordSelection();
 	// The run records the loadout in the transcript; restored tools that did not register by now
 	// are dropped, so a tool that never registers does not stay pending.
 	access._pendingToolNames.clear();
 	try {
-		await access.agent.prompt(messages);
+		await access.agent.prompt(prepared.messages);
 		while (!access._run.agentRunAbortRequested) {
 			if (await access._handlePostAgentRun()) {
 				if (access._run.agentRunAbortRequested) break;
@@ -235,6 +242,24 @@ export async function session_startRun(
 		access._flushPendingCustomMessages();
 		await access._emitAgentSettled();
 	}
+}
+
+/**
+ * Start a run from a user or custom message. The session counts as busy from here on, so
+ * messages sent while before_agent_start handlers run are queued into this run instead of
+ * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
+ * @param onStarted Called once the run's messages are prepared, before the first request.
+ */
+export async function session_startRun(
+	access: SessionPromptingAccess,
+	trigger: BeforeAgentStartTrigger,
+	onStarted?: () => void,
+): Promise<void> {
+	await session_runAgent(
+		access,
+		async () => ({ messages: await access._prepareRun(trigger), failedResponse: undefined }),
+		onStarted,
+	);
 }
 
 /**
@@ -340,6 +365,127 @@ export async function session_normalizePromptImages(
 	}
 	return { images: normalizedImages, hints };
 }
+interface ContinuationPlan {
+	omitted: AssistantMessage[];
+}
+
+function sessionPlanContinuation(access: SessionPromptingAccess): ContinuationPlan | undefined {
+	access._refreshFinalizedContext();
+	const messages = access.agent.state.messages;
+	const omitted: AssistantMessage[] = [];
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		const converted = convertAgentMessageToLlm(message);
+		if (!converted || converted.role === "system") continue;
+		if (
+			converted.role === "assistant" &&
+			message.role === "assistant" &&
+			(message.stopReason === "aborted" || message.stopReason === "error")
+		) {
+			omitted.push(message);
+			continue;
+		}
+		if (converted.role === "assistant") return undefined;
+		return omitted.length > 0 ? { omitted } : undefined;
+	}
+	return undefined;
+}
+
+function sessionLastVisibleRole(messages: AgentMessage[]): string | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const converted = convertAgentMessageToLlm(messages[index]);
+		if (!converted || converted.role === "system") continue;
+		return converted.role;
+	}
+	return undefined;
+}
+
+function sessionFindContinuationTrigger(access: SessionPromptingAccess): BeforeAgentStartTrigger | undefined {
+	const messages = access.agent.state.messages;
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message.role !== "user") continue;
+		const content = message.content;
+		const images =
+			typeof content === "string" ? [] : content.filter((block): block is ImageContent => block.type === "image");
+		return {
+			messageType: "user",
+			prompt: contentText(content),
+			images: images.length > 0 ? images : undefined,
+		};
+	}
+	return undefined;
+}
+
+async function sessionPrepareContinuationOptions(
+	access: SessionPromptingAccess,
+): Promise<NormalizedBuildSystemPromptOptions> {
+	const trigger = sessionFindContinuationTrigger(access);
+	if (!trigger) {
+		const options = normalizeBuildSystemPromptOptions(access._baseSystemPromptOptions, access._baseSystemPromptOptions);
+		options.selectedTools = access.getActiveToolNames();
+		return options;
+	}
+	const selectedToolsBefore = access._baseSystemPromptOptions.selectedTools;
+	const result = await access._extensionRunner.emitBeforeAgentStart(trigger, access._baseSystemPromptOptions);
+	const handlerEditedTools =
+		result.systemPromptOptions.selectedTools.length !== selectedToolsBefore.length ||
+		result.systemPromptOptions.selectedTools.some((name, index) => name !== selectedToolsBefore[index]);
+	if (!handlerEditedTools) result.systemPromptOptions.selectedTools = access.getActiveToolNames();
+	return result.systemPromptOptions;
+}
+
+async function sessionPrepareContinuation(
+	access: SessionPromptingAccess,
+	plan: ContinuationPlan,
+): Promise<PreparedAgentRun> {
+	// Hide interrupted attempts before estimating context or compacting.
+	for (const message of plan.omitted) access._omitRecoveryAttempt(message);
+	access._refreshFinalizedContext();
+
+	const interrupted = plan.omitted[0];
+	if (interrupted) await access._checkCompaction(interrupted, false);
+	access._refreshFinalizedContext();
+	const remainingRole = sessionLastVisibleRole(access.agent.state.messages);
+	if (!remainingRole || remainingRole === "assistant") throw new Error("Nothing to continue");
+
+	const options = await sessionPrepareContinuationOptions(access);
+	const updateMessage = access._preparePromptAndToolLoadout(options);
+	access._runSystemPromptOptions = options;
+	return {
+		messages: updateMessage ? [updateMessage] : [],
+		failedResponse: plan.omitted.find((message) => message.stopReason === "error"),
+	};
+}
+
+export async function session_continueInterrupted(access: SessionPromptingAccess): Promise<boolean> {
+	if (access._run.isEmittingAgentSettled) {
+		access._run.deferredSettledActions.push(async () => {
+			await access._continueInterrupted();
+		});
+		return true;
+	}
+	if (access._recovery.compactionAbortController !== undefined || access._recovery.branchSummaryAbortController !== undefined) {
+		throw new Error("Cannot continue while compaction is in progress. Wait for compaction to finish and retry.");
+	}
+	if (access.isStreaming || access._run.promptPreflightCount > 0) {
+		throw new Error("Agent is already processing. Wait for completion before continuing.");
+	}
+
+	const plan = sessionPlanContinuation(access);
+	if (!plan) return false;
+	access._run.promptPreflightCount++;
+	try {
+		await sessionValidateModelAuth(access);
+	} finally {
+		access._run.promptPreflightCount--;
+	}
+	if (access.isStreaming || access._run.promptPreflightCount > 0) {
+		throw new Error("Agent is already processing. Wait for completion before continuing.");
+	}
+	await session_runAgent(access, () => sessionPrepareContinuation(access, plan));
+	return true;
+}
 
 export async function sessionPrompt(access: SessionPromptingAccess, text: string, options?: PromptOptions): Promise<void> {
 	if (access._run.isEmittingAgentSettled) {
@@ -415,7 +561,12 @@ async function sessionPreparePrompt(
 		return undefined;
 	}
 
-	// Validate model
+	await sessionValidateModelAuth(access);
+
+	return { messageType: "user", prompt: expandedText, images: currentImages };
+}
+
+async function sessionValidateModelAuth(access: SessionPromptingAccess): Promise<void> {
 	const model = access.model;
 	if (!model) {
 		throw new Error(formatNoModelSelectedMessage());
@@ -435,8 +586,6 @@ async function sessionPreparePrompt(
 		}
 		throw new Error(formatNoApiKeyFoundMessage(model.provider));
 	}
-
-	return { messageType: "user", prompt: expandedText, images: currentImages };
 }
 
 /**

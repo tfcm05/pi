@@ -23,6 +23,7 @@ import {
 	handleClearCommand,
 	handleCloneCommand,
 	handleCompactCommand,
+	handleContinueCommand,
 	handleCopyCommand,
 	handleDebugCommand,
 	handleExportCommand,
@@ -165,6 +166,11 @@ export function setupEditorSubmitHandler(host: InteractiveEditorHost): void {
 		if (!text) return;
 
 		// Handle commands
+		if (text === "/continue") {
+			host.editor.setText("");
+			await handleContinueCommand(host);
+			return;
+		}
 		if (text === "/settings") {
 			showSettingsSelector(host);
 			host.editor.setText("");

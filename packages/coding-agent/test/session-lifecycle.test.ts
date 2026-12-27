@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { AssistantMessage, Model } from "pi-ai";
+import { type AssistantMessage, contentText, createAssistantMessageEventStream, type Model } from "pi-ai";
 import type { ExtensionAPI, SessionCompactFailedEvent } from "../src/core/extensions/index.ts";
 import { SessionManager } from "../src/persistence/session-manager.ts";
 import { DefaultResourceLoader } from "../src/resources/resource-loader.ts";
@@ -23,6 +23,14 @@ function answer(input = 10): AssistantMessage {
 		content: [{ type: "text", text: "done" }], stopReason: "stop", timestamp: Date.now() + 1000,
 		usage: { input, output: 1, totalTokens: input + 1, cacheRead: 0, cacheWrite: 0, cost: { ...model.cost, total: 0 } },
 	};
+}
+
+function streamDone(text = "continued") {
+	const response = createAssistantMessageEventStream();
+	const message: AssistantMessage = { ...answer(), content: [{ type: "text", text }] };
+	response.push({ type: "start", partial: { ...message, content: [] } });
+	response.push({ type: "done", reason: "stop", message });
+	return response;
 }
 
 async function setup(
@@ -658,4 +666,81 @@ test("default branch briefs keep global references and attach to the root for an
 	assert.ok(summary.summary.includes(`#${position}`), summary.summary);
 	assert.equal(manager.getLabel(summary.id), "saved");
 	assert.deepEqual(events, [[summary.id, false]]);
+});
+
+
+test("continue resends the interrupted request without adding a user message", async (t) => {
+	const session = await setup(t, () => {});
+	session._modelRuntime.hasConfiguredAuth = () => true;
+	const manager = session.sessionManager;
+	manager.appendMessage({ role: "user", content: "keep going", timestamp: 1 });
+	const abortedId = manager.appendMessage({ ...answer(), content: [{ type: "text", text: "half" }], stopReason: "aborted" });
+	session._refreshFinalizedContext();
+	const seenRoles: string[][] = [];
+	let abortedSeen = false;
+	session.agent.streamFunction = (_agentModel, context) => {
+		seenRoles.push(context.messages.map((message) => message.role));
+		abortedSeen = context.messages.some((message) => message.role === "assistant" && message.stopReason === "aborted");
+		return streamDone();
+	};
+
+	assert.equal(await session._continueInterrupted(), true);
+	assert.equal(seenRoles.length, 1);
+	assert.deepEqual(seenRoles[0].filter((role) => role !== "system"), ["user"]);
+	assert.equal(abortedSeen, false);
+	const edits = manager.getEntries().filter((entry) => entry.type === "context_edit");
+	assert.equal(edits.length, 1);
+	assert.equal(edits[0].targetId, abortedId);
+	assert.equal(edits[0].replacement, null);
+	assert.ok(manager.getEntry(abortedId));
+	const projected = manager.buildSessionProjection().messages;
+	const users = projected.filter((message) => message.role === "user");
+	assert.equal(users.length, 1);
+	assert.equal(contentText(users[0].content), "keep going");
+	assert.equal(projected.some((message) => message.role === "assistant" && message.stopReason === "aborted"), false);
+	const final = projected.filter((message) => message.role === "assistant").at(-1);
+	assert.ok(final && final.role === "assistant");
+	assert.equal(final.stopReason, "stop");
+	assert.equal(contentText(final.content), "continued");
+});
+
+test("continue does nothing after a completed turn", async (t) => {
+	const session = await setup(t, () => {});
+	session._modelRuntime.hasConfiguredAuth = () => true;
+	const manager = session.sessionManager;
+	manager.appendMessage({ role: "user", content: "done", timestamp: 1 });
+	manager.appendMessage(answer());
+	session._refreshFinalizedContext();
+	let requests = 0;
+	session.agent.streamFunction = () => {
+		requests++;
+		return streamDone();
+	};
+
+	assert.equal(await session._continueInterrupted(), false);
+	assert.equal(requests, 0);
+	assert.equal(manager.getEntries().some((entry) => entry.type === "context_edit"), false);
+});
+
+test("continue omits a failed response and resends the request", async (t) => {
+	const session = await setup(t, () => {});
+	session._modelRuntime.hasConfiguredAuth = () => true;
+	const manager = session.sessionManager;
+	manager.appendMessage({ role: "user", content: "retry me", timestamp: 1 });
+	const errorId = manager.appendMessage({ ...answer(), content: [], stopReason: "error", errorMessage: "boom" });
+	session._refreshFinalizedContext();
+	let requests = 0;
+	session.agent.streamFunction = () => {
+		requests++;
+		return streamDone();
+	};
+
+	assert.equal(await session._continueInterrupted(), true);
+	assert.equal(requests, 1);
+	const edits = manager.getEntries().filter((entry) => entry.type === "context_edit");
+	assert.equal(edits.length, 1);
+	assert.equal(edits[0].targetId, errorId);
+	assert.equal(edits[0].replacement, null);
+	const projected = manager.buildSessionProjection().messages;
+	assert.equal(projected.some((message) => message.role === "assistant" && message.stopReason === "error"), false);
 });

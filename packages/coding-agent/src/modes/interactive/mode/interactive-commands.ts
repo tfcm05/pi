@@ -466,6 +466,16 @@ export async function handleCompactCommand(host: InteractiveCommandsHost, custom
 	}
 }
 
+export async function handleContinueCommand(host: InteractiveCommandsHost): Promise<void> {
+	clearStatusIndicator(host);
+	try {
+		const started = await host.session._continueInterrupted();
+		if (!started) uiHelpers.showWarning(host, "Nothing to continue");
+	} catch (error) {
+		uiHelpers.showError(host, error instanceof Error ? error.message : String(error));
+	}
+}
+
 export async function handleCloneCommand(host: InteractiveCommandsHost): Promise<void> {
 	const leafId = host.sessionManager.getLeafId();
 	if (!leafId) {

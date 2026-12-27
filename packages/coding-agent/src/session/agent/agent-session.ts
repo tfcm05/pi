@@ -194,6 +194,7 @@ import {
 	session_runInputHandlers,
 	session_normalizePromptImages,
 	sessionPrompt,
+	session_continueInterrupted,
 	session_tryExecuteExtensionCommand,
 	session_expandSkillCommand,
 } from "./prompting.ts";
@@ -1212,6 +1213,10 @@ export class AgentSession {
 
 	async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
 		return session_startRun(this, trigger, onStarted);
+	}
+
+	async _continueInterrupted(): Promise<boolean> {
+		return session_continueInterrupted(this);
 	}
 
 	async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
